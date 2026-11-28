@@ -6878,3 +6878,75 @@ is not shown to cost little: the bench's cold line cannot say it.**
   either's cold run; or the cold run taken in a container of its own after the
   files are read), then the lone cold write, if it is still there, made smaller;
   R085. The instance ran 20:05 to 21:31, 1 h 26 min (today 2 h 53 min in all).
+
+## R088: the bench's cold line made fair (2026-11-29)
+
+R087 found the cold line biased: in a fresh container the side named first runs
+first, and its first process pays for reading r64m and the image's files into the
+host's memory. With `--cache` that first process is its cold run; the other side's
+cold run is the container's second process. With no cache it is the first round.
+
+- **Hypothesis**: the bias is only that first reading. If every side runs the work
+  once, untimed and with no cache, before anything is timed, then an r64m measured
+  against a copy of itself (A/A) shows the same cold and the same rounds, within the
+  spread; and the cold line can be taken more than once (`--cold N`, each in an empty
+  directory of its own) to have a spread at all.
+- **What is changed from before**: `bench-inside` runs that untimed first round of
+  every side (with `R64M_CACHE` taken out of its environment), then `--cold N` cold
+  runs of each side (default 1), each with its own empty directory, then the warm
+  rounds on the last of them. The cold runs are said as a line of their own with the
+  least, median and most, as the rounds are.
+- **Next move for each result**:
+  - A/A on Graviton within the spread, cold and rounds → the bench is fair; R087's
+    lone cold `start` and `hello` measured again against `main` by it
+  - A/A still shows the first side slower → something else is first-run (the
+    container's own start, the page tables of the VM): the first round of each side
+    looked at alone, one container per side weighed
+  - The first round of A/A on the Mac shows no bias at all → the Mac cannot show it;
+    Graviton only
+- **Cut-off**: the Mac's A/A on `start` and `hello`; Graviton A/A on `start`,
+  `hello` and `compile` with `--cache --cold 5`, then R087's build against `main`
+  the same way; today.
+
+Found on the way (2026-11-29, the Mac): with the untimed first run alone, A/A on the
+Mac gave all four ratios a little under 1 (0.972 to 0.994, each within the spread):
+the side that runs just after the other gains a little. The order of the sides is now
+turned about every other round (and every other cold run). A/A again: 0.990 to 1.023,
+on both sides of 1. The untimed first runs show what was biased: `hello` first by the
+first side 0.294 s, by the second 0.134 s; `start` 0.133 s against 0.063 s.
+
+**Result (2026-11-29, Graviton c7g.large, `--cache --cold 5`): the bench is fair. A/A
+of one r64m against a copy of itself is within 1% on every line, cold and warm. Taken
+fairly, a lone process from an empty cache does cost more than no cache: `start` 21%,
+`hello` 20%, `compile` 4%.**
+
+A/A (R088's build against a copy of it):
+
+| work | warm b / a | cold b / a | cold, a | first a / first b |
+|---|---|---|---|---|
+| compile | 0.997 | 0.999 | 5.759 s | 5.534 / 5.576 s |
+| hello | 0.998 | 1.001 | 0.278 s | 0.233 / 0.228 s |
+| start | 1.007 | 1.010 | 0.130 s | 0.243 / 0.108 s |
+
+R088's build against R083's (from before R084, which ignores `R64M_CACHE`: its cold
+and warm are both no cache):
+
+| work | no cache (R083) | cold (this) | cold / no cache | warm (this) | no cache / warm |
+|---|---|---|---|---|---|
+| compile | 5.550 s | 5.765 s | 1.039 | 5.049 s | 1.101 |
+| hello | 0.232 s | 0.278 s | 1.200 | 0.161 s | 1.439 |
+| start | 0.108 s | 0.130 s | 1.204 | 0.071 s | 1.513 |
+
+- The first side's first run is the bias R087 saw: `start` 0.243 s against 0.108 s
+  for the second side's. On Graviton the next runs are steady, so the untimed first
+  round alone takes it away; spreads are 0.2% to 2.4%.
+- R087's cold line said `start` 0.187 s and `hello` 0.281 s against `main`'s 0.107
+  and 0.232. Fairly: 0.130 s and 0.278 s against 0.108 and 0.232. The bias was in
+  `start`'s line (57 ms of it); `hello`'s line was right.
+- So the cold cost is real: 22 ms on a lone `python3`, 46 ms on `hello` (several short
+  processes, each from an empty file of its own), 0.2 s on one `cc1`. Warm gains are
+  as R087's (1.10, 1.44, 1.51). One cold run pays back after about one warm one.
+- Against the card: A/A within the spread, cold and rounds. Next, as the card said,
+  R087's lone cold measured fairly, which this is; what is left owed is that cost made
+  smaller (timed inside r64m: what of the 22 ms is keeping, laying out, writing).
+- The instance ran 08:02 to 08:09, 7 minutes.
