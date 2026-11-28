@@ -7020,3 +7020,63 @@ smaller, not small. Against R088's build, cold is 5% faster for `start` and `hel
   is the writing to the container's own files, or something that is not the cache's
   code); then packed starts, a sixth off the file, if writing is the part.
 - The instance ran 08:22 to 08:28, 6 minutes (today 13 minutes).
+
+## R090: the rest of a cold start, timed on Graviton (2026-11-29)
+
+After R089, on Graviton a lone `python3 -c pass` from an empty cache takes 0.124 s
+against 0.106 s with no cache: 17 ms more. On the Mac `keep` and `save` were all of the
+difference (about 7 ms after R089), and by the two hosts' ratio (about 1.7) they would
+be about 12 ms on Graviton.
+
+- **Hypothesis**: the rest is in the cache's own code on Graviton too, and most likely
+  in writing the file into the container's own files (overlayfs, where the bench keeps
+  its cache), which the Mac's timing did not see (it wrote to a tmpfs). Timed inside
+  r64m on Graviton, `keep` and `save` add up to the 17 ms, and `save`'s write is
+  larger on the container's files than on a tmpfs.
+- **What is changed from before**: the host (Graviton, not the Mac), and where the
+  file is written (the container's files and a tmpfs, side by side). The scratch build
+  (not committed) times `keep`, `save`'s laying out, writing and renaming, and says,
+  at the end of every process with a cache or without, its user and system time and
+  its minor faults (`getrusage`).
+- **Next move for each result**:
+  - The write on overlayfs is the rest → a smaller file (packed starts), or the write
+    begun earlier, while the guest still runs
+  - `keep` is the rest (Graviton dearer per block than the Mac) → its remaining cost
+    per block, looked at by `perf`
+  - `keep` and `save` are well short of 17 ms → the system time and faults say whether
+    it is memory (the buffer's pages) or something else the cache turns on: `perf`
+    on the two, cold and no cache
+- **Cut-off**: one start of the instance, twenty minutes.
+
+**Result (2026-11-29, Graviton c7g.large, the scratch build, `python3 -c pass` eight
+times each way, in turn): the cache's own code is 12 ms of the 17, as the Mac's ratio
+said; the write is not dearer in the container's files (it is cheaper there than on a
+tmpfs). The rest is the kernel's: a cold start has 3,200 more minor faults and about
+11 ms more system time than one with no cache.**
+
+| | `keep` | laying out | writing | `save` in all | user | system | minor faults |
+|---|---|---|---|---|---|---|---|
+| no cache | | | | | 133 ms | 35 ms | 7,300 |
+| cold, container's files | 8.5 ms (12,530) | 0.87 ms | 1.95 ms | 3.6 ms | 147 ms | 46 ms | 10,490 |
+| cold, tmpfs | 8.5 ms | 0.86 ms | 2.83 ms | 4.5 ms | 148 ms | 44 ms | 10,470 |
+
+(User and system are of every thread, so more than the 0.11 s the start takes by the
+clock.)
+
+- `keep` is 680 ns a block here against the Mac's 350: Graviton's dearer faults. The
+  7.1 MB of new entries are 1,750 pages, each faulted and zeroed as `keep` first
+  writes it; the other 1,450 faults are not yet placed.
+- `save` is 0.8 ms more than its three parts: dropping the 7.1 MB buffer (an `munmap`,
+  and its TLB flush) at the end.
+- `perf` on five starts each way (the whole host, then only r64m's samples): r64m's own
+  code 2,386 samples against 2,114, the kernel's 946 against 746. The kernel's grew
+  most in `tlb_flush_mmu_tlbonly` (84 against 57), `_raw_spin_unlock_irqrestore`
+  (74 against 39) and `clear_page` (37 against 25): unmapping and zeroing pages.
+  r64m's symbols were not resolved (its path inside the container is not the host's).
+- Against the card: the write in the container's files is not the rest (wrong guess);
+  `keep` and `save` are 12 ms; the rest is memory, as the card's third line said.
+- Next, for a cold start: the new entries kept out of fresh anonymous memory (written
+  into the new file as they are made, through one small buffer used again, the index
+  put at the file's end), which saves the faults, zeroing and unmapping of 7.1 MB; and
+  packed starts, a sixth off what is written. Each as its own card.
+- The instance ran 08:34 to 08:36 (today 15 minutes).
