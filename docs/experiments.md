@@ -7156,3 +7156,75 @@ and against no cache (R083): `start` cold 0.123 s against 0.107 s, `hello` 0.265
   run from a path the host has), to say what in `keep` is 680 ns a block on Graviton
   against 350 on the Mac.
 - The instance ran 08:46 to 08:52, 6 minutes (today 21 minutes).
+
+## R092: what a cold start spends, by `perf` with r64m's symbols (2026-11-29)
+
+R090 and R091: on Graviton a cold `python3 -c pass` costs 17 ms over no cache; `keep`
+is 8.5 ms of it (680 ns a block, against the Mac's 350), `save` 3.6 ms, and the rest
+not placed. R090's `perf` could not name r64m's functions: r64m ran from a path inside
+the container that the host does not have.
+
+- **Hypothesis**: by `perf` with r64m's symbols, the samples a cold start has over one
+  with no cache fall in a few functions of r64m's (those `keep` calls: `put`, the
+  copy of the guest's bytes, `memcpy`) and in the kernel's faults under them; and one
+  of them is most of it, which says what to make cheaper.
+- **What is changed from before**: r64m mounted in the container at the path it has on
+  the host, so that `perf` finds its symbols; many starts each way (cold, no cache),
+  sampled faster (`-F 20000`); then the two profiles compared by function, in samples.
+- **Next move for each result**:
+  - One function of the cache's is most of the difference → that function made cheaper
+  - The difference is spread over the translator's and the interpreter's functions,
+    not the cache's → the cache changes what runs (for example the dead-flag scan that
+    notes what it reads), and that is looked at next
+  - Mostly the kernel's → which of its paths (faults, writes) by a profile with call
+    graphs
+- **Cut-off**: one start of the instance, twenty minutes.
+
+**Result (2026-11-29, Graviton c7g.large, ten starts each way, the whole host sampled
+at `-F 20000`, then only r64m's samples): the difference is not in one place. Taken
+together, the cache's own code (`keep`, the sort of the pieces, `memcpy`) is about a
+fifth of it, the allocator's about a fifth, the kernel's handling of memory about a
+third; the rest is thin, over many functions.**
+
+The two profiles are not of the same rate: every program's samples, `dockerd`'s and
+the idle ones too, are 25% to 40% more in the cold one, which was taken first. `perf`
+most likely lowered its rate after the first (the kernel's
+`perf_event_max_sample_rate`); not checked. So each function of the cold profile is
+scaled by the interpreter's `Run::exec` (2,600 against 2,135, a function the cache
+does not change). Scaled that way, the translator's `read` (2,581 against 2,596), the
+JIT's `run` (1,783 against 1,739) and `Scan::dead` (456 against 474) are the same. What
+is more in the cold one, in samples scaled:
+
+| function | cold | no cache | more |
+|---|---|---|---|
+| `cache::keep` | 287 | 0 | 287 |
+| kernel `tlb_flush_mmu_tlbonly` | 575 | 375 | 200 |
+| kernel `_raw_spin_unlock_irqrestore` | 369 | 245 | 124 |
+| `free` | 432 | 337 | 95 |
+| the sort of the pieces (`small_sort_general` on `(u64, u64)`) | 85 | 0 | 85 |
+| `alloc_slot` (musl's allocator) | 318 | 240 | 78 |
+| `realloc` | 303 | 229 | 74 |
+| kernel `clear_page` | 198 | 135 | 63 |
+| `malloc` | 635 | 573 | 62 |
+| `translate_as` | 1,003 | 941 | 62 |
+| `memcpy` | 167 | 109 | 58 |
+| kernel `el0_da` (a fault taken) | 220 | 176 | 44 |
+| in all, r64m's process | 26,655 | 22,865 | 3,790 |
+
+- By the time each process takes (`getrusage`, R090: 168 ms with no cache), 22,865
+  samples are about 13.6 a ms of r64m's time, so the 3,790 more are about 28 ms of
+  time on the processors for a cold start; R090's `getrusage` said 25 ms. A start
+  takes 17 ms more by the clock: some of the cold work is on another processor at once.
+- The listed lines are about 1,300 of the 3,790: `keep` and what it calls (the sort,
+  `memcpy`) 430; the allocator (`malloc`, `free`, `realloc`, `alloc_slot`) 310; the
+  kernel's faults, zeroing and unmapping of pages 430 and more. The rest is under 50
+  samples a function, over many.
+- With a cache in use, `Built::read` is filled for every block (the dead-flag scan
+  notes what it read: R086), one more `Vec` for each block made; the allocator's lines
+  and `translate_as`'s 62 are likely that, not shown.
+- Against the card: not one function. The card's second and third lines are both
+  partly true: the cache's own code is a part, and the kernel's handling of memory is a
+  larger one. What is left is thin and shared out; no one change takes much of it.
+- The cost being weighed: 17 ms on a lone `python3` started from an empty cache, once
+  for each program file, against 36 ms saved on every warm start after it (R089).
+- The instance ran 08:57 to 08:58 (today 23 minutes).
