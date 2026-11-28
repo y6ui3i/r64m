@@ -7080,3 +7080,79 @@ clock.)
   put at the file's end), which saves the faults, zeroing and unmapping of 7.1 MB; and
   packed starts, a sixth off what is written. Each as its own card.
 - The instance ran 08:34 to 08:36 (today 15 minutes).
+
+## R091: new entries written to the file as they are made (2026-11-29)
+
+R090: on Graviton a cold `python3 -c pass` costs 17 ms over no cache: `keep` 8.5 ms,
+`save` 3.6 ms, and the rest the kernel's (3,200 more faults, about 11 ms more system
+time, grown most in TLB flushes and clearing pages). The new entries, 7.1 MB, are held
+in fresh anonymous memory until the end: each of its pages faulted and zeroed when
+first written, all of them unmapped when it is dropped.
+
+- **Hypothesis**: written into the new file as they are made, through one 256 KB
+  buffer used again, the entries cost no fresh pages: the file's pages in the host's
+  cache are not zeroed for a whole write and are not unmapped from the process. The
+  faults then fall by about 1,750 for a cold `python3`, its system time by some ms,
+  and a cold start's cost over no cache by about a third (from 17 ms to 12 or less on
+  Graviton); warm and no cache as they were.
+- **What is changed from before**: `keep` fills the buffer, and when it is full the
+  process's new file (a name of its own, made with `O_EXCL`) is opened, appended to
+  and closed: r64m holds no descriptor the guest could close or take (r64m hides
+  none). The format is `r64mtc04`: the index is at the file's end, so the new entries
+  can be written before it is known. `save` writes what is left in the buffer, then
+  the old file's entries and the index, then the header in place, and renames; where
+  an old entry is dropped, it maps the new file and writes the entries kept to another
+  file, as before. A file of this name left by a process that was killed is removed by
+  a later `save` once it is ten minutes old. A forked child forgets the file with the
+  new blocks.
+- **Next move for each result**:
+  - Cold cost down by a third or more, warm the same → the PR; then packed starts
+  - Faults down but the time not → the faults were not the cost: what is left timed by
+    `perf` with r64m's symbols (run from a path the host has)
+  - Neither down → the anonymous memory was not it: the change dropped, the result kept
+- **Cut-off**: unit tests and every container suite cold and warm on the Mac; the
+  Mac's timing inside r64m; Graviton once, twenty minutes.
+
+Found on the way (2026-11-29, the Mac): every container suite passed by the JIT, cold
+and warm with one cache, but three new files were left in it (0.26, 4.5 and 3.4 MB),
+of processes killed before they saved: the suites' servers, stopped by a signal. Under
+`main` such a process writes nothing; written as made, it leaves its file. The sweep
+was made to take any program's file left so (it had taken only its own program's).
+On the Mac the faults of a cold `python3` fell by about 500, not 1,750 (Docker's VM
+there has pages of 16 KB, by the count), and `keep` and `save` from 6.3 ms to 5.7.
+
+**Result (2026-11-29, Graviton c7g.large): the faults fall as said, and nothing is
+faster by the clock. Not kept: the change is in the history (7b05d89) and reverted
+(ccbb12e).**
+
+Timed inside r64m, a cold `python3 -c pass`, six each, in turn (`main`'s scratch
+build of R090 against this one's):
+
+| | `keep` | `save` | system | minor faults |
+|---|---|---|---|---|
+| `main` | 8.4 to 8.7 ms | 3.6 to 3.8 ms | 38 to 61 ms | 10,330 to 10,650 |
+| written as made | 8.1 to 8.2 ms | 1.2 ms | 33 to 51 ms | 8,680 to 9,040 |
+
+By the bench (`--cache --cold 5`), against `main` (R089's build):
+
+| work | cold, `main` / this | warm, `main` / this |
+|---|---|---|
+| compile | 0.997 | 1.004 |
+| hello | 1.003 | 0.990 |
+| start | 0.998 | 0.994 |
+
+and against no cache (R083): `start` cold 0.123 s against 0.107 s, `hello` 0.265 against
+0.233, `compile` 5.687 against 5.543, as `main` (R089: 0.124, 0.265, 5.642).
+
+- 1,750 faults fewer and 2.7 ms less inside `keep` and `save`, and the start is not
+  faster by the clock: what the process does not pay as faults and an `munmap`, the
+  kernel pays as pages of its own cache, and the start ends no sooner. The card's
+  middle line: the faults were not the cost.
+- Against keeping it anyway: it adds a file kept open by name for the life of every
+  process that makes many blocks, files left by killed processes, and a sweep, for
+  nothing measured.
+- What is left of a cold start's 17 ms on Graviton: `keep`'s 8.5 ms are the one part
+  of it that is known and large. Next, by the card: `perf` with r64m's symbols (r64m
+  run from a path the host has), to say what in `keep` is 680 ns a block on Graviton
+  against 350 on the Mac.
+- The instance ran 08:46 to 08:52, 6 minutes (today 21 minutes).
