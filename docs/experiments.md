@@ -6950,3 +6950,73 @@ and warm are both no cache):
   R087's lone cold measured fairly, which this is; what is left owed is that cost made
   smaller (timed inside r64m: what of the 22 ms is keeping, laying out, writing).
 - The instance ran 08:02 to 08:09, 7 minutes.
+
+## R089: where a cold start's 22 ms go (2026-11-29)
+
+R088, measured fairly on Graviton: `python3 -c pass` from an empty cache takes 0.130 s
+against 0.108 s with no cache; `hello` 0.278 s against 0.232 s. R087 timed the parts
+inside r64m before its change (keeping 12 ms, merging 3, writing 3); nobody has timed
+them since.
+
+- **Hypothesis**: the 22 ms are what the cache adds and nothing else: keeping each
+  block (`cache::keep`, its pieces read from the guest), laying out and writing the
+  file at the end (`cache::save`), and the dead-flag scan noting what it read. Timed
+  inside r64m, those three add up to most of the difference, and the largest of them
+  says what to make cheaper.
+- **What is changed from before**: a scratch build (not committed) that sums the
+  clock around `keep` and around `save`'s layout, write and rename, and says them at
+  the end; the Mac's Docker, `python3 -c pass` ten times each with no cache and from
+  an empty cache.
+- **Next move for each result**:
+  - `keep` the largest → its cost per block (the pieces' allocation, `read_bytes`, the
+    lock) made smaller
+  - `save` the largest → the write: one `write` of the parts with no copy through a
+    buffer, or written by a thread while the guest still runs
+  - The three are much less than the difference → something else differs when a cache
+    is on (the scan, the codegen, the memory): looked for by `perf` on Graviton
+- **Cut-off**: the Mac's timings today; Graviton only to confirm the change.
+
+Timed inside r64m (2026-11-29, the Mac's Docker, a scratch build with a clock around
+`keep` and `save`, a lone `python3 -c pass` from an empty cache on a tmpfs, six times):
+`keep` 8.1 ms for 12,530 blocks (650 ns a block), `save` 3 ms (laying out 0.45 ms,
+writing 7.1 MB 2.5 ms). By the bench, on the same Mac, cold against no cache: 0.070 s
+against 0.058 to 0.059 s. So the two are all of the difference there.
+
+- Reserving 16 MB for the new entries at the first `keep`: no change (8.8, 8.9, 7.9
+  ms against 8.8, 10.0, 7.9). The buffer's growing was not it.
+- Inside `put`, timed apart: the pieces 3.7 ms (two `Vec`s and a sort for each block,
+  24,000 pieces), the header and the guest's bytes 2.3 ms, the words, starts and
+  lookups 2.8 ms (840,000 words, each by its own `extend_from_slice`).
+- Changed: the pieces put in room that is kept from block to block (none allocated,
+  and no sort where nothing was read past the block); the entry's length known first
+  and room made once; the header written as one array; the words, starts and lookups
+  each by one loop over room made for them. `keep` then 4.0 to 4.9 ms (six runs);
+  `save` as before.
+- A cold `python3`'s file is 7.1 MB: words 3.36 MB, starts 1.88 MB, the guest's
+  bytes 0.72 MB, the entries' headers 0.60 MB, the pieces' 0.29 MB, the index 0.20 MB.
+  Packed starts (a short offset from the block for the address) would take about a
+  sixth off.
+- Unit tests pass; every container suite passes by the JIT, cold and then warm with
+  one cache (238 MB).
+
+**Result (2026-11-29, Graviton c7g.large, `--cache --cold 5`): the cold cost is made
+smaller, not small. Against R088's build, cold is 5% faster for `start` and `hello`,
+2% for `compile`; warm and no cache are as they were. Against no cache, a lone cold
+`python3` costs 17 ms (16%) where it cost 22 ms.**
+
+| work | no cache (R083) | cold, R088 | cold, this | cold / no cache | warm, this |
+|---|---|---|---|---|---|
+| compile | 5.509 s | 5.737 s | 5.615 to 5.642 s | 1.019 | 5.001 s |
+| hello | 0.231 s | 0.279 s | 0.265 s | 1.147 | 0.161 s |
+| start | 0.106 s | 0.130 s | 0.124 s | 1.169 | 0.071 s |
+
+- Warm against R088's: 1.001, 1.002, 0.997. No cache against R083's is R088's (warm
+  `b / a`: 1.101, 1.448, 1.516).
+- Against the card: `keep` was the largest, and it was made cheaper; on the Mac it
+  and `save` were all of the difference. On Graviton the rest (17 ms on `start`) is
+  more than the Mac's whole 7 ms would say by the two hosts' ratio (Graviton is about
+  1.7 times the Mac's time here), so not all of it is known.
+- Owed: the rest timed on Graviton (the same clock inside r64m, or `perf`: whether it
+  is the writing to the container's own files, or something that is not the cache's
+  code); then packed starts, a sixth off the file, if writing is the part.
+- The instance ran 08:22 to 08:28, 6 minutes (today 13 minutes).
