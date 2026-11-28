@@ -11,7 +11,7 @@
 //!   cargo xtask uninstall              and taken away again
 //!   cargo xtask status                 whether it is, and what else is registered
 //!   cargo xtask waits                  every process and thread here, and the call each is in
-//!   cargo xtask bench [--this FILE] [--against FILE] [--rounds N] [--cache] [WORK ...]
+//!   cargo xtask bench [--this FILE] [--against FILE] [--rounds N] [--cache] [--cold N] [WORK ...]
 //!                                      the measure: GCC compiling, NetHack built, Python
 //!                                      started, each a number of times, by this tree's r64m
 //!                                      and, in turn with it, another's
@@ -454,35 +454,71 @@ fn load() -> f64 {
     std::fs::read_to_string("/proc/loadavg").ok().and_then(|s| s.split_whitespace().next()?.parse().ok()).unwrap_or(-1.0)
 }
 
-/// Inside the container: each round runs the work once by each r64m named, in turn,
-/// and says how long each took.
+/// Inside the container: each round runs the work once by each r64m named, in turn
+/// (the order turned about every other round), and says how long each took.
 fn bench_inside(args: &[String]) {
-    let work = WORKS.iter().find(|w| Some(w.name) == args.first().map(String::as_str)).unwrap_or_else(|| fail("bench-inside WORK ROUNDS R64M..."));
+    let work = WORKS.iter().find(|w| Some(w.name) == args.first().map(String::as_str)).unwrap_or_else(|| fail("bench-inside WORK ROUNDS COLD R64M..."));
     let rounds: usize = args.get(1).and_then(|n| n.parse().ok()).unwrap_or(work.rounds);
-    // With a cache of translations (`bench --cache`, R084): each r64m runs the work
-    // once first, untimed as a round, to fill it; that run is said as `cold`.
-    if let Some(dir) = std::env::var_os("R64M_CACHE") {
-        use std::os::unix::fs::DirBuilderExt;
-        let _ = std::fs::DirBuilder::new().mode(0o700).recursive(true).create(&dir);
-        for r64m in &args[2..] {
-            let begun = std::time::Instant::now();
-            let status = Command::new(format!("/r/{r64m}")).arg("--quiet").args(work.command).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-            println!("cold {r64m} {:.4} {}", begun.elapsed().as_secs_f64(), status.is_ok_and(|s| s.success()));
-        }
+    let colds: usize = args.get(2).and_then(|n| n.parse().ok()).unwrap_or(1);
+    let builds = &args[3..];
+    // One run of the work by r64m, timed; `cache` is its R64M_CACHE, or none.
+    let run = |r64m: &str, cache: Option<&std::path::Path>| {
+        let mut c = Command::new(format!("/r/{r64m}"));
+        c.arg("--quiet").args(work.command).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        match cache {
+            Some(dir) => c.env("R64M_CACHE", dir),
+            None => c.env_remove("R64M_CACHE"),
+        };
+        let begun = std::time::Instant::now();
+        let status = c.status();
+        (begun.elapsed().as_secs_f64(), status.is_ok_and(|s| s.success()))
+    };
+    // First, untimed and with no cache, one run by every r64m: in a fresh container
+    // the first process pays for reading r64m and the image's files into the host's
+    // memory, and that is no side's cost (R087, R088).
+    for r64m in builds {
+        let (took, ok) = run(r64m, None);
+        println!("first {r64m} {took:.4} {ok}");
     }
-    println!("load {:.2}", load());
-    for _ in 0..rounds {
-        for r64m in &args[2..] {
-            let begun = std::time::Instant::now();
-            let status = Command::new(format!("/r/{r64m}")).arg("--quiet").args(work.command).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-            let took = begun.elapsed().as_secs_f64();
-            match status {
-                Ok(s) if s.success() => println!("time {r64m} {took:.4}"),
-                other => println!("failed {r64m} {other:?}"),
+    // With a cache of translations (`bench --cache`, R084): each r64m runs the work
+    // `colds` times, each from an empty directory of its own, said as `cold`; the
+    // rounds are warm, on the last of them.
+    let base = std::env::var_os("R64M_CACHE").map(PathBuf::from);
+    let mut warm: Vec<Option<PathBuf>> = vec![None; builds.len()];
+    if let Some(base) = &base {
+        use std::os::unix::fs::DirBuilderExt;
+        for i in 0..colds {
+            for (r64m, warm) in in_turn(builds.iter().zip(&mut warm), i) {
+                let dir = base.join(format!("{r64m}-{i}"));
+                let _ = std::fs::DirBuilder::new().mode(0o700).recursive(true).create(&dir);
+                match run(r64m, Some(&dir)) {
+                    (took, true) => println!("cold {r64m} {took:.4}"),
+                    (_, false) => println!("failed {r64m} cold"),
+                }
+                *warm = Some(dir);
             }
         }
     }
     println!("load {:.2}", load());
+    for i in 0..rounds {
+        for (r64m, warm) in in_turn(builds.iter().zip(&warm), i) {
+            match run(r64m, warm.as_deref()) {
+                (took, true) => println!("time {r64m} {took:.4}"),
+                (_, false) => println!("failed {r64m}"),
+            }
+        }
+    }
+    println!("load {:.2}", load());
+}
+
+/// The r64m of a round in turn, the order turned about every other round, so that no
+/// side is always the one that runs just after the other (R088).
+fn in_turn<T>(sides: impl DoubleEndedIterator<Item = T>, round: usize) -> Vec<T> {
+    let mut sides: Vec<T> = sides.collect();
+    if round % 2 == 1 {
+        sides.reverse();
+    }
+    sides
 }
 
 /// The bench image, made if it is not there.
@@ -519,6 +555,8 @@ fn bench(mut args: Vec<String>) -> bool {
     // warm, after one cold run of each r64m (R084). An r64m without it ignores it.
     let cache = args.iter().position(|a| a == "--cache").map(|i| args.remove(i)).is_some();
     let rounds: Option<usize> = option(&mut args, "--rounds").map(|n| n.parse().unwrap_or_else(|_| fail("--rounds N")));
+    // How many cold runs of each r64m, each from an empty cache (R088).
+    let colds: usize = option(&mut args, "--cold").map_or(1, |n| n.parse().unwrap_or_else(|_| fail("--cold N")));
     if let Some(unknown) = args.iter().find(|a| !WORKS.iter().any(|w| w.name == a.as_str())) {
         fail(format_args!("no work named {unknown}: there are {}", WORKS.iter().map(|w| w.name).collect::<Vec<_>>().join(", ")));
     }
@@ -556,7 +594,7 @@ fn bench(mut args: Vec<String>) -> bool {
         if cache {
             c.args(["-e", "R64M_CACHE=/var/cache/r64m"]);
         }
-        c.args(["--entrypoint", "/r/xtask", work.image, "bench-inside", work.name, &n]).args(&builds);
+        c.args(["--entrypoint", "/r/xtask", work.image, "bench-inside", work.name, &n, &colds.to_string()]).args(&builds);
         eprintln!("xtask: {c:?}");
         let out = c.output().unwrap_or_else(|e| fail(format_args!("docker: {e}")));
         let text = String::from_utf8_lossy(&out.stdout);
@@ -564,7 +602,7 @@ fn bench(mut args: Vec<String>) -> bool {
         let mut medians = Vec::new();
         for build in &builds {
             let mut times: Vec<f64> = text.lines().filter_map(|l| l.strip_prefix("time ")?.strip_prefix(build)?.trim().parse().ok()).collect();
-            let failed = text.lines().filter(|l| l.starts_with(&format!("failed {build} "))).count();
+            let failed = text.lines().filter(|l| l.strip_prefix("failed ").and_then(|l| l.split(' ').next()) == Some(build)).count();
             if times.is_empty() || failed > 0 {
                 ok = false;
                 eprintln!("xtask: {} by {build}: {failed} runs failed\n{text}{}", work.name, String::from_utf8_lossy(&out.stderr));
@@ -575,11 +613,27 @@ fn bench(mut args: Vec<String>) -> bool {
             println!("{:<8} {:<6} {:>3} {:>9.3} {:>9.3} {:>9.3} {:>6.1}% {:>9}", work.name, build, times.len(), least, median, most, 100.0 * (most - least) / median, loads.join("→"));
             history += &format!("{when},{rev},{host},{},{},{},{least:.4},{median:.4},{most:.4},{}\n", work.name, if *build == "a" { if cache { "this, cache warm".to_string() } else { "this".to_string() } } else { against.as_ref().map(|p| p.display().to_string()).unwrap_or_default() }, times.len(), loads.join(" "));
         }
-        for line in text.lines().filter(|l| l.starts_with("cold ")) {
-            println!("{:<8} {line}", work.name);
-        }
         if let [a, b] = medians[..] {
             println!("{:<8} b / a {:>40.3}", work.name, b / a);
+        }
+        // The cold runs, each from an empty cache, as a line of their own (R088).
+        let mut cold_medians = Vec::new();
+        for build in builds.iter().filter(|_| cache) {
+            let mut times: Vec<f64> = text.lines().filter_map(|l| l.strip_prefix("cold ")?.strip_prefix(build)?.trim().parse().ok()).collect();
+            if times.is_empty() {
+                continue;
+            }
+            let (least, median, most) = spread(&mut times);
+            cold_medians.push(median);
+            println!("{:<8} {:<6} {:>3} {:>9.3} {:>9.3} {:>9.3} {:>6.1}%", work.name, format!("{build} cold"), times.len(), least, median, most, 100.0 * (most - least) / median);
+            history += &format!("{when},{rev},{host},{},{},{},{least:.4},{median:.4},{most:.4},\n", work.name, if *build == "a" { "this, cache cold".to_string() } else { format!("{}, cache cold", against.as_ref().map(|p| p.display().to_string()).unwrap_or_default()) }, times.len());
+        }
+        if let [a, b] = cold_medians[..] {
+            println!("{:<8} b / a cold {:>35.3}", work.name, b / a);
+        }
+        // The untimed first runs, for seeing what they cost.
+        for line in text.lines().filter(|l| l.starts_with("first ")) {
+            println!("{:<8} {line}", work.name);
         }
     }
     let file = root().join("target/bench/history.csv");

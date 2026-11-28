@@ -12,10 +12,20 @@ cargo xtask bench --rounds 3 start                 # fewer or more rounds than t
 cargo xtask bench --cache --against old/r64m       # with a cache of translations, warm
 ```
 
-With `--cache` the container is given `R64M_CACHE` (ADR 0021, R084): each r64m runs
-every work once untimed to fill the cache, said as `cold` with its time, and the
-rounds are warm. An r64m from before R084 ignores the variable, so `--against` it
-compares warm with no cache at all.
+Before anything is timed, every r64m runs the work once, untimed and with no cache
+(said as `first`): in a fresh container the first process pays for reading r64m and
+the image's files into the host's memory, and that would fall on the side named first
+(R087, R088).
+
+With `--cache` the container is given `R64M_CACHE` (ADR 0021, R084): each r64m then
+runs the work `--cold N` times (1 if not given), each from an empty directory of its
+own, said as a `cold` row with its least, median and most; the rounds are warm, on the
+last of those directories. An r64m from before R084 ignores the variable, so
+`--against` it compares cold and warm with no cache at all.
+
+```sh
+cargo xtask bench --cache --cold 5 --against ./r64m start   # A/A: the same r64m twice
+```
 
 | work | what is timed | image | rounds |
 |---|---|---|---|
