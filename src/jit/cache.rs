@@ -35,6 +35,14 @@ pub(crate) struct New {
     data: Vec<u8>,
     /// Each block's key and where its entry begins in `data`, in the order made.
     index: Vec<(u64, usize)>,
+    /// The pieces of the block being kept, the same room each time (R089).
+    pieces: Vec<(u64, u64)>,
+}
+
+impl New {
+    const fn none() -> New {
+        New { data: Vec::new(), index: Vec::new(), pieces: Vec::new() }
+    }
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -46,7 +54,7 @@ impl New {
     }
 }
 
-static NEW: Mutex<New> = Mutex::new(New { data: Vec::new(), index: Vec::new() });
+static NEW: Mutex<New> = Mutex::new(New::none());
 
 /// The new blocks, held over a fork, that no other thread holds them as the child
 /// is copied (R064's way to a child that waits for ever; R087).
@@ -155,19 +163,28 @@ pub(crate) fn find_in(b: &[u8], n: usize, key: u64, m: &Mem) -> Option<Built> {
     None
 }
 
-/// The pieces of the guest's code a block was made from: its own instructions and
-/// each one read past them (`Built::read`), in order, those that touch made one.
-fn pieces(rip: u64, b: &Built) -> Vec<(u64, u64)> {
-    let mut all: Vec<(u64, u64)> = std::iter::once((rip, b.end)).chain(b.read.iter().copied()).collect();
-    all.sort_unstable();
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(all.len());
-    for (from, to) in all {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+/// The pieces of the guest's code a block was made from, into `out`: its own
+/// instructions and each one read past them (`Built::read`), in order, those that
+/// touch made one. Nothing is allocated once `out` has room (R089).
+fn pieces(rip: u64, b: &Built, out: &mut Vec<(u64, u64)>) {
+    out.clear();
+    out.push((rip, b.end));
+    if b.read.is_empty() {
+        return;
+    }
+    out.extend_from_slice(&b.read);
+    out.sort_unstable();
+    let mut last = 0;
+    for i in 1..out.len() {
+        let (from, to) = out[i];
+        if from <= out[last].1 {
+            out[last].1 = out[last].1.max(to);
+        } else {
+            last += 1;
+            out[last] = (from, to);
         }
     }
-    out
+    out.truncate(last + 1);
 }
 
 /// An entry: end, seen (two words, the first above the second if none), then body
@@ -219,8 +236,9 @@ pub fn keep(key: u64, rip: u64, b: &Built, m: &Mem) {
         return;
     }
     if let Ok(mut new) = NEW.lock() {
+        let new = &mut *new;
         let at = new.data.len();
-        if put(&mut new.data, rip, b, m) {
+        if put(&mut new.data, &mut new.pieces, rip, b, m) {
             new.index.push((key, at));
         }
     }
@@ -230,25 +248,34 @@ pub fn keep(key: u64, rip: u64, b: &Built, m: &Mem) {
 #[cfg(test)]
 pub(crate) fn entry(rip: u64, b: &Built, m: &Mem) -> Option<Vec<u8>> {
     let mut e = Vec::new();
-    put(&mut e, rip, b, m).then_some(e)
+    put(&mut e, &mut Vec::new(), rip, b, m).then_some(e)
 }
 
 /// A block's entry written at the end of `e`; false, and `e` as it was, if its
-/// bytes cannot be read.
-fn put(e: &mut Vec<u8>, rip: u64, b: &Built, m: &Mem) -> bool {
+/// bytes cannot be read. `pieces` is room for the pieces. Its length is known
+/// before it is written, so `e` grows once, and each list goes in by one loop
+/// (R089: written a word at a time, keeping was 650 ns a block).
+fn put(e: &mut Vec<u8>, pieces: &mut Vec<(u64, u64)>, rip: u64, b: &Built, m: &Mem) -> bool {
     let begun = e.len();
-    let pieces = pieces(rip, b);
+    self::pieces(rip, b, pieces);
+    let guest: usize = pieces.iter().map(|&(from, to)| 12 + (to - from) as usize).sum();
+    let (nw, nsp, nl) = (b.words.len(), b.starts.len() + b.pads.len(), b.lookups.len());
+    e.reserve(48 + guest + 4 * nw + 12 * nsp + 4 * nl);
     let (lo, hi) = b.seen.unwrap_or((1, 0));
-    for v in [b.end, lo, hi] {
-        e.extend_from_slice(&v.to_le_bytes());
+    let mut head = [0u8; 48];
+    for (i, v) in [b.end, lo, hi].into_iter().enumerate() {
+        head[8 * i..8 * i + 8].copy_from_slice(&v.to_le_bytes());
     }
-    for v in [b.body, pieces.len() as u32, b.words.len() as u32, b.starts.len() as u32, b.pads.len() as u32, b.lookups.len() as u32] {
-        e.extend_from_slice(&v.to_le_bytes());
+    for (i, v) in [b.body, pieces.len() as u32, nw as u32, b.starts.len() as u32, b.pads.len() as u32, nl as u32].into_iter().enumerate() {
+        head[24 + 4 * i..28 + 4 * i].copy_from_slice(&v.to_le_bytes());
     }
-    for (from, to) in pieces {
+    e.extend_from_slice(&head);
+    for &(from, to) in pieces.iter() {
         let len = (to - from) as usize;
-        e.extend_from_slice(&from.to_le_bytes());
-        e.extend_from_slice(&(len as u32).to_le_bytes());
+        let mut at = [0u8; 12];
+        at[..8].copy_from_slice(&from.to_le_bytes());
+        at[8..].copy_from_slice(&(len as u32).to_le_bytes());
+        e.extend_from_slice(&at);
         let at = e.len();
         e.resize(at + len, 0);
         if m.read_bytes(from, &mut e[at..]).is_err() {
@@ -256,15 +283,21 @@ fn put(e: &mut Vec<u8>, rip: u64, b: &Built, m: &Mem) -> bool {
             return false;
         }
     }
-    for w in &b.words {
-        e.extend_from_slice(&w.to_le_bytes());
+    let at = e.len();
+    e.resize(at + 4 * nw, 0);
+    for (d, w) in e[at..].chunks_exact_mut(4).zip(&b.words) {
+        d.copy_from_slice(&w.to_le_bytes());
     }
-    for (w, a) in b.starts.iter().chain(&b.pads) {
-        e.extend_from_slice(&w.to_le_bytes());
-        e.extend_from_slice(&a.to_le_bytes());
+    let at = e.len();
+    e.resize(at + 12 * nsp, 0);
+    for (d, (w, a)) in e[at..].chunks_exact_mut(12).zip(b.starts.iter().chain(&b.pads)) {
+        d[..4].copy_from_slice(&w.to_le_bytes());
+        d[4..].copy_from_slice(&a.to_le_bytes());
     }
-    for l in &b.lookups {
-        e.extend_from_slice(&l.to_le_bytes());
+    let at = e.len();
+    e.resize(at + 4 * nl, 0);
+    for (d, l) in e[at..].chunks_exact_mut(4).zip(&b.lookups) {
+        d.copy_from_slice(&l.to_le_bytes());
     }
     true
 }
@@ -277,7 +310,7 @@ fn put(e: &mut Vec<u8>, rip: u64, b: &Built, m: &Mem) -> bool {
 pub fn save() {
     let Some(k) = KEPT.get() else { return };
     let new = match NEW.lock() {
-        Ok(mut new) => std::mem::replace(&mut *new, New { data: Vec::new(), index: Vec::new() }),
+        Ok(mut new) => std::mem::replace(&mut *new, New::none()),
         Err(_) => return,
     };
     if new.index.is_empty() || new.index.len() * 64 < k.n {
@@ -360,7 +393,7 @@ fn layout<'a>(b: &'a [u8], n: usize, new: &'a New) -> Option<(Vec<u8>, Vec<&'a [
 
 #[cfg(test)]
 pub(crate) fn merged(b: &[u8], n: usize, new: &[(u64, Vec<u8>)]) -> Option<Vec<u8>> {
-    let mut each = New { data: Vec::new(), index: Vec::new() };
+    let mut each = New::none();
     for (key, e) in new {
         each.index.push((*key, each.data.len()));
         each.data.extend_from_slice(e);
