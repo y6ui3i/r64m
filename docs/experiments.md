@@ -7266,3 +7266,42 @@ interpreter (511 GB) downwards, and never anywhere else: 8 TB cannot be taken of
   - The cache of translations misses more (blocks kept by address) → measured, said
 - **Cut-off**: unit tests for the placing; the loop; all container suites three ways;
   today.
+
+**Result (2026-11-29, the Mac): as supposed. A mapping is put in free room and never
+over what is there; the loop that stopped r64m at 200 GB ends well at 2,000; MariaDB
+starts and answers as on the real machine.**
+
+- `Mem` says where room is free (`free_under`, `free_above`, `mapped_in`: the list of
+  regions is in order). A mapping with no address asked takes the highest free room
+  under the first place (256 MB under the interpreter) and a gigabyte above the heap's
+  end; with none there, the lowest above 2^39 and under the stack. `mmap`, `mremap`
+  when it moves and `shmat` hold the process's lock from the asking to the mapping,
+  with the thread's list brought up to date first. `brk` leaves the break where it is
+  if its new pages are not free.
+- `MAP_FIXED_NOREPLACE` was taken as `MAP_FIXED` and mapped over what was there; it is
+  refused with EEXIST now, as Linux refuses it. (The JVM asks for its heap so, once,
+  at 0x82e00000: free in every run looked at, so this was not R085's fault.)
+- With nothing unmapped the places are the ones they were: each under the last. The
+  test of that is unchanged and passes.
+- Python, `mmap.mmap(-1, 1 << 30).close()` 200 times and 2,000 times: `ok` both (before:
+  a fetch from address 0 at 200; hal: `ok`).
+- MariaDB 11.8's session (a data directory made, the server started, a table of two
+  thousand rows asked, shut down): line for line hal's. Its 8 TB is at 2^39.
+- Unit tests: 128 pass (two new: room used again, a thousand gigabytes mapped and
+  unmapped at one place, more than fits under the interpreter put above it, all of
+  the reservation refused, `MAP_FIXED_NOREPLACE` refused over a mapping; the heap not
+  grown into a mapping).
+- A fault of this change's own, found by the suites and put right: `shmat` asked for
+  the process's lock again while it held it (to note the segment), and the thread
+  waited for itself. PostgreSQL's case (`postgres --check` attaches a System V
+  segment) did not end: the interpreter's way was stopped at its thirty minutes, and
+  the checked JIT's was waiting when the run was ended by hand. The segment is noted
+  by the lock that is held. No unit test reaches `shmat` (it is Linux's alone and
+  needs a segment): PostgreSQL's case is what holds it.
+- Every container suite, the three ways, with that put right: 315 cases pass, none
+  fails (run whole a second time; the first run, before it, had passed the 312 that
+  are not PostgreSQL's).
+- Not done here, and Linux does it: an address asked without `MAP_FIXED` (a hint) is
+  not tried first; r64m puts the mapping where it would with none asked. Programs
+  that hint (Go's heap, the JVM) take what they are given. Its own card if a program
+  is found that needs it.

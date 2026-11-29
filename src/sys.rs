@@ -58,8 +58,9 @@ pub struct Proc {
     /// began.
     brk: u64,
     brk_start: u64,
-    /// Below here the next mapping without an address of its own is put: they go
-    /// downwards from under the interpreter, as Linux's do.
+    /// Under here a mapping without an address of its own is put, in the highest
+    /// free room: they go downwards from under the interpreter, as Linux's do, and
+    /// room that was unmapped is used again (R095).
     mmap_top: u64,
     /// What the program asked to be done at each signal (`rt_sigaction`): the
     /// handler, the flags, the restorer and the mask, as it gave them. Kept and given
@@ -381,6 +382,11 @@ fn brk(m: &mut Mem, s: &mut Sys, to: u64) -> u64 {
     }
     let (old, new) = (p.brk.next_multiple_of(PAGE), to.next_multiple_of(PAGE));
     let done = if new > old {
+        // Not into what is mapped: the break stays, as Linux leaves it (R095).
+        m.sync();
+        if m.mapped_in(old, new) {
+            return p.brk;
+        }
         m.map(old, new - old, crate::mem::R | crate::mem::W)
     } else if new < old {
         s.change(new, old);
@@ -392,6 +398,26 @@ fn brk(m: &mut Mem, s: &mut Sys, to: u64) -> u64 {
         p.brk = to;
     }
     p.brk
+}
+
+/// How far above the heap's end mappings without an address keep, that the heap may
+/// grow; and where the room above the interpreter begins, which is used when there
+/// is none below (a reservation of terabytes: R095, MariaDB's).
+const HEAP_ROOM: u64 = 1 << 30;
+const HIGH: u64 = 1 << 39;
+const EEXIST: u64 = 17;
+
+/// Where a mapping of `size` bytes with no address asked is put: the highest free
+/// room under the first place and above the heap, or else the lowest above the
+/// interpreter and under the stack. Never where something is (R095: they went one
+/// under the other and never back, and after 146 GB in all the next was put over
+/// the program). The process's lock is to be held from here until it is mapped, so
+/// that no other thread is given the same room.
+fn place(m: &mut Mem, p: &Proc, size: u64) -> Result<u64, u64> {
+    m.sync();
+    let floor = p.brk.next_multiple_of(PAGE) + HEAP_ROOM;
+    let under_stack = m.size().saturating_sub(crate::elf::STACK_SIZE + (256 << 20));
+    m.free_under(floor, p.mmap_top, size).or_else(|| m.free_above(HIGH, under_stack, size)).ok_or(ENOMEM)
 }
 
 const MAP_SHARED: u64 = 1;
@@ -423,17 +449,23 @@ fn mmap(m: &mut Mem, s: &mut Sys, addr: u64, len: u64, prot: u64, flags: u64, fd
     if file && flags & MAP_SHARED != 0 && prot & crate::mem::W != 0 && !shared {
         return Err(ENOSYS);
     }
+    // Held until the mapping is made, so that no other thread is given the same room.
+    let proc = s.proc.clone();
+    let held = proc.lock().unwrap_or_else(|e| e.into_inner());
     let at = if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
         if addr % PAGE != 0 {
             return Err(EINVAL);
         }
+        // "Not over anything": refused where something is, as Linux refuses it.
+        if flags & MAP_FIXED_NOREPLACE != 0 {
+            m.sync();
+            if m.mapped_in(addr, addr.saturating_add(size)) {
+                return Err(EEXIST);
+            }
+        }
         addr
     } else {
-        // Taken at once, so that no other thread is given the same.
-        let mut p = s.proc();
-        let at = p.mmap_top.checked_sub(size).ok_or(ENOMEM)?;
-        p.mmap_top = at;
-        at
+        place(m, &held, size)?
     };
     if shared {
         m.map_shared(at, size, prot, file.then_some((fd as i32, offset))).map_err(map_errno)?;
@@ -525,13 +557,11 @@ fn mremap(m: &mut Mem, s: &mut Sys, old: u64, old_len: u64, new_len: u64, flags:
     if flags & MAYMOVE == 0 {
         return Err(ENOMEM);
     }
-    let to = {
-        let mut p = s.proc();
-        let to = p.mmap_top.checked_sub(now).ok_or(ENOMEM)?;
-        p.mmap_top = to;
-        to
-    };
+    let proc = s.proc.clone();
+    let held = proc.lock().unwrap_or_else(|e| e.into_inner());
+    let to = place(m, &held, now)?;
     m.map(to, now, crate::mem::R | crate::mem::W).map_err(map_errno)?;
+    drop(held);
     let mut held = vec![0u8; was as usize];
     m.read_bytes(old, &mut held).map_err(|_| EFAULT)?;
     m.write_bytes(to, &held).map_err(|_| EFAULT)?;
@@ -557,21 +587,17 @@ fn shmat(m: &mut Mem, s: &mut Sys, id: u64, addr: u64, flags: u64) -> Result<u64
     if size == 0 || addr % PAGE != 0 {
         return Err(EINVAL);
     }
-    let at = if addr != 0 {
-        addr
-    } else {
-        let mut p = s.proc();
-        let at = p.mmap_top.checked_sub(size).ok_or(ENOMEM)?;
-        p.mmap_top = at;
-        at
-    };
+    let proc = s.proc.clone();
+    let mut held = proc.lock().unwrap_or_else(|e| e.into_inner());
+    let at = if addr != 0 { addr } else { place(m, &held, size)? };
     let prot = if flags & READ_ONLY != 0 { crate::mem::R } else { crate::mem::R | crate::mem::W };
     m.adopt(at, size, prot, |host| {
         let got = unsafe { libc::shmat(id as i32, host as *const libc::c_void, (flags & READ_ONLY) as i32 | libc::SHM_REMAP) };
         if got as isize == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
     })
     .map_err(map_errno)?;
-    s.proc().segments.insert(at, size);
+    // (By the lock that is held: asked for again here, the thread waited for itself.)
+    held.segments.insert(at, size);
     s.change(at, at + size);
     Ok(at)
 }
@@ -848,6 +874,55 @@ mod tests {
         assert_eq!(ask(&mut c, &mut m, &mut s, 9, &[0x10_0800, 4096, 3, 0x32, u64::MAX, 0]), EINVAL.wrapping_neg());
         assert_eq!(ask(&mut c, &mut m, &mut s, 9, &[0, 4096, 8, 0x22, u64::MAX, 0]), EINVAL.wrapping_neg());
         assert_eq!(ask(&mut c, &mut m, &mut s, 10, &[0x10_0000, 4096, 3]), ENOMEM.wrapping_neg());
+    }
+
+    #[test]
+    fn a_mapping_is_put_in_free_room_and_never_over_what_is_there() {
+        let (mut c, mut m, mut s) = guest();
+        let map = |c: &mut Cpu, m: &mut Mem, s: &mut Sys, len: u64| ask(c, m, s, 9, &[0, len, 3, 0x22, u64::MAX, 0]);
+        // Room that was unmapped is used again: the same place for the same size.
+        let (a, b) = (map(&mut c, &mut m, &mut s, 1 << 20), map(&mut c, &mut m, &mut s, 4096));
+        assert_eq!(ask(&mut c, &mut m, &mut s, 11, &[a, 1 << 20]), 0);
+        assert_eq!(map(&mut c, &mut m, &mut s, 1 << 20), a);
+        // What does not fit there goes under what is mapped, not over it.
+        assert_eq!(ask(&mut c, &mut m, &mut s, 11, &[a, 1 << 20]), 0);
+        let wide = map(&mut c, &mut m, &mut s, 2 << 20);
+        assert_eq!(wide + (2 << 20), b);
+        m.write_u64(b, 7).unwrap();
+        // Mapped and unmapped a thousand times, a gigabyte each (R095: after 146 GB
+        // in all the next one was put over the program): always the same place.
+        let first = map(&mut c, &mut m, &mut s, 1 << 30);
+        for _ in 0..1000 {
+            assert_eq!(ask(&mut c, &mut m, &mut s, 11, &[first, 1 << 30]), 0);
+            assert_eq!(map(&mut c, &mut m, &mut s, 1 << 30), first);
+        }
+        assert_eq!(m.read_u64(b), Ok(7));
+        // More than there is under the interpreter (InnoDB's reservation): above it,
+        // where the reservation has the room; and refused where it has not.
+        let huge = m.size() / 4;
+        let got = map(&mut c, &mut m, &mut s, huge);
+        if huge > INTERP_AT {
+            assert!(got >= HIGH && got + huge < m.size(), "{got:#x}");
+        }
+        let all = m.size();
+        assert_eq!(map(&mut c, &mut m, &mut s, all), ENOMEM.wrapping_neg());
+        // "Not over anything" (MAP_FIXED_NOREPLACE) is refused where something is.
+        assert_eq!(ask(&mut c, &mut m, &mut s, 9, &[b, 4096, 3, 0x10_0022, u64::MAX, 0]), EEXIST.wrapping_neg());
+        assert_eq!(m.read_u64(b), Ok(7));
+    }
+
+    #[test]
+    fn the_heap_does_not_grow_into_what_is_mapped() {
+        let (mut c, mut m, mut s) = guest();
+        let brk = ask(&mut c, &mut m, &mut s, 12, &[0]);
+        let next = brk.next_multiple_of(4096) + 2 * 4096;
+        // Something mapped two pages above the heap's end, at an address asked for.
+        assert_eq!(ask(&mut c, &mut m, &mut s, 9, &[next, 4096, 3, 0x32, u64::MAX, 0]), next);
+        m.write_u64(next, 5).unwrap();
+        // Up to it the heap grows; into it, the break stays where it was.
+        assert_eq!(ask(&mut c, &mut m, &mut s, 12, &[next]), next);
+        assert_eq!(ask(&mut c, &mut m, &mut s, 12, &[next + 4096]), next);
+        assert_eq!(m.read_u64(next), Ok(5));
     }
 
     #[test]
