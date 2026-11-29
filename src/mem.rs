@@ -868,6 +868,45 @@ impl Mem {
 
     /// The index of the first region that ends after `addr`: the one that holds `addr`
     /// if any does, else the next one up.
+    /// The highest room of `size` bytes in `[lo, hi)` that nothing is mapped in: where
+    /// it begins (R095). The list is in order, and this thread's copy of it is to be
+    /// up to date (`sync`).
+    pub fn free_under(&self, lo: u64, hi: u64, size: u64) -> Option<u64> {
+        let mut top = hi.min(self.size);
+        for r in self.regions[..self.regions.partition_point(|r| r.start < top)].iter().rev() {
+            let bottom = r.end.max(lo);
+            if top >= bottom && top - bottom >= size {
+                return Some(top - size);
+            }
+            top = top.min(r.start);
+            if top <= lo {
+                return None;
+            }
+        }
+        (top > lo && top - lo >= size).then(|| top - size)
+    }
+
+    /// The lowest such room in `[lo, hi)`.
+    pub fn free_above(&self, lo: u64, hi: u64, size: u64) -> Option<u64> {
+        let hi = hi.min(self.size);
+        let mut at = lo;
+        for r in &self.regions[self.first_ending_after(lo)..] {
+            if r.start >= hi {
+                break;
+            }
+            if r.start > at && r.start - at >= size {
+                return Some(at);
+            }
+            at = at.max(r.end);
+        }
+        (hi > at && hi - at >= size).then_some(at)
+    }
+
+    /// Whether anything is mapped in `[start, end)`.
+    pub fn mapped_in(&self, start: u64, end: u64) -> bool {
+        self.regions[self.first_ending_after(start)..].first().is_some_and(|r| r.start < end)
+    }
+
     fn first_ending_after(&self, addr: u64) -> usize {
         self.regions.partition_point(|r| r.end <= addr)
     }
