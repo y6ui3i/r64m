@@ -8017,3 +8017,101 @@ into the block's own page.
     `set_code` and `add_osr_nmethod` it reaches for which `entry_bci`, and where
     stores were refused)
 - **Cut-off**: the tests today; any run of `keytool` ten minutes.
+
+**Result (2026-11-30, the Mac): found, and fixed. The comparison's record was not
+written, and the interpreter, going on from a refused store, read the one before
+it.**
+
+1. The bytes as first tried (from 0x5d81d4, then from the block's own beginning at
+   0x5d81cb; the stores into the block's own page and beside it; unordered and
+   ordered; on the Mac and in an arm64 Linux container, there with the method's page
+   marked as another thread's code): right every way. The hypothesis as written was
+   not enough.
+2. So `keytool` itself, by a scratch build (not kept) that wrote, for every thread
+   inside `ciEnv::register_method`, each arrival at a block of that function, each
+   refused store, and the arrivals at `Method::set_code`,
+   `InstanceKlass::add_osr_nmethod` and `os::breakpoint`; no joins and no table, so
+   that every arrival is seen. The first run failed, and held it: of 354
+   registrations one was of a method compiled for a loop (`entry_bci` 135) that
+   reached `set_code`, and its method is the one whose entry `os::breakpoint` was
+   later called from.
+
+   ```
+   REG bci=135
+   at 5d81cb                                   the block: test r14, r14; je; ... cmp; mov
+   refused beside at jvm+5d81ff   ZF=1         the first store refused; ZF is already 1
+   at 5d8203, at 5d820a, at 5d8568             the jump taken
+   SET_CODE nm=7fd92acf90
+   ```
+
+   In that run the store at 0x5d81ff was refused in 13 registrations, and after
+   every one ZF was 1 and the jump was taken: rightly for the twelve with
+   `entry_bci` -1, wrongly for the one without. Not a matter of chance once the
+   store is refused: the flags the interpreter had were not the comparison's.
+3. What the test lacked: in the JVM the flags are written again on both ways after
+   the jump before anything reads them. The test ended in `syscall` on both ways,
+   which keeps them alive, as R085's three tests do. With a `cmp eax, eax` put on
+   both ways the test fails at once, in its first case, on the Mac.
+4. The fault (`translate.rs`, `Scan::dead`): an instruction's record of the flags
+   is not written when the flags are dead after it, and they count as dead when
+   the only reader is a jump of the same block that the host's flags answer. The
+   reading went on past a `mov` to memory as past any instruction that leaves the
+   flags alone. But a store the host refuses leaves the block there, and the
+   interpreter runs what follows: it answers the jump from the record, which is the
+   one before the comparison's (here the `or` that gathers the flags' byte: zero,
+   so "equal"). R054 found the same for a long `REP MOVSB` and it was fixed for that
+   instruction alone.
+5. The fix: past an instruction that reads or writes memory (not LEA) the host's
+   flags are no longer taken to answer a later jump, so the record is written. A
+   load is in it as well: it leaves a block only by a fault of the guest's own, and
+   the handler is then given the flags.
+6. With the fix, the same scratch build, twelve runs of `keytool`, `--jit-hot=1`:
+   twelve pass. In them 327 registrations for a loop, 14 of which had the store at
+   the decision refused: all 14 reached `add_osr_nmethod`. `os::breakpoint` was
+   never called. (Before: one such registration in one run, and it went wrong.)
+7. The test (`the_jvms_decision_where_a_compiled_method_is_put`) is the JVM's own
+   bytes with the flags dead after the jump; it fails without the fix and passes
+   with it.
+
+8. The tree's own build (no scratch), `keytool`, `--jit-hot=1`, fixed random, twelve
+   runs each, three at a time, one after the other on the same Mac: without the fix
+   3 of 12 fail; with it 0 of 12. (The rate alone would not say it, R085: point 6
+   does.)
+9. Everything, with the fix (the Mac): 134 unit tests, 116 traces, 39 primitives;
+   every container suite by the interpreter, the JIT and the checked JIT: none
+   fails.
+10. The cost (`cargo xtask bench --against` the tree without the fix): `compile`
+    2.675 s against 2.640 (the median of 8; they spread 3% and 7%), `hello` 0.133
+    against 0.135 (of 10; 11% and 10%). Within what one build differs from itself
+    by: kept for loads and stores both.
+
+Against what R085 and R098 saw. Explained: `libjvm` `exact` passes (with it every
+record is written); `--jit-hot=1` fails most and the default seldom (the code
+cache's pages are closed sooner and more often); no replacement on the stack passes
+(no method for a loop is registered, and for an ordinary one the wrong record said
+"equal", which is right); the Mac's rate moved with its load (whether another
+thread had a block in that page at that moment). Guessed, not looked into: why C1
+alone passed six in six though C1 too compiles for loops (perhaps such a method of
+C1's can be entered as an ordinary one), and why no background compilation passed
+six in six (the storing thread then holds the blocks itself, which is the other
+way of a refused store and has the same fault in the test).
+
+Not done:
+- Graviton (8 in 10 failed there): not run with the fix. The instance is stopped
+  and is the owner's to start.
+- A `push` or a `call` (a store to the stack) and an instruction that leaves a
+  block for the interpreter for another reason than memory are as before. A store
+  to the stack is refused only if the stack shares a host page with translated
+  code; not seen, not ruled out.
+- `keytool` under `--jit-hot=1` is not made a case of the Java suite here.
+
+**The cost of the fix, before it is measured (R100, the same day).** The fix found
+(below) makes more comparisons write their record: every one with an instruction
+that touches memory between it and its jump. Measured by `cargo xtask bench
+--against` the same tree without the fix, `compile` and `hello`.
+
+- Within what two runs of one build differ by → kept as it is (loads and stores)
+- Slower than that → narrowed to stores (the refusal is r64m's own doing, every
+  time; a load leaves a block only by a fault of the guest's), measured again, and
+  the loads written down as owed
+- Cut-off: the two works, their own rounds.
