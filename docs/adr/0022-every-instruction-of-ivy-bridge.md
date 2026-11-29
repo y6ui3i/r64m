@@ -1,8 +1,9 @@
-# 0022: Every instruction an Ivy Bridge has, in the interpreter first; then CPUID says Ivy Bridge
+# 0022: Every instruction an Ivy Bridge has, in the interpreter first; then CPUID says Ivy Bridge, and the JIT takes what is slow
 
-**Status**: proposed (2026-11-30). The owner's decision of 2026-11-29 is the first
-three points; points 5 and 6 each hold two ways and wait for the owner's word.
-Nothing is built until this is accepted.
+**Status**: accepted (2026-11-30, the owner: 「GOと受け取って良い」; of CPUID:
+「CPUIDはオプションで名乗れるようにして良い」; of an instruction that is not there:
+「SIGKILLでも良いが死んだ理由を自分で理解できるなら良い」, read here as SIGILL, the
+signal the real machine sends; and of the order: 「実装→ベンチ→最適化かなぁ?」)
 
 ## Context
 
@@ -104,55 +105,49 @@ hal, and then make fast what `--jit-why` counts as slow.
      the interpreter gets them right in this work, or the tables could not be
      hal's.
 
-5. **CPUID: when it changes, and whether there is a switch.** Two ways; the owner
-   leans to (a).
-   - **(a) At once, and no other.** While the work goes on CPUID says v1, as today.
-     When every row of the table is held to hal, CPUID becomes hal's, in one change:
-     leaf 1, leaf 7, leaf 0Dh (the XSAVE area's layout), the brand string, and
-     `AT_HWCAP2` and the rest of what the kernel says. Programs become slower where
-     their libraries now choose instructions that only the interpreter has; that is
-     measured, and made fast after (point 2). There is one r64m and it is one
-     CPU.
-   - **(b) The same, with a switch that names the CPU: `--cpu=v1`** (and the
-     environment's word for it, since a container's programs are started by
-     `execve`). The default is Ivy Bridge, as in (a). The switch is for two things.
-     Measuring: the same image by the same r64m with the old and the new answer
-     says what the new paths cost, where otherwise the comparison is between two
-     builds. A way back: an image that ran yesterday and does not run today runs
-     again by one word while the fault is found.
-     What it costs: a second set of answers to keep true (CPUID, `AT_HWCAP`,
-     `/proc/cpuinfo` if it is ever given), a second way through every suite or an
-     untested one, and a CPU that is not hal: "v1" is a real level but no machine
-     here is one, so under the switch r64m says what it cannot be held to. (It says
-     that today.) If (b), then only these two names, each a whole CPU, never single
-     features: no `--cpu=ivybridge,-avx`.
-   - Claude proposes (b), with `v1` run by the weekly job only, and taken out again
-     when the JIT has caught up, if it has not earned its keep. The owner decides.
+5. **CPUID is raised once, and an option names another CPU.** While the work goes
+   on CPUID says v1, as today. When every row of the table is held to hal, CPUID
+   becomes hal's, in one change: leaf 1, leaf 7, leaf 0Dh (the XSAVE area's layout),
+   the brand string, and `AT_HWCAP2` and the rest of what the kernel says.
+   - An option names the CPU r64m says it is: `--cpu=v1` (and the environment's
+     word for it, since a container's programs are started by `execve`). The
+     default is Ivy Bridge. It is for two things. Measuring: the same image by the
+     same r64m with the old and the new answer says what the new paths cost.
+     A way back: an image that ran yesterday and does not run today runs again by
+     one word while the fault is found.
+   - A name is a whole CPU, never single features: no `--cpu=ivybridge,-avx`. Under
+     a name, everything the guest is told agrees with it (CPUID, the auxiliary
+     vector), and an instruction that CPU has not is refused as that CPU refuses it
+     (point 6).
+   - What it costs: a second set of answers to keep true, and a CPU that hal is
+     not ("v1" is a real level, but no machine here is one). `v1` is run by the
+     weekly job, so that it is not an untested way.
+   - (The other way considered: no option, one r64m that is one CPU. The owner
+     chose the option.)
 
-6. **Open: an instruction CPUID says is not there.** Today r64m ends with its own
-   words (`an instruction not written yet: C5`) and the code 2 (R097). The real
-   machine raises an invalid-opcode fault and the kernel sends SIGILL, which ends
-   the process with the code 132 or goes to the program's handler if it has one
-   (`mongod` has none; a program that tries an instruction under a handler would go
-   on).
-   - **(a) SIGILL to the guest**, as the real machine: `si_code` ILL_ILLOPN,
-     `si_addr` the instruction. With no handler the process ends by the signal, and
-     r64m still says, on its own standard error, which bytes it was: without that
-     line a missing instruction is found only by guessing.
-   - **(b) As today**, r64m's own end.
-   - What separates them is whether r64m knows the instruction to be absent or does
-     not know it at all. After this work the table says which: bytes that hal
-     refuses, or that hal's CPUID says are not there, are the guest's SIGILL, as
-     `ud2` is now; bytes hal runs and r64m has no row for are r64m's lack, and
-     ending with r64m's words there is the honest answer, since a SIGILL would be
-     r64m claiming the processor refused them. Claude proposes that split. The owner
-     decides; a case from hal (a handler that catches SIGILL from an AVX2
-     instruction and goes on) holds whichever is chosen.
+6. **An instruction the CPU has not is SIGILL to the guest, and r64m says why.**
+   Today r64m ends with its own words (`an instruction not written yet: C5`) and
+   the code 2 (R097). The real machine raises an invalid-opcode fault and the kernel
+   sends SIGILL, which ends the process with the code 132 or goes to the program's
+   handler if it has one.
+   - Bytes that hal refuses, or that the CPU r64m says it is has not (point 5), are
+     the guest's SIGILL, as `ud2` is now: `si_code` ILL_ILLOPN, `si_addr` the
+     instruction.
+   - Whenever a process ends by it, r64m says on its own standard error which bytes
+     they were and where: the owner's condition is that the reason for the death can
+     be understood from what r64m prints. (A program with a handler that goes on is
+     not ended, and nothing is said.)
+   - Bytes that hal runs and r64m has no row for are r64m's lack, not the
+     processor's refusal: r64m ends with its own words, as today. After this work
+     there should be none; the tables of point 4 are how that is known.
+   - A case from hal (a handler that catches SIGILL from an AVX2 instruction and
+     goes on, and a program without one that ends by it) holds this.
 
 ## Consequences
 
-- The roadmap's third stage comes first: breadth before speed, since the speed to be
-  won depends on which instructions the libraries choose once CPUID is raised.
+- The order is: implement, measure, make fast. The roadmap's third stage comes
+  before its second: breadth before speed, since the speed to be won depends on
+  which instructions the libraries choose once CPUID is raised.
 - The work is steps, each an experiment with a card and a pull request, CPUID
   unchanged until the last: the table with what exists moved into it; the trace line
   and the oracle grown; v2's instructions; AES and PCLMULQDQ; VEX, YMM, XSAVE and the

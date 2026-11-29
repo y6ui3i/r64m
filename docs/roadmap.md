@@ -39,7 +39,7 @@ What makes it safe to retire an x86 machine.
 
 ## 2. Breadth: everything an Ivy Bridge has, at once
 
-([0022](adr/0022-every-instruction-of-ivy-bridge.md), proposed.) Added a few at a
+([0022](adr/0022-every-instruction-of-ivy-bridge.md).) Added a few at a
 time, new instructions touch the same places again and again (the decoder, the state,
 the signal frame, CPUID), and each step is a processor no real machine is. So: all
 of it first, in the interpreter, each instruction held to the real machine (an Ivy
@@ -52,7 +52,8 @@ counted as slow.
   generation).
 - AES-NI and PCLMULQDQ.
 - AVX, the first generation (VEX, the YMM state, XSAVE, the signal frame), and F16C.
-- CPUID says Ivy Bridge. The images of [images.md](images.md) run again, and
+- CPUID says Ivy Bridge (`--cpu=v1` says the old one, for measuring and as a way
+  back). The images of [images.md](images.md) run again, and
   `mongo:7`'s `mongod`, which stopped for want of AVX (R097), is tried again.
 - `--jit-why` counts what the interpreter is left with; those go into blocks. AES
   and PCLMULQDQ have Arm's nearly one for one (`AESE`/`AESMC`, `PMULL`); SSE4.2's
