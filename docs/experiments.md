@@ -7477,3 +7477,52 @@ R094, the fourth image (2026-11-29): MariaDB 11.8 (`mariadb:11`).
 
 Still to try of the batch: Ruby 3.4, PHP 8.4, RabbitMQ 4 (the three that write their
 own code), MongoDB 7 (expected to refuse for want of AVX).
+
+## R096: MariaDB's session that did not end, one run in fifteen (2026-11-29)
+
+R094: with R095, MariaDB 11.8's session (a data directory made, the server started,
+two thousand rows asked, the server shut down) is hal's line for line by the JIT in
+6 seconds; but of fifteen runs under the test one did not end in 300 seconds, and
+what waited was not kept. Twelve more: all well.
+
+- **Hypothesis**: one of the session's programs waits for something that does not
+  come, by a fault of r64m's in a call that waits or a signal (R066's and R043's
+  kind: a wake that is lost, a signal that arrives between the look and the wait),
+  not by MariaDB's. Run enough times with what each thread waits in written down
+  when a run passes a minute, it shows the same place each time.
+- **What is changed from before**: the conditions are made, not waited for: the
+  session in a loop in three containers at once (the Mac's eight cores, so that
+  threads are moved about and delayed), each run given 60 seconds; when one passes
+  them, every process and thread is written with its state and the call it is in
+  (`/proc`, with the right to read another user's: the server is `mysql`), and which
+  step of the session it was. r64m is `main`'s.
+- **Next move for each result**:
+  - The same thread in the same call each time → that call's handling in r64m read
+    against what Linux does, and a small program that does the same made to fail
+  - Different places → what they share (a signal, a futex, a child's end)
+  - None in ninety runs → the rate is under one in thirty here; then under the test
+    itself (the test as the container's first process, as it was), sixty runs
+- **Cut-off**: ninety runs here, sixty under the test; today.
+
+**Result (2026-11-29, the Mac, `main`'s r64m by the JIT): not seen again. Ninety runs
+of the session in three containers at once, each given 60 seconds: all ended. Sixty
+runs under the test itself (the test as the container's first process, as when it
+failed): all ended. Not found.**
+
+- With the fifteen and twelve before: one run in 177 did not end. From 150 with none,
+  the rate is at most about one in fifty (3 / 150, at 95%), and whatever it is was
+  not there to be caught: by the card's cut-off it is not run again so.
+- What the one run can still say: it was the session with its waits made long (the
+  server asked for 600 seconds before giving up, where before it was 60), and it
+  passed the test's 300. So it need not have been a wait that never ends: a server
+  that did not come up at all (ended as it started) would look the same, where the
+  shorter wait would have ended the case with an error. Which of the two is not
+  known. Nothing was kept of it (R094).
+- So MariaDB stays off the list for two reasons that are separate: this one run that
+  is not explained, and the interpreter's fifteen minutes for the session (a case is
+  run three ways; R094).
+- What would catch it next time, at no cost: the test already writes what every
+  thread waits in when a case passes its time; the whole of a failing run's output is
+  to be kept, not its result lines. If a container case of any image is seen not to
+  end, that output is the first thing to read.
+- Not r64m's code changed here: nothing.
