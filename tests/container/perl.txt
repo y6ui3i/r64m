@@ -2,7 +2,8 @@
 # Perl 5.40 (`perl:5.40-slim`, R094): its version; regular expressions, a hash and a
 # sort; floats and integers as text; big integers; SHA-256, MD5 and pack; a sort of
 # twenty thousand; a pipe, a fork, its exit code and an alarm that cuts a wait short;
-# a file written and read, and a `die`.
+# a file written and read, and a `die`; and the names the kernel says three
+# processes have (R094: r64m's were all `exe`).
 # What the real machine printed (hal, the same image by its digest; 2026-11-29).
 $$ perl -e 'printf "%vd\n", $^V'
 5.40.5
@@ -41,3 +42,8 @@ $$ perl -e 'open my $f, ">", "/tmp/t.txt" or die; print $f "line $_\n" for 1 .. 
 1000 8893 8893
 420 y
 ? 255
+$$ sleep 30 & sleep 0.3; cat /proc/$!/comm; cat /proc/self/comm; perl -e 'open my $f, "<", "/proc/$$/comm"; print scalar <$f>'; kill $!
+sleep
+cat
+perl
+? 0

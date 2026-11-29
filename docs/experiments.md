@@ -7256,3 +7256,27 @@ catches them; R085 is open). The roadmap's first stage.
     fails, and found before anything else
 - **Cut-off**: one image at a time, in the order above from the plainest (Perl,
   httpd, HAProxy) to the ones that write code; a day.
+
+So far (2026-11-29, the Mac for r64m, hal for what the real machine prints):
+
+| image | cases | the three ways | what stopped or differed |
+|---|---|---|---|
+| `perl:5.40-slim` | 9 | pass | nothing |
+| `httpd:2.4` (2.4.71) | 3 | pass | nothing of r64m's |
+| `haproxy:3.1` (3.1.17) | 2 | pass | nothing of r64m's |
+
+- **Found and put right: a process's name.** r64m starts itself again for each
+  program, by its own path, and the kernel named every process `exe`
+  (`/proc/PID/comm`; what `ps`, `pidof` and `pkill` go by). It is now given the
+  program's name as r64m begins, as `execve` gives it. A case holds it (`sleep`,
+  `cat`, `perl`, read from `/proc`).
+- Not r64m's, the cases': httpd's three ways ran at once in one container and met at
+  port 80 (cases that name `/tmp` are run one at a time: the case now does); HAProxy
+  seemed to outlive its SIGTERM because the test is the container's first process and
+  does not reap a daemon that ends, so `kill -0` of a zombie said yes (the case now
+  asks the port).
+- Seen, not changed: r64m says on standard error each system call it answers ENOSYS
+  (`clone3`, `rseq`, `set_robust_list`, `capget`), once a process. A guest that joins
+  its standard error to its output shows those lines among its own. Under Docker the
+  kernel starts r64m with no option, so they are there too: whether they should be is
+  the owner's to say (they are how a missing call was found each time).

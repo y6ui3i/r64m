@@ -1,0 +1,42 @@
+#! needs /usr/local/sbin/haproxy
+# HAProxy 3.1 (`haproxy:3.1`, R094): its version; a configuration that answers by
+# itself, checked and started as a daemon; five requests, one of them for what is not
+# there; the daemon ended, and its port then refused.
+# What the real machine printed (hal, the same image by its digest; 2026-11-29).
+$$ haproxy -v | head -1 | cut -d" " -f1-3
+HAProxy version 3.1.17-eb1938275
+? 0
+$$ printf '%s\n' 'global' ' maxconn 64' 'defaults' ' mode http' ' timeout connect 5s' ' timeout client 5s' ' timeout server 5s' 'frontend f' ' bind 127.0.0.1:8080' ' http-request return status 200 content-type text/plain string "Hello, world\n" if { path / }' ' http-request return status 404 content-type text/plain string "no\n"' > /tmp/h.cfg && haproxy -c -f /tmp/h.cfg > /dev/null 2>&1; echo $?; haproxy -D -f /tmp/h.cfg -p /tmp/h.pid && for u in / /x / / /; do bash -c "exec 3<>/dev/tcp/127.0.0.1/8080; printf 'GET $u HTTP/1.0\r\n\r\n' >&3; cat <&3" | tr -d '\r'; done; kill $(cat /tmp/h.pid); i=0; while [ $i -lt 50 ] && bash -c "exec 3<>/dev/tcp/127.0.0.1/8080" 2>/dev/null; do sleep 0.1; i=$((i+1)); done; bash -c "exec 3<>/dev/tcp/127.0.0.1/8080" 2>/dev/null; echo $?
+0
+HTTP/1.1 200 OK
+content-length: 13
+content-type: text/plain
+connection: close
+
+Hello, world
+HTTP/1.1 404 Not Found
+content-length: 3
+content-type: text/plain
+connection: close
+
+no
+HTTP/1.1 200 OK
+content-length: 13
+content-type: text/plain
+connection: close
+
+Hello, world
+HTTP/1.1 200 OK
+content-length: 13
+content-type: text/plain
+connection: close
+
+Hello, world
+HTTP/1.1 200 OK
+content-length: 13
+content-type: text/plain
+connection: close
+
+Hello, world
+1
+? 0

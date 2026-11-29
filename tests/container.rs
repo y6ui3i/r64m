@@ -160,6 +160,8 @@ fn main() {
         ("go", include_str!("container/go.txt")),
         ("postgres", include_str!("container/postgres.txt")),
         ("perl", include_str!("container/perl.txt")),
+        ("httpd", include_str!("container/httpd.txt")),
+        ("haproxy", include_str!("container/haproxy.txt")),
     ];
     for (file, text) in files {
         // Only where the file's programs are.
