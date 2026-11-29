@@ -15,10 +15,10 @@ Stages, not dates. Each step is an experiment with a card in
 ## Where it stands (0.1, alpha)
 
 - x86-64-v1: the integer instructions, the x87, SSE and SSE2. CPUID says no more.
-- Official images run unchanged under `docker run`: Python, Node.js, Java (Temurin),
-  Go, GCC (musl and glibc), nginx, PostgreSQL, Redis, memcached, BusyBox, and nginx
-  over TLS in front of FastAPI. About a hundred cases are held to what a real x86-64
-  machine printed.
+- Official images run unchanged under `docker run`: seventeen of them, from BusyBox
+  and GCC to a JVM, PostgreSQL, and Ruby, PHP and Erlang with their own compilers on.
+  About 130 cases are held to what a real x86-64 machine printed. The list:
+  [images.md](images.md).
 - A JIT with blocks joined, returns predicted, and translations kept from one
   process to the next (`R64M_CACHE`, [0021](adr/0021-translations-kept-across-processes.md)).
 - Known: R085 (Java's `keytool` fails when blocks are made at their first arrival,
@@ -30,7 +30,7 @@ What makes it safe to retire an x86 machine.
 
 - R085 found and fixed, with a test that holds it.
 - A list of images known to run, each with what was run in it, kept in the
-  repository and grown from reports
+  repository ([images.md](images.md), begun 2026-11-29) and grown from reports
   ([Discussions](https://github.com/y6ui3i/r64m/discussions)).
 - The images on that list run by CI (on its arm64 runners, as the cases are now), so
   that one that stops running is seen at once.
