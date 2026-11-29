@@ -7412,3 +7412,24 @@ in ten once (the loop of one block turned off: five of ten failed). Then:
   ordered once there is a second thread, which is itself something to learn from),
   and the JVM's own switches to take parts of it away (`-Xint`, C1 only, one compiler
   thread, the serial collector), each telling which part of the JVM the fault needs.
+
+### R085 on Graviton, with the JVM's own switches (2026-11-29)
+
+- **Hypothesis**: the fault is r64m's with any load; on Graviton (a quiet host; no x86
+  order from the processor, so every block is ordered once there is a second thread)
+  `--jit-hot=1` with fixed random fails at a steadier rate than on the Mac. The JVM's
+  switches each take a part of it away, and the parts the fault needs are the ones
+  whose removal makes it pass: its compilers (`-Xint`; C1 alone, `-XX:TieredStopAtLevel=1`;
+  C2 alone, `-XX:-TieredCompilation`) or its collector (`-XX:+UseSerialGC`).
+- **What is changed from before**: the host, and the JVM's switches; r64m is `main`'s.
+  Each condition ten runs, one at a time.
+- **Next move for each result**:
+  - Fails on Graviton, and one switch makes it pass → that part of the JVM is where to
+    look, by a scratch build that notes what r64m does to that part's code
+  - Does not fail on Graviton (none in ten) → the fault needs the Mac's x86 order
+    from the processor (blocks unordered with threads): what in r64m leans on order
+    being given (a block made before the second thread and kept, a store of r64m's
+    own not ordered) is the next card
+  - Fails, and no switch changes it → the compilers and the collector are not it:
+    the interpreter's code (the template interpreter, written at start) is left
+- **Cut-off**: the same start of the instance as R093; fifty runs at most.
