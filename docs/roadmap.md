@@ -21,14 +21,15 @@ Stages, not dates. Each step is an experiment with a card in
   [images.md](images.md).
 - A JIT with blocks joined, returns predicted, and translations kept from one
   process to the next (`R64M_CACHE`, [0021](adr/0021-translations-kept-across-processes.md)).
-- Known: R085 (Java's `keytool` fails when blocks are made at their first arrival,
-  `--jit-hot=1`; the default passes).
 
 ## 1. Trust: x86-64-v1 without surprises
 
 What makes it safe to retire an x86 machine.
 
-- R085 found and fixed, with a test that holds it.
+- Done (R100): R085 found and fixed, with a test that holds it. (Java's `keytool`
+  failed when blocks were made at their first arrival, `--jit-hot=1`: a comparison's
+  flags were lost when a store between it and its jump was refused.) Still to run
+  with the fix on Graviton, where it failed most.
 - A list of images known to run, each with what was run in it, kept in the
   repository ([images.md](images.md), begun 2026-11-29) and grown from reports
   ([Discussions](https://github.com/y6ui3i/r64m/discussions)).
