@@ -329,6 +329,17 @@ fn main() {
         println!("usage: r64m [--count] [--interpret | --jit-check] [--jit-now] [--jit-stats] [--jit-memory] [--calls] [--faults] [--quiet] [--profile] [--trace | --trace-xmm] program [arguments]");
         return;
     };
+    // The process's name is the program's, as the kernel gives it at `execve`: r64m
+    // started again by its own path was `exe` to `ps`, `pidof` and `/proc` (R094,
+    // seen with HAProxy).
+    #[cfg(target_os = "linux")]
+    {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let mut bytes = [0u8; 16];
+        let n = name.len().min(15);
+        bytes[..n].copy_from_slice(&name.as_bytes()[..n]);
+        unsafe { libc::prctl(libc::PR_SET_NAME, bytes.as_ptr()) };
+    }
 
     let mut img = elf::File::open(path).unwrap_or_else(|e| fail(format_args!("{path}: {e}")));
     // A file that begins with "#!" names the program that is to run it: that one is

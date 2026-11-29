@@ -7316,6 +7316,58 @@ Launch by launch (start, new, kept): r64m 1,680 / 10.81 / 4.673, 1,948 / 10.87 /
 - The instance ran 11:56 to 14:27, 2 h 31 min, with R085's runs in the same start
   (today 2 h 54 min in all).
 
+## R094: more images, first batch: trust before speed (2026-11-29)
+
+The owner: 「色々なイメージを動かしたり負荷を掛けて信頼を積み上げて行くか」, and on which comes
+first, trust or speed: trust (speed's changes are to the JIT, and more cases are what
+catches them; R085 is open). The roadmap's first stage.
+
+- **Hypothesis**: of eight official images not yet tried (MariaDB 11, RabbitMQ 4,
+  PHP 8.4, Ruby 3.4, Perl 5.40, Apache httpd 2.4, HAProxy 3.1, MongoDB 7), most run
+  as they are, each printing what the real machine prints for a short session. Where
+  one stops, it is of the kinds R041 listed (a system call not in the table, a
+  structure laid out differently, a signal, an instruction), or R085's kind for the
+  three that write their own code (Erlang's JIT in RabbitMQ, PHP's, Ruby's YJIT).
+  MongoDB asks for AVX on x86-64 and is expected to refuse to start, saying so, as it
+  does on a real machine without AVX: r64m says it has none.
+- **What is changed from before**: the images. For each, a session given to its
+  shell, taken first on hal in the same image by digest, then run by r64m's
+  interpreter, JIT and checked JIT (`cargo xtask container`).
+- **Next move for each result**:
+  - Runs and prints the same → its file in `tests/container/`, its line in `SUITES`,
+    its name on the list of images
+  - Stops for a reason of a known kind → fixed as that kind was before, noted here
+  - Stops in a way that needs a decision, or R085's way → noted with what was seen;
+    the image is not on the list; R085 is where it goes
+  - Differs from hal with nothing stopping → the worst kind: the case kept as it
+    fails, and found before anything else
+- **Cut-off**: one image at a time, in the order above from the plainest (Perl,
+  httpd, HAProxy) to the ones that write code; a day.
+
+So far (2026-11-29, the Mac for r64m, hal for what the real machine prints):
+
+| image | cases | the three ways | what stopped or differed |
+|---|---|---|---|
+| `perl:5.40-slim` | 9 | pass | nothing |
+| `httpd:2.4` (2.4.71) | 3 | pass | nothing of r64m's |
+| `haproxy:3.1` (3.1.17) | 2 | pass | nothing of r64m's |
+
+- **Found and put right: a process's name.** r64m starts itself again for each
+  program, by its own path, and the kernel named every process `exe`
+  (`/proc/PID/comm`; what `ps`, `pidof` and `pkill` go by). It is now given the
+  program's name as r64m begins, as `execve` gives it. A case holds it (`sleep`,
+  `cat`, `perl`, read from `/proc`).
+- Not r64m's, the cases': httpd's three ways ran at once in one container and met at
+  port 80 (cases that name `/tmp` are run one at a time: the case now does); HAProxy
+  seemed to outlive its SIGTERM because the test is the container's first process and
+  does not reap a daemon that ends, so `kill -0` of a zombie said yes (the case now
+  asks the port).
+- Seen, not changed: r64m says on standard error each system call it answers ENOSYS
+  (`clone3`, `rseq`, `set_robust_list`, `capget`), once a process. A guest that joins
+  its standard error to its output shows those lines among its own. Under Docker the
+  kernel starts r64m with no option, so they are there too: whether they should be is
+  the owner's to say (they are how a missing call was found each time).
+
 ## R095: where a mapping is put: free room found, never what is taken (2026-11-29)
 
 Found by R094's first batch: MariaDB 11.8 does not start. InnoDB reserves 8 TB of
@@ -7392,3 +7444,36 @@ starts and answers as on the real machine.**
   not tried first; r64m puts the mapping where it would with none asked. Programs
   that hint (Go's heap, the JVM) take what they are given. Its own card if a program
   is found that needs it.
+
+R094, the fourth image (2026-11-29): MariaDB 11.8 (`mariadb:11`).
+
+- It did not start: InnoDB's reservation of 8 TB was refused. That is R095 (a mapping
+  put in free room, never over what is there), found by this image and the worst
+  thing the batch has found: any process that maps and unmaps 146 GB in all was
+  overwritten.
+- With R095, the session (a data directory made, the server started, a table of two
+  thousand rows filled and asked, the server shut down) is line for line hal's: by the
+  JIT in 6 seconds, by the interpreter in 920 seconds (481 with InnoDB's spinning
+  turned off, `--innodb-spin-wait-delay=0 --innodb-sync-spin-loops=0`: half of the
+  time is the server spinning while it waits for threads that the interpreter runs
+  slowly; the other half not found).
+- **Not on the list yet, and not a case yet.** Of fifteen runs of the session by the
+  JIT under the test, fourteen ended well in 6 seconds and one did not end in 300.
+  What each thread waited for then was not kept (the output was cut to its result
+  lines: a miss of mine). Twelve more runs with the output kept: all well. One in
+  fifteen is not found by waiting; its own card, with the conditions made (the
+  server's start repeated alone, many at once, with who waits written each time).
+  The case's file is kept out of the repository until then (a case that fails one
+  run in fifteen would stop pull requests that have nothing to do with it).
+- Tried and taken out again: a line in a case's file saying which ways it is run by
+  (`#! ways jit`), for a session too long by the interpreter. Nothing uses it now.
+
+| image | cases | the three ways | on the list |
+|---|---|---|---|
+| `perl:5.40-slim` | 9 | pass | yes |
+| `httpd:2.4` | 3 | pass | yes |
+| `haproxy:3.1` | 2 | pass | yes |
+| `mariadb:11` | (2) | by the JIT, 14 of 15 | no: one run did not end |
+
+Still to try of the batch: Ruby 3.4, PHP 8.4, RabbitMQ 4 (the three that write their
+own code), MongoDB 7 (expected to refuse for want of AVX).
