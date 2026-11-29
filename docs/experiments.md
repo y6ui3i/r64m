@@ -7908,3 +7908,67 @@ R097), which the JVM reads; on the Mac one run in six still failed after that.
   - Nothing shared → the reports are kept and read against one another; no more runs
 - **Cut-off**: ten runs of the base (five minutes), six of each switch (three minutes
   each); the instance stopped at once after.
+
+**Result (2026-11-29; Graviton for the rates, the Mac for the traces): what goes wrong
+is found, down to one decision inside the JVM; the instruction of r64m's that makes
+it go wrong is not yet.**
+
+Graviton (today's `main`, `--jit-hot=1`, fixed random):
+
+| the JVM | failed |
+|---|---|
+| as it is | 6 of 10 |
+| `-XX:-UseOnStackReplacement` | 0 of 6 |
+| `-XX:-BackgroundCompilation` | 0 of 6 |
+| `-XX:TieredStopAtLevel=3` (C1 alone, with its counters) | 0 of 6 |
+
+- R097's changes are not it: the rate is what it was.
+- Every one of the six reports: the last things the JVM did were a deoptimization,
+  then, 15 to 20 ms before the end, a method of C2's compiled for a running loop
+  (`%`: on-stack replacement), `BigInteger::implMultiplyToLen`, put in place; `R10`
+  holds `SharedRuntime::OSR_migration_end`'s address (that method's entry calls it,
+  to free the buffer its loop's variables came in).
+- Not these (the Mac, ten runs each with one range of `libjvm` made `exact`): the
+  deoptimization's functions (five of ten failed), `OSR_migration_begin` and `_end`
+  (six of ten).
+- C2's entry for the loop, its bytes taken from the JVM's own print of the method
+  (`-XX:CompileCommand=print`): run by r64m alone, by the interpreter, the JIT and the
+  checked JIT, unordered and ordered, it is right. A test holds it.
+
+Then seen directly (the Mac; a scratch build that writes what is in the registers as
+`OSR_migration_end` is entered, and the addresses of the blocks arrived at before,
+with no joins and no table so that every arrival is seen):
+
+- Of 158 entries to `OSR_migration_end` in six runs, six had `RDI` and `RSI` both an
+  object of Java's heap: the buffer's register was wrong before the entry ran (the
+  entry only copies `RSI` to `RDI`).
+- Those entries have no `OSR_migration_begin` before them. What came before, each
+  time: the interpreter's adapter for calling a compiled method (`i2c`), with the
+  call's first argument in `RSI`; then the *verified entry point* of the method
+  compiled for the loop, which in such a method is `call os::breakpoint` and nothing
+  else (it is never to be called); `os::breakpoint` does nothing and returns; the
+  code runs on into the loop's entry below it, takes `RSI` for the buffer, passes the
+  entry's barrier (the JVM writes the guard in the method's own code and runs CPUID)
+  and calls `OSR_migration_end` with the argument: `free` of an object.
+- So: **the JVM called a method compiled for a running loop as if it were the
+  method's ordinary code.** `Method::_from_compiled_entry` pointed at it. The JVM
+  puts a compiled method in one of two places as it is made (`ciEnv::register_method`,
+  by the compiler's thread: the method's own code if it was compiled from its
+  beginning, the class's list of loop versions if not): under r64m that decision, or
+  what it rests on, comes out wrong some of the time.
+- It fits what was seen and not understood before: `libjvm` `exact` passes (the
+  decision is `libjvm`'s code); no blocks of the JVM's own code passes, and
+  `--jit-hot=1` fails most, because then the pages of the code cache hold blocks and
+  are closed to writing, and the compiler's thread, putting a method in place, has
+  its stores refused and goes on by the interpreter in the middle of a block; no
+  background compilation and no replacement on the stack pass because the one makes
+  the thread that runs the code the one that writes it and the other makes no such
+  methods; the shared count looked at by blocks (the first fix tried) could not help,
+  nothing being stale.
+- Not found: which block of `libjvm`, left by a refused store, goes on wrongly, and
+  by what (the two tests of a refused store between flags and what reads them pass:
+  the pattern is another). Next: the same trail kept for the compiler's thread through
+  `ciEnv::register_method` (which of `Method::set_code` and
+  `InstanceKlass::add_osr_nmethod` it reaches, for which kind of method, and where the
+  last store was refused before); then that block's bytes as a test.
+- The instance ran 20:02 to 20:25, 23 minutes (today 3 h 17 min in all).

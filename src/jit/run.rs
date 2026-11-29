@@ -2144,6 +2144,55 @@ mod tests {
     }
 
     #[test]
+    fn the_entry_of_a_method_compiled_for_a_running_loop() {
+        // What HotSpot's C2 wrote as the entry of `BigInteger::implMultiplyToLen`
+        // compiled for a loop that was running (on-stack replacement; R098), less
+        // its first store far below the stack: the frame made, the entry's guard
+        // (a comparison and a jump the block goes on past), the loop's variables
+        // taken from the buffer RSI points at, RDI given the buffer, and the address
+        // to call in R10. Run once for each replacement: a block only where blocks
+        // are made at the first arrival.
+        let mut code = vec![
+            0x55, 0x48, 0x83, 0xec, 0x50, // push rbp; sub rsp, 0x50
+            0x41, 0x81, 0x7f, 0x20, 0, 0, 0, 0, // cmp dword [r15 + 0x20], 0
+            0x0f, 0x85, 0x41, 0, 0, 0, // jne away
+            0x4c, 0x8b, 0x56, 0x68, 0x4c, 0x89, 0x14, 0x24, // mov r10, [rsi + 0x68]; mov [rsp], r10
+            0x4c, 0x8b, 0x56, 0x58, 0x4c, 0x89, 0x54, 0x24, 0x08, // mov r10, [rsi + 0x58]; mov [rsp + 8], r10
+            0x44, 0x8b, 0x6e, 0x10, 0x48, 0x8b, 0x6e, 0x48, // mov r13d, [rsi + 0x10]; mov rbp, [rsi + 0x48]
+            0x44, 0x8b, 0x56, 0x38, 0x44, 0x89, 0x54, 0x24, 0x10, // mov r10d, [rsi + 0x38]; mov [rsp + 0x10], r10d
+            0x4c, 0x8b, 0x76, 0x28, 0x44, 0x8b, 0x5e, 0x20, // mov r14, [rsi + 0x28]; mov r11d, [rsi + 0x20]
+            0x44, 0x89, 0x5c, 0x24, 0x14, 0x8b, 0x5e, 0x18, // mov [rsp + 0x14], r11d; mov ebx, [rsi + 0x18]
+            0x48, 0x8b, 0xfe, // mov rdi, rsi
+            0x49, 0xba, 0x90, 0xdc, 0x7e, 0xe7, 0x7f, 0, 0, 0, // mov r10, 0x7fe77edc90
+            0x0f, 0x05, // syscall (for the call through R10)
+        ];
+        let away = code.len();
+        code.extend([0xba, 2, 0, 0, 0, 0x0f, 0x05]); // away: mov edx, 2; syscall
+        assert_eq!(away, 19 + 0x41, "the jump's distance");
+        // The buffer: a word at each place, all different, the high halves set.
+        let mut data = vec![0u8; 0x100];
+        for i in 0..0x20 {
+            data[8 * i..8 * i + 8].copy_from_slice(&(0x1111_0000_c4dd_0000u64 + 0x101 * i as u64).to_le_bytes());
+        }
+        for guard in [0u32, 1] {
+            let mut data = data.clone();
+            data[0xc0..0xc4].copy_from_slice(&guard.to_le_bytes());
+            let (c, m) = checked(&code, &data, &|c| {
+                c.reg[RSI] = DATA;
+                c.reg[crate::cpu::RDI] = 0xdead;
+                c.reg[15] = DATA + 0xa0;
+                c.reg[crate::cpu::RBP] = 0x7777;
+            });
+            if guard == 0 {
+                assert_eq!((c.reg[crate::cpu::RDI], c.reg[10]), (DATA, 0x7f_e77e_dc90), "the buffer, and where to call");
+                assert_eq!(m.read_u64(c.reg[crate::cpu::RSP]), m.read_u64(DATA + 0x68));
+            } else {
+                assert_eq!(c.reg[RDX], 2);
+            }
+        }
+    }
+
+    #[test]
     fn a_store_into_code_after_a_jump_the_block_goes_on_past() {
         // cmp eax, ebx; jb away; mov [rdi], ecx; jne done; mov edx, 1; done: syscall;
         // away: mov edx, 2; syscall. The block goes on past JB (R018) with the
