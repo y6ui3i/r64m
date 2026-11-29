@@ -11,7 +11,7 @@
 //!   cargo xtask uninstall              and taken away again
 //!   cargo xtask status                 whether it is, and what else is registered
 //!   cargo xtask waits                  every process and thread here, and the call each is in
-//!   cargo xtask bench [--this FILE] [--against FILE] [--rounds N] [--cache] [--cold N] [WORK ...]
+//!   cargo xtask bench [--this FILE] [--against FILE,qemu,native] [--rounds N] [--cache] [--cold N] [WORK ...]
 //!                                      the measure: GCC compiling, NetHack built, Python
 //!                                      started, each a number of times, by this tree's r64m
 //!                                      and, in turn with it, another's
@@ -445,7 +445,7 @@ const WORKS: [Work; 4] = [
     // NetHack built by make with one job (R030, R069).
     Work { name: "build", image: BENCH_IMAGE, rounds: 3, command: &["/bin/sh", "-c", "rm -rf /tmp/nh && cp -a /src/NetHack-3.6.7 /tmp/nh && cd /tmp/nh && make all > /dev/null 2>&1"] },
     // Python started and ended at once (R080).
-    Work { name: "start", image: "python@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90", rounds: 10, command: &["/usr/local/bin/python3", "-c", "pass"] },
+    Work { name: "start", image: PYTHON, rounds: 10, command: &["/usr/local/bin/python3", "-c", "pass"] },
 ];
 
 /// The load the kernel says, the mean of the last minute: a measure taken while
@@ -463,8 +463,20 @@ fn bench_inside(args: &[String]) {
     let builds = &args[3..];
     // One run of the work by r64m, timed; `cache` is its R64M_CACHE, or none.
     let run = |r64m: &str, cache: Option<&std::path::Path>| {
-        let mut c = Command::new(format!("/r/{r64m}"));
-        c.arg("--quiet").args(work.command).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        let mut c = if is_runner(r64m) {
+            // The work as it is (R093): an x86-64 program is given by the kernel to its
+            // handler (`qemu`: QEMU's user mode), and on the arm64 image (`native`) it
+            // is the host's own, its compiler where the arm64 image has it.
+            let command: Vec<String> = work.command.iter().map(|a| if r64m == "native" { a.replace("x86_64-alpine-linux-musl", "aarch64-alpine-linux-musl") } else { a.to_string() }).collect();
+            let mut c = Command::new(&command[0]);
+            c.args(&command[1..]);
+            c
+        } else {
+            let mut c = Command::new(format!("/r/{r64m}"));
+            c.arg("--quiet").args(work.command);
+            c
+        };
+        c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
         match cache {
             Some(dir) => c.env("R64M_CACHE", dir),
             None => c.env_remove("R64M_CACHE"),
@@ -489,6 +501,9 @@ fn bench_inside(args: &[String]) {
         use std::os::unix::fs::DirBuilderExt;
         for i in 0..colds {
             for (r64m, warm) in in_turn(builds.iter().zip(&mut warm), i) {
+                if is_runner(r64m) {
+                    continue;
+                }
                 let dir = base.join(format!("{r64m}-{i}"));
                 let _ = std::fs::DirBuilder::new().mode(0o700).recursive(true).create(&dir);
                 match run(r64m, Some(&dir)) {
@@ -521,9 +536,35 @@ fn in_turn<T>(sides: impl DoubleEndedIterator<Item = T>, round: usize) -> Vec<T>
     sides
 }
 
-/// The bench image, made if it is not there.
-fn bench_image() {
-    if Command::new("docker").args(["image", "inspect", BENCH_IMAGE]).output().is_ok_and(|o| o.status.success()) {
+/// Whether a side of the bench is not an r64m but the work run as it is (R093).
+fn is_runner(side: &str) -> bool {
+    matches!(side, "qemu" | "native")
+}
+
+/// The image a work is run in by a side: the arm64 one for `native` (the bench image's
+/// arm64 build; another image by its digest, which names every platform's).
+fn image_for(work: &Work, side: &str) -> (&'static str, &'static str) {
+    match (side, work.image) {
+        ("native", BENCH_IMAGE) => (NATIVE_IMAGE, "linux/arm64"),
+        // By the arm64 build's own digest: a store that holds the image's amd64 build
+        // under the list's digest will not take another platform's under it.
+        ("native", PYTHON) => (PYTHON_ARM64, "linux/arm64"),
+        ("native", image) => (image, "linux/arm64"),
+        (_, image) => (image, "linux/amd64"),
+    }
+}
+
+/// Python 3.13 by its digest (the list of every platform's), and its arm64 build's.
+const PYTHON: &str = "python@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90";
+const PYTHON_ARM64: &str = "python@sha256:7e9b0661d175b176a592d3969ccaf702c11b6769a485fa8b0d3769dd07bf1720";
+
+/// The bench image for arm64, for `native` (R082, R093).
+const NATIVE_IMAGE: &str = "r64m-bench:arm64";
+
+/// The bench image, made if it is not there; `native` for the arm64 one.
+fn bench_image(native: bool) {
+    let (tag, platform) = if native { (NATIVE_IMAGE, "linux/arm64") } else { (BENCH_IMAGE, "linux/amd64") };
+    if Command::new("docker").args(["image", "inspect", tag]).output().is_ok_and(|o| o.status.success()) {
         return;
     }
     let src = std::env::var_os("R64M_NETHACK_SRC").map(PathBuf::from).unwrap_or_else(|| root().join(NETHACK_SRC));
@@ -535,7 +576,7 @@ fn bench_image() {
     for (from, to) in [(root().join("tools/images/bench/Dockerfile"), "Dockerfile"), (src, "nethack-367-src.tgz")] {
         std::fs::copy(&from, context.join(to)).unwrap_or_else(|e| fail(format_args!("{}: {e}", from.display())));
     }
-    must(Command::new("docker").args(["build", "--platform", "linux/amd64", "--tag", BENCH_IMAGE]).arg(&context));
+    must(Command::new("docker").args(["build", "--platform", platform, "--tag", tag]).arg(&context));
 }
 
 /// The least, the median and the most of some times.
@@ -547,7 +588,10 @@ fn spread(times: &mut [f64]) -> (f64, f64, f64) {
 }
 
 fn bench(mut args: Vec<String>) -> bool {
-    let against = option(&mut args, "--against").map(PathBuf::from);
+    // Another r64m (a file), and or the work as it is: `qemu` (QEMU's user mode, as the
+    // kernel's handler of x86-64), `native` (the same work built for arm64): R093.
+    let sides: Vec<String> = option(&mut args, "--against").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
+    let against = sides.iter().find(|s| !is_runner(s)).map(PathBuf::from);
     // With `--this FILE`, that r64m is measured as this tree's, and nothing is built:
     // the xtask that runs is the one staged (a host with no Rust, R082).
     let this = option(&mut args, "--this").map(PathBuf::from);
@@ -577,7 +621,13 @@ fn bench(mut args: Vec<String>) -> bool {
     for (from, to) in files {
         std::fs::copy(&from, stage.join(to)).unwrap_or_else(|e| fail(format_args!("{}: {e}", from.display())));
     }
-    let builds: Vec<&str> = if against.is_some() { vec!["a", "b"] } else { vec!["a"] };
+    let mut builds: Vec<&str> = if against.is_some() { vec!["a", "b"] } else { vec!["a"] };
+    builds.extend(["qemu", "native"].into_iter().filter(|r| sides.iter().any(|s| s == r)));
+    let label = |build: &str, how: &str| match build {
+        "a" => format!("this{how}"),
+        "b" => format!("{}{how}", against.as_ref().map(|p| p.display().to_string()).unwrap_or_default()),
+        other => other.to_string(),
+    };
     let rev = Command::new("git").args(["rev-parse", "--short", "HEAD"]).current_dir(root()).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     let host = Command::new("uname").args(["-sm"]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -585,19 +635,28 @@ fn bench(mut args: Vec<String>) -> bool {
     let mut ok = true;
     println!("{:<8} {:<6} {:>3} {:>9} {:>9} {:>9} {:>7} {:>9}", "work", "r64m", "n", "least s", "median s", "most s", "spread", "load");
     for work in WORKS.iter().filter(|w| args.is_empty() || args.iter().any(|a| a == w.name)) {
-        if work.image == BENCH_IMAGE {
-            bench_image();
-        }
         let n = rounds.unwrap_or(work.rounds).to_string();
-        let mut c = Command::new("docker");
-        c.args(["run", "--rm", "--platform", "linux/amd64"]).arg("-v").arg(format!("{}:/r:ro", stage.display()));
-        if cache {
-            c.args(["-e", "R64M_CACHE=/var/cache/r64m"]);
+        // The sides that run in the x86-64 image together, round by round, and
+        // `native` in the arm64 one: a container for each.
+        let mut text = String::new();
+        let mut stderr = String::new();
+        for group in [builds.iter().copied().filter(|b| *b != "native").collect::<Vec<_>>(), builds.iter().copied().filter(|b| *b == "native").collect()] {
+            let Some(&first) = group.first() else { continue };
+            let (image, platform) = image_for(work, first);
+            if work.image == BENCH_IMAGE {
+                bench_image(first == "native");
+            }
+            let mut c = Command::new("docker");
+            c.args(["run", "--rm", "--platform", platform]).arg("-v").arg(format!("{}:/r:ro", stage.display()));
+            if cache {
+                c.args(["-e", "R64M_CACHE=/var/cache/r64m"]);
+            }
+            c.args(["--entrypoint", "/r/xtask", image, "bench-inside", work.name, &n, &colds.to_string()]).args(&group);
+            eprintln!("xtask: {c:?}");
+            let out = c.output().unwrap_or_else(|e| fail(format_args!("docker: {e}")));
+            text += &String::from_utf8_lossy(&out.stdout);
+            stderr += &String::from_utf8_lossy(&out.stderr);
         }
-        c.args(["--entrypoint", "/r/xtask", work.image, "bench-inside", work.name, &n, &colds.to_string()]).args(&builds);
-        eprintln!("xtask: {c:?}");
-        let out = c.output().unwrap_or_else(|e| fail(format_args!("docker: {e}")));
-        let text = String::from_utf8_lossy(&out.stdout);
         let loads: Vec<String> = text.lines().filter_map(|l| l.strip_prefix("load ")).map(str::to_string).collect();
         let mut medians = Vec::new();
         for build in &builds {
@@ -605,16 +664,18 @@ fn bench(mut args: Vec<String>) -> bool {
             let failed = text.lines().filter(|l| l.strip_prefix("failed ").and_then(|l| l.split(' ').next()) == Some(build)).count();
             if times.is_empty() || failed > 0 {
                 ok = false;
-                eprintln!("xtask: {} by {build}: {failed} runs failed\n{text}{}", work.name, String::from_utf8_lossy(&out.stderr));
+                eprintln!("xtask: {} by {build}: {failed} runs failed\n{text}{stderr}", work.name);
                 continue;
             }
             let (least, median, most) = spread(&mut times);
-            medians.push(median);
+            medians.push((*build, median));
             println!("{:<8} {:<6} {:>3} {:>9.3} {:>9.3} {:>9.3} {:>6.1}% {:>9}", work.name, build, times.len(), least, median, most, 100.0 * (most - least) / median, loads.join("→"));
-            history += &format!("{when},{rev},{host},{},{},{},{least:.4},{median:.4},{most:.4},{}\n", work.name, if *build == "a" { if cache { "this, cache warm".to_string() } else { "this".to_string() } } else { against.as_ref().map(|p| p.display().to_string()).unwrap_or_default() }, times.len(), loads.join(" "));
+            history += &format!("{when},{rev},{host},{},{},{},{least:.4},{median:.4},{most:.4},{}\n", work.name, label(build, if cache && !is_runner(build) { ", cache warm" } else { "" }), times.len(), loads.join(" "));
         }
-        if let [a, b] = medians[..] {
-            println!("{:<8} b / a {:>40.3}", work.name, b / a);
+        if let Some(&(_, a)) = medians.iter().find(|(b, _)| *b == "a") {
+            for &(build, m) in medians.iter().filter(|(b, _)| *b != "a") {
+                println!("{:<8} {:<10} {:>36.3}", work.name, format!("{build} / a"), m / a);
+            }
         }
         // The cold runs, each from an empty cache, as a line of their own (R088).
         let mut cold_medians = Vec::new();
@@ -626,7 +687,7 @@ fn bench(mut args: Vec<String>) -> bool {
             let (least, median, most) = spread(&mut times);
             cold_medians.push(median);
             println!("{:<8} {:<6} {:>3} {:>9.3} {:>9.3} {:>9.3} {:>6.1}%", work.name, format!("{build} cold"), times.len(), least, median, most, 100.0 * (most - least) / median);
-            history += &format!("{when},{rev},{host},{},{},{},{least:.4},{median:.4},{most:.4},\n", work.name, if *build == "a" { "this, cache cold".to_string() } else { format!("{}, cache cold", against.as_ref().map(|p| p.display().to_string()).unwrap_or_default()) }, times.len());
+            history += &format!("{when},{rev},{host},{},{},{},{least:.4},{median:.4},{most:.4},\n", work.name, label(build, ", cache cold"), times.len());
         }
         if let [a, b] = cold_medians[..] {
             println!("{:<8} b / a cold {:>35.3}", work.name, b / a);
