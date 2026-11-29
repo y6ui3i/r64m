@@ -379,7 +379,7 @@ fn main() {
     // taken with none, and the stack pointer is in every line.
     let own_env: Vec<Vec<u8>> = if trace { Vec::new() } else { environment() };
     let guest_env: Vec<&[u8]> = own_env.iter().map(|e| e.as_slice()).collect();
-    let rsp = elf::first_stack(&mut mem, &loaded, &guest_args, &guest_env)
+    let rsp = elf::first_stack(&mut mem, &loaded, path.as_bytes(), &guest_args, &guest_env)
         .unwrap_or_else(|e| fail(format_args!("{path}: {e}")));
 
     let mut c = cpu::Cpu::new(entry, rsp);

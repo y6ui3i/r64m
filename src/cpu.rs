@@ -114,6 +114,10 @@ impl Cpu {
     }
 }
 
+/// What CPUID says the processor has (leaf 1, EDX): FPU TSC CX8 CMOV CLFLUSH MMX
+/// FXSR SSE SSE2. Linux gives a new program the same word (`AT_HWCAP`).
+pub const FEATURES: u64 = 0x0788_8111;
+
 /// Why an instruction did not go on.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Stop {
@@ -1038,6 +1042,7 @@ impl Run<'_> {
 
     /// What r64m says it is: the CPU the traces were taken on, with only what r64m does.
     fn cpuid(&mut self) {
+        use crate::cpu::FEATURES;
         let (a, b, c, d): (u64, u64, u64, u64) = match self.c.reg[RAX] as u32 {
             // "GenuineIntel"
             0 => (1, 0x756e_6547, 0x6c65_746e, 0x4965_6e69),
@@ -1047,7 +1052,7 @@ impl Run<'_> {
             // x86-64 CPU has it and glibc will not start without: its registers and
             // instructions are not written yet, and are owed when a program uses
             // them. R032.)
-            1 => (0x0003_06a9, 0x0000_0800, 0x0080_0000, 0x0788_8111),
+            1 => (0x0003_06a9, 0x0000_0800, 0x0080_0000, FEATURES),
             0x8000_0000 => (0x8000_0001, 0, 0, 0),
             // long mode, SYSCALL; LAHF
             0x8000_0001 => (0, 0, 1, 0x2000_0800),

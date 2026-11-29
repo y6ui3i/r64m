@@ -5,6 +5,8 @@
 # a file written and read, and a `die`; and the names the kernel says three
 # processes have (R094: r64m's were all `exe`). And the process's own list of
 # its mappings in `/proc` (R097: r64m's own were shown, at the host's addresses).
+# And what the dynamic linker says it was given at the program's start (the auxiliary
+# vector: R097, the file's name and the platform were not in it).
 # What the real machine printed (hal, the same image by its digest; 2026-11-29).
 $$ perl -e 'printf "%vd\n", $^V'
 5.40.5
@@ -51,4 +53,12 @@ perl
 $$ perl -e 'open my $f, "<", "/proc/self/maps" or die; my @l = <$f>; my $bad = grep { !/^[0-9a-f]+-[0-9a-f]+ [r-][w-][x-][ps] [0-9a-f]{8} [0-9a-f]+:[0-9a-f]+ \d+ / } @l; my ($stack) = grep { /\[stack\]$/ } @l; my ($lo, $hi) = map { hex } $stack =~ /^(\w+)-(\w+)/; print join(" ", scalar(grep { m{/perl$} } @l) > 0 ? "perl" : "no-perl", scalar(grep { m{ r-xp .*/perl$} } @l), scalar(grep { /\[stack\]$/ } @l), scalar(grep { /\[heap\]$/ } @l) > 0 ? "heap" : "no-heap", scalar(grep { /r64m/ } @l), $bad, $hi > $lo && $hi < 2**47 ? "stack-low" : "stack-odd", (grep { m{ r-xp .*libc\.so} } @l) > 0 ? "libc-x" : "no-libc-x"), "\n"; open $f, "<", "/proc/$$/maps" or die; my @m = <$f>; print scalar(@m) == scalar(@l) ? "same\n" : "differ\n"'
 perl 1 1 heap 0 0 stack-low libc-x
 same
+? 0
+$$ LD_SHOW_AUXV=1 /bin/true | grep -E "AT_PLATFORM|AT_EXECFN|AT_CLKTCK|AT_PAGESZ|AT_FLAGS|AT_SECURE" | sed 's/  */ /g' | sort
+AT_CLKTCK: 100
+AT_EXECFN: /bin/true
+AT_FLAGS: 0x0
+AT_PAGESZ: 4096
+AT_PLATFORM: x86_64
+AT_SECURE: 0
 ? 0

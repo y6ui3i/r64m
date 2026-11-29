@@ -1,0 +1,40 @@
+#! needs /opt/erlang/bin/erl
+# Erlang 29 in RabbitMQ's image (`rabbitmq:4`, R097): the release and that its
+# emulator is the one that compiles (BeamAsm writes x86-64 code for every module it
+# loads); big integers, a sort, a map, a binary, SHA-256 and CRC-32, a float; then
+# recursion, two thousand processes passing a token round, eight watched as they end,
+# a sleep timed, and the emulator's own exit code.
+# And the image's own `cat`, `ls`, `sort` and the rest, which in Ubuntu 26.04 are the
+# coreutils written in Rust (R097: each ended at address 0 as it began, for want of
+# AT_EXECFN).
+# What the real machine printed (hal, the same image by its digest; 2026-11-29).
+$$ erl -noshell -eval 'io:format("~s ~s ~p~n", [erlang:system_info(otp_release), erlang:system_info(system_architecture), erlang:system_info(emu_flavor)]), halt().'
+29 x86_64-pc-linux-gnu jit
+? 0
+$$ erl -noshell -eval 'F = fun Fact(0) -> 1; Fact(N) -> N * Fact(N - 1) end, io:format("~p~n", [F(60)]), L = [(I * 7919) rem 10007 || I <- lists:seq(1, 200000)], S = lists:sort(L), io:format("~p ~p ~p~n", [lists:sublist(S, 3), lists:sum(L), length(lists:usort(L))]), M = lists:foldl(fun(I, A) -> maps:update_with(I rem 977, fun(V) -> V + I end, I, A) end, #{}, lists:seq(0, 199999)), io:format("~p ~p~n", [lists:sum(maps:values(M)), maps:size(M)]), B = << <<(32 + I rem 95)>> || I <- lists:seq(1, 100000) >>, io:format("~s~n~p ~.12f ~p~n", [binary:encode_hex(crypto:hash(sha256, B), lowercase), erlang:crc32(B), math:sqrt(2), (1 bsl 521 - 1) rem 1000000007]), halt().'
+8320987112741390144276341183223364380754172606361245952449277696409600000000000000
+[0,0,0] 1000607907 10007
+19999900000 977
+b85d67a445b7dd3602e51db0a79150c45904b6f03b375ed4878b2ba1f7c84f05
+1809625371 1.414213562373 213363749
+? 0
+$$ erl -noshell -eval 'Fib = fun F(N) when N < 2 -> N; F(N) -> F(N - 1) + F(N - 2) end, io:format("~p~n", [Fib(27)]), Self = self(), Ring = lists:foldl(fun(_, Next) -> spawn(fun() -> receive {token, N} -> Next ! {token, N + 1} end end) end, Self, lists:seq(1, 2000)), Ring ! {token, 0}, receive {token, N} -> io:format("ring ~p~n", [N]) end, Pids = [spawn_monitor(fun() -> exit({done, lists:sum(lists:seq(1, I * 1000))}) end) || I <- lists:seq(1, 8)], Rs = [receive {'"'"'DOWN'"'"', R, process, P, {done, V}} -> V end || {P, R} <- Pids], io:format("~p~n", [lists:sum(Rs)]), {T, ok} = timer:tc(fun() -> timer:sleep(50), ok end), io:format("~p ~p~n", [T >= 50000, erlang:system_info(schedulers) >= 1]), halt(3).'
+196418
+ring 2000
+102018000
+true true
+? 3
+$$ ls -l /usr/bin/cat | sed 's/.* -> //'; head -2 /etc/os-release; ls /opt | sort | tr '\n' ' '; echo; dirname /a/b/c; basename /a/b/c.txt .txt; env -i A=1 B=two env | sort | tr '\n' ' '; echo; printf 'b\na\nc\n' | sort | tr '\n' ' '; echo; seq 1 5 | tac | tr '\n' ' '; echo; echo hello | sha256sum | cut -c1-16; wc -c < /etc/os-release; false; echo $?
+../lib/cargo/bin/coreutils/cat
+PRETTY_NAME="Ubuntu 26.04.1 LTS"
+NAME="Ubuntu"
+erlang openssl rabbitmq 
+/a/b
+c
+A=1 B=two 
+a b c 
+5 4 3 2 1 
+5891b5b522d5df08
+410
+1
+? 0

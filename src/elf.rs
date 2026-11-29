@@ -22,6 +22,11 @@ const AT_EUID: u64 = 12;
 const AT_GID: u64 = 13;
 const AT_EGID: u64 = 14;
 const AT_SECURE: u64 = 23;
+const AT_FLAGS: u64 = 8;
+const AT_PLATFORM: u64 = 15;
+const AT_HWCAP: u64 = 16;
+const AT_CLKTCK: u64 = 17;
+const AT_EXECFN: u64 = 31;
 
 /// Where a program that is not linked to a fixed address is put, and where its
 /// interpreter is: Linux's places for them with randomizing off, brought down to
@@ -329,6 +334,7 @@ fn load_at(mem: &mut Mem, img: &[u8], anywhere: u64, file: Option<i32>) -> Resul
 pub fn first_stack(
     mem: &mut Mem,
     loaded: &Loaded,
+    program: &[u8],
     args: &[&[u8]],
     env: &[&[u8]],
 ) -> Result<u64, ElfError> {
@@ -360,6 +366,9 @@ pub fn first_stack(
     for e in env {
         env_at.push(put(mem, e, true)?);
     }
+    // The program's name as `execve` was given it, and the platform's: for a program
+    // with a dynamic linker (see below).
+    let named = if loaded.interp != 0 { Some((put(mem, program, true)?, put(mem, b"x86_64", true)?)) } else { None };
 
     let aux = [
         (AT_PHDR, loaded.phdr),
@@ -383,6 +392,14 @@ pub fn first_stack(
             (AT_EGID, egid as u64),
             (AT_SECURE, 0),
         ]);
+    }
+    // And what Linux gives every program besides, which some take as given (R097:
+    // the Rust coreutils of Ubuntu 26.04 read AT_EXECFN's string without asking
+    // whether there is one, and every `cat` and `ls` there ended at address 0): the
+    // file's name, the platform, the processor's features as CPUID says them, the
+    // clock's ticks, no flags.
+    if let Some((execfn, platform)) = named {
+        aux.extend([(AT_FLAGS, 0), (AT_HWCAP, crate::cpu::FEATURES), (AT_CLKTCK, 100), (AT_PLATFORM, platform), (AT_EXECFN, execfn)]);
     }
     aux.push((AT_NULL, 0));
     let mut words = Vec::with_capacity(3 + args.len() + env.len() + 2 * aux.len());
@@ -530,7 +547,7 @@ mod tests {
         // The first stack then says where the interpreter is (AT_BASE, 7), which a
         // static program's does not.
         let has_base = |m: &mut Mem, l: &Loaded| {
-            let rsp = first_stack(m, l, &[], &[]).unwrap();
+            let rsp = first_stack(m, l, b"", &[], &[]).unwrap();
             // Past the count, the end of the arguments and the end of the environment.
             (0..20).map(|i| m.read_u64(rsp + 24 + 16 * i).unwrap()).take_while(|&k| k != 0).any(|k| k == 7)
         };
@@ -612,7 +629,7 @@ mod tests {
     fn the_first_stack_is_linuxs() {
         let mut m = mem();
         let l = load(&mut m, &program()).unwrap();
-        let rsp = first_stack(&mut m, &l, &[b"prog", b"-v", b""], &[b"HOME=/", b"A=b"]).unwrap();
+        let rsp = first_stack(&mut m, &l, b"prog", &[b"prog", b"-v", b""], &[b"HOME=/", b"A=b"]).unwrap();
         assert_eq!(rsp % 16, 0);
         let top = m.size() - PAGE;
         assert!(rsp < top && rsp > top - PAGE);
@@ -668,7 +685,7 @@ mod tests {
     fn a_program_with_no_arguments_has_a_stack_all_the_same() {
         let mut m = mem();
         let l = load(&mut m, &program()).unwrap();
-        let rsp = first_stack(&mut m, &l, &[], &[]).unwrap();
+        let rsp = first_stack(&mut m, &l, b"", &[], &[]).unwrap();
         assert_eq!(rsp % 16, 0);
         assert_eq!(m.read_u64(rsp), Ok(0));
         assert_eq!(m.read_u64(rsp + 8), Ok(0));
@@ -682,7 +699,7 @@ mod tests {
         let l = load(&mut m, &program()).unwrap();
         let huge: &'static [u8] = vec![b'x'; STACK_SIZE as usize].leak();
         assert!(matches!(
-            first_stack(&mut m, &l, &[huge], &[]),
+            first_stack(&mut m, &l, b"", &[huge], &[]),
             Err(ElfError::Bad("the arguments and the environment do not fit on the stack"))
         ));
     }
