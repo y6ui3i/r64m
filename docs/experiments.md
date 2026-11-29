@@ -7228,3 +7228,58 @@ is more in the cold one, in samples scaled:
 - The cost being weighed: 17 ms on a lone `python3` started from an empty cache, once
   for each program file, against 36 ms saved on every warm start after it (R089).
 - The instance ran 08:57 to 08:58 (today 23 minutes).
+
+## R085: `keytool` fails when blocks are made at their first arrival (2026-11-29)
+
+R084 found it: with `--jit-hot=1` and no cache, the Java suite's
+`keytool -genkeypair` (RSA, 2048 bits) failed two runs in four on R084's branch and
+one in four on `main` built apart. The JVM's report: SIGSEGV, `si_code` SI_KERNEL, at
+`ld-musl` + 0x4694a, in a native call from `BigInteger.passesMillerRabin`. With the
+default `HOT` (4) it passes. A fault of the JIT's that a block made earlier shows.
+
+- **Hypothesis**: some block is made from code that is not yet what will run, or is
+  made under an assumption that a later arrival breaks, and `HOT` = 4 only hides it by
+  waiting. The JVM writes code (its own compiler) and patches it from other threads
+  while it runs; a block made at the first arrival is more often made from code about
+  to change. Found, the fault is a block run after its code changed, or one translated
+  wrongly in a way the first arrival reaches (an instruction at the crash's address).
+- **What is changed from before**: the failure reproduced first on the Mac (`keytool`
+  alone, `--jit-hot=1`, many runs) to have a rate; then the crash's address read: what
+  is at `ld-musl` + 0x4694a, and which block ran it; then `--jit-check` beside it.
+- **Next move for each result**:
+  - The crash is in code the guest wrote (the JVM's) → how r64m sees writes to code
+    from other threads, and what it does with a block whose code changed
+  - The crash is in `ld-musl`'s own code (not written by the guest) → that block
+    translated with `--jit-check` at the first arrival; the instruction it gets wrong
+  - Not reproduced in thirty runs → Graviton (the host it failed on was the Mac's VM;
+    reproduce there), the rate written down as at most 1 in 10
+- **Cut-off**: the Mac, today; thirty runs for a rate.
+
+Found so far (2026-11-29, the Mac: OrbStack's arm64 VM, kernel 7.2.12-orbstack):
+
+- Reproduced at once: `keytool -genkeypair` with `--jit-hot=1` (main's build, three at
+  a time) failed three in three, then three in three again. The JVM's report: SIGSEGV,
+  at `ld-musl` + 0x4694a or + 0x46986, always on the thread "main", in Java.
+- What is there: musl's allocator (mallocng) checking its own records as it frees,
+  `hlt` (`a_crash`) on a record that is not right, and a fault reading one. The
+  pointer being freed (`RDI`) is, by the JVM's own account, an object of Java's heap
+  (`sun.security.provider.SHA2$SHA256`): `free` was reached with what no C code would
+  free.
+- What passes (`--jit-hot=1` all): `--jit-ordered` (seven in seven); blocks translated
+  `exact`, every record of the flags written, with no check (six in six); `--jit-check`
+  (four in four); `--jit-hot=2` and `3` (one each). What still fails: no joins
+  (`R64M_NOJOIN`, one in three), no table (two in three), no landings for returns (one
+  in three), refusing the processor's x86 order (`R64M_NO_X86_ORDER`, three in three).
+- The host gives x86's order here: `prctl(PR_SET_MEM_MODEL, TSO)` returns 0 in
+  OrbStack's VM. So on the Mac `must_order` stays false and every block is unordered
+  for the whole run; `--jit-ordered` changes the code of every block.
+- By address, `exact` for one range only: `libjvm`'s code (0 failed in 3), not
+  `ld-musl` (1 in 3), not `libjli` (1 in 3), not above `ld-musl` (1 in 3); below
+  `ld-musl` in all, 0 in 3.
+- 47,154 blocks of `libjvm` differ between `exact` and not (taken from one run's
+  log). Halving them, five runs a step: one block at the end (7fe6f1eb40), but with it
+  alone `exact` two of five failed. The halving was misled: at this rate (one run in
+  two, failures coming together in a batch of three run at once: three, then none) a
+  half that passes five in five is not shown to hold the fault.
+- The key is made of random numbers (the primes of RSA), so the code that runs, and
+  how long, is not the same in two runs; that is a likely part of the rate.
