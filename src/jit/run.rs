@@ -2144,6 +2144,28 @@ mod tests {
     }
 
     #[test]
+    fn a_store_into_code_after_a_jump_the_block_goes_on_past() {
+        // cmp eax, ebx; jb away; mov [rdi], ecx; jne done; mov edx, 1; done: syscall;
+        // away: mov edx, 2; syscall. The block goes on past JB (R018) with the
+        // comparison's flags in the host's; the store into the block's own page is
+        // refused and the interpreter goes on from it to JNE (R085).
+        let code = [0x39, 0xd8, 0x72, 0x0d, 0x89, 0x0f, 0x75, 0x05, 0xba, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x90, 0x90, 0xba, 0x02, 0x00, 0x00, 0x00, 0x0f, 0x05];
+        for (rax, rbx) in [(2, 1), (1, 1), (1, 2)] {
+            let mut m = Mem::reserve().unwrap();
+            m.map(CODE, 4096, R | W | X).unwrap();
+            m.write_bytes(CODE, &code).unwrap();
+            m.map(DATA, 4096, R | W).unwrap();
+            let mut jit = Jit::new(false, 1).unwrap();
+            both(&mut jit, &mut m, CODE, &|c| {
+                c.reg[RAX] = rax;
+                c.reg[RBX] = rbx;
+                c.reg[crate::cpu::RDI] = CODE + 0x800;
+                c.rflags |= 0x41;
+            });
+        }
+    }
+
+    #[test]
     fn a_store_into_code_between_flags_and_what_reads_them() {
         // cmp eax, ebx; mov [rdi], ecx; then one that reads the flags; syscall.
         let readers: &[&[u8]] = &[

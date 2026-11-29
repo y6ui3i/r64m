@@ -7375,3 +7375,40 @@ crashes were the same: `free` in `ld-musl`, reached with a Java object (`int[]` 
   code (R015). Either keeps a thread in `libjvm`'s generated code where `exact`
   would come back to `Jit::run` (and its look at other threads' work) every round.
   Not yet told apart.
+
+### R085, next: going on past a jump, or a loop of one block (2026-11-29)
+
+- **Hypothesis**: of what `exact` changes for `libjvm` besides the records, one is
+  needed for the fault: a block going on past a conditional jump (R018), or a loop of
+  one block going round in generated code (R015). Turned off for `libjvm` alone, that
+  one passes ten in ten as `exact` did, and the other fails as before.
+- **What is changed from before**: two switches in a scratch build, each turning one
+  of them off for blocks that begin in `libjvm` (the scan's reading kept to the same
+  rule); ten runs each, `--jit-hot=1`, fixed random.
+- **Next move for each result**:
+  - Going on past a jump → which block of `libjvm` (halving its blocks that go on,
+    ten runs a step), then what of going on is wrong there
+  - The loop of one block → what a thread misses while it goes round (the top of
+    `Jit::run`: the list of regions, other threads' stores, signals)
+  - Neither alone → both, or the records after all with them: all three put back one
+    at a time
+- **Cut-off**: the Mac, today.
+
+Result (2026-11-29, the Mac): going on past a jump turned off for `libjvm` passed ten
+in ten once (the loop of one block turned off: five of ten failed). Then:
+
+- Turned off for the blocks that went on in one run (35,279, by their starts): six of
+  ten failed; in the union of three runs (42,276): six of ten.
+- The switch by address range built again and run again: three of ten failed, beside
+  five of ten with nothing changed. The ten in ten did not come again.
+- **What this says of the method, not of r64m**: on the Mac the rate moves with what
+  else the host does (its antivirus, a video), and runs started together fail or pass
+  together. Ten in ten passing is not one chance in 170 here; it has now happened
+  once for a change that does not hold. Every "none of ten" above (no blocks of
+  writable code, `libjvm` `exact`, going on turned off) is weaker than it was taken
+  to be, and the two tests added stand on their own.
+- By the rule of the ledger, not run so again. The next card changes the conditions:
+  the quiet host (Graviton, where there is no x86 order from the host and blocks are
+  ordered once there is a second thread, which is itself something to learn from),
+  and the JVM's own switches to take parts of it away (`-Xint`, C1 only, one compiler
+  thread, the serial collector), each telling which part of the JVM the fault needs.
