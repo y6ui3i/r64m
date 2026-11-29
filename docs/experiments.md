@@ -7587,3 +7587,57 @@ So far (2026-11-29, the Mac for r64m, hal for what the real machine prints):
   one of memory: its `fstat` is not a `/proc` file's.
 
 Still to try: RabbitMQ 4 and MongoDB 7.
+
+R097, the last two (2026-11-29):
+
+| image | cases | the three ways | what stopped or differed |
+|---|---|---|---|
+| `rabbitmq:4` (Erlang 29, Ubuntu 26.04) | 4 | pass, once put right | the image's own `cat`, `ls`, `head`: see below |
+| `mongo:7` | none | | `mongod` needs AVX: see below |
+
+- Erlang with its compiler (`emu_flavor` is `jit`: BeamAsm writes x86-64 code for
+  every module loaded): three cases as hal by the three ways, with nothing put right.
+- **Found and put right: the auxiliary vector.** In this image every `cat`, `ls`,
+  `head`, `dirname` and `env` ended as it began (a read of address 0 in `strlen`),
+  under `main` before today too. Ubuntu 26.04's coreutils are the ones written in
+  Rust, and they read the string `AT_EXECFN` points at without asking whether there
+  is one. Linux gives every program that entry (the file's name as `execve` was given
+  it), and `AT_PLATFORM`, `AT_HWCAP`, `AT_CLKTCK`, `AT_FLAGS`; r64m gave none of
+  them. It gives them now to a program with a dynamic linker (a static program's
+  stack is left as it was, for the traces): `AT_HWCAP` is the word CPUID says (one
+  constant for both). Two cases hold it: what glibc's linker says it was given
+  (`LD_SHOW_AUXV`, in Perl's image), and a session of the Rust coreutils in this one.
+  Every image built on Ubuntu 26.04 was stopped by this.
+- RabbitMQ's server itself, by the JIT: started, a vhost and a user added and
+  listed, its version asked, stopped: the same lines as hal, in 19 seconds (hal: 11).
+  One run. Not a case: by the interpreter it would be many minutes (as MariaDB's).
+- MongoDB: `mongosh --version` is hal's. `mongod` does not run, as expected, but not
+  as a real machine without AVX stops it: r64m ends with its own words (`an
+  instruction not written yet: C5`, code 2), where the processor would raise the
+  invalid-opcode fault and the kernel send SIGILL (code 132). MongoDB does not ask
+  CPUID first. Whether an instruction that CPUID says is not there (a VEX prefix)
+  should be SIGILL to the guest and not r64m's end is the owner's to say: r64m's own
+  words name what is missing; SIGILL is what x86-64 does, and a program that tries an
+  instruction under a handler would go on.
+- Every container suite by the JIT: 134 cases pass. Perl's and RabbitMQ's by the three
+  ways: pass. Unit tests: 129 pass.
+- Not done: `/proc/self/auxv` is still the kernel's own (r64m's vector, not the
+  guest's); `AT_HWCAP2`, `AT_SYSINFO_EHDR` (there is no vDSO), `AT_MINSIGSTKSZ` are
+  not given.
+
+**Result of the first batch (R094 and R097), eight images:**
+
+| image | on the list | found by it |
+|---|---|---|
+| Perl 5.40 | yes | |
+| Apache httpd 2.4 | yes | |
+| HAProxy 3.1 | yes | a process was named `exe` |
+| MariaDB 11.8 | no (one run in 177 did not end; 15 minutes by the interpreter) | R095: mappings put over the program after 146 GB |
+| Ruby 3.4, YJIT | yes | |
+| PHP 8.4, its JIT | yes | `/proc/self/maps` was r64m's own |
+| RabbitMQ 4 (Erlang 29) | Erlang yes; the server runs by the JIT | no `AT_EXECFN`: Ubuntu 26.04's coreutils did not start |
+| MongoDB 7 | no: needs AVX | how r64m ends on an instruction it has not |
+
+Five faults of r64m's from eight images, none of them in the translation of
+instructions: all in what the program is told about itself and its memory. None of
+the three that write their own code failed as the JVM does (R085).

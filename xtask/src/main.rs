@@ -42,7 +42,7 @@ enum Image {
 
 /// The files of cases (`tests/container/*.txt`) and the image each was taken in.
 /// A file is chosen by its name as a filter of the tests' names.
-const SUITES: [(&str, Image, &[&str]); 16] = [
+const SUITES: [(&str, Image, &[&str]); 17] = [
     ("gcc", Image::Built("gcc"), &["busybox::", "shell::", "gcc::", "threads::"]),
     // The same programs of threads and fork with the GNU C library (R065).
     ("glibc", Image::Built("glibc"), &["threads::"]),
@@ -64,6 +64,7 @@ const SUITES: [(&str, Image, &[&str]); 16] = [
     ("haproxy", Image::Hub("haproxy@sha256:e17b7c578bdec8f289d5549b64de15b2f335c67f5dc687c949b59acac4edb9e4"), &["haproxy::"]),
     ("ruby", Image::Hub("ruby@sha256:d1495ff8630c2f86d61f9bda1b8951851f90274aa840c7e62e97876f7c4b3130"), &["ruby::"]),
     ("php", Image::Hub("php@sha256:150f2510d8d74a01a9dffa2fcaf1ec59050b9b8d6cf5c29ffa32b668f4fa0f01"), &["php::"]),
+    ("rabbitmq", Image::Hub("rabbitmq@sha256:aa82e78ca0dfa59f4eeb9e8086ac7b5c8e0b31a7bb978d948c6d32756802fb27"), &["rabbitmq::"]),
 ];
 
 /// The repository: where xtask was built from, or where `R64M_ROOT` says (xtask built
