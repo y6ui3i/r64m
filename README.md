@@ -123,6 +123,8 @@ real CPU does.
 
 ## What comes first
 
+What comes next, in stages: [docs/roadmap.md](docs/roadmap.md). What came first:
+
 1. Done (R001): g64m built and its tests passed on arm64 Linux as it is. Two hosts need
    no second design.
 2. Done (R002, ADR 0008, `src/mem.rs`): a program's memory is a reservation of the
