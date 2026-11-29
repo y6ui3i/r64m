@@ -1,0 +1,35 @@
+#! needs /usr/local/bin/php
+# PHP 8.4 (`php:8.4-cli`, R097): its version; strings, arrays, numbers as text,
+# SHA-256, MD5, pack and JSON; then with its JIT (opcache's tracing compiler, which
+# writes x86-64 code as the program runs): recursion, sorting, an array as a hash, a
+# string built, a sum of sines; a file, an exception caught, a child process with
+# pipes and its exit code, and the program's own exit code.
+# What the real machine printed (hal, the same image by its digest; 2026-11-29).
+$$ php -r 'echo PHP_VERSION, " ", PHP_OS_FAMILY, " ", PHP_INT_SIZE, "\n";'
+8.4.28 Linux 8
+? 0
+$$ php -r '$s = "The quick brown fox jumps over the lazy dog"; $h = array_count_values(str_split(preg_replace("/[^a-z]/", "", strtolower($s)))); arsort($h); echo implode(" ", array_map(fn($k) => $k . $h[$k], array_slice(array_keys($h), 0, 3))), "\n", ucwords($s), "\n", strrev($s), "\n"; printf("%.15g %.15g %d %s\n", sqrt(2), M_E, PHP_INT_MAX, 0.1 + 0.2); echo intdiv(-7, 2), " ", -7 % 3, " ", 10 / 3, " ", 2 ** 70, "\n"; $t = implode("", array_map(fn($i) => chr(32 + $i % 95), range(1, 100000))); echo hash("sha256", $t), "\n", md5($t), "\n", bin2hex(pack("NnCE", 305419896, 4660, 255, 3.141592653589793)), "\n"; $d = json_decode(json_encode(["a" => [1, 2, ["b" => "x"]], "n" => 1.5e300]), true); echo $d["a"][2]["b"], " ", $d["n"], " ", strlen(json_encode($d)), "\n";'
+o4 e3 t2
+The Quick Brown Fox Jumps Over The Lazy Dog
+god yzal eht revo spmuj xof nworb kciuq ehT
+1.4142135623731 2.71828182845905 9223372036854775807 0.3
+-3 -1 3.3333333333333 1.1805916207174E+21
+b85d67a445b7dd3602e51db0a79150c45904b6f03b375ed4878b2ba1f7c84f05
+2d1aaacaf2b9039f20f61eeda1a00517
+123456781234ff400921fb54442d18
+x 1.5E+300 34
+? 0
+$$ php -d zend_extension=opcache -d opcache.enable_cli=1 -d opcache.jit=tracing -d opcache.jit_buffer_size=64M -r 'function fib($n) { return $n < 2 ? $n : fib($n - 1) + fib($n - 2); } $j = function_exists("opcache_get_status") ? opcache_get_status()["jit"] : null; echo $j && $j["enabled"] ? "jit on" : "jit off", "\n", fib(27), "\n"; $a = []; for ($i = 1; $i <= 200000; $i++) { $a[] = ($i * 7919) % 10007; } sort($a); echo implode(",", array_slice($a, 0, 3)), " ", array_sum($a), "\n"; $h = []; for ($i = 0; $i < 200000; $i++) { $k = $i % 977; $h[$k] = ($h[$k] ?? 0) + $i; } echo array_sum($h), " ", count($h), "\n"; $s = ""; for ($i = 0; $i < 20000; $i++) { $s .= chr($i % 26 + 97); } echo substr_count($s, "a"), " ", crc32($s), "\n"; $x = 0.0; for ($i = 1; $i < 300000; $i++) { $x += sin($i) / $i; } printf("%.12f\n", $x);'
+jit on
+196418
+0,0,0 1000607907
+19999900000 977
+770 2415275304
+1.070799181631
+? 0
+$$ cd /tmp && php -r 'file_put_contents("t.txt", implode("", array_map(fn($i) => "line $i\n", range(1, 1000)))); echo filesize("t.txt"), " ", count(file("t.txt")), "\n"; try { throw new RuntimeException("caught"); } catch (Exception $e) { echo $e->getMessage(), "\n"; } $p = proc_open(["php", "-r", "echo strtoupper(fgets(STDIN)); exit(7);"], [["pipe", "r"], ["pipe", "w"]], $pipes); fwrite($pipes[0], "child ok\n"); fclose($pipes[0]); echo stream_get_contents($pipes[1]); echo proc_close($p), "\n"; exit(3);'
+8893 1000
+caught
+CHILD OK
+7
+? 3
