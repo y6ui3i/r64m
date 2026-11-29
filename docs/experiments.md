@@ -7228,3 +7228,31 @@ is more in the cold one, in samples scaled:
 - The cost being weighed: 17 ms on a lone `python3` started from an empty cache, once
   for each program file, against 36 ms saved on every warm start after it (R089).
 - The instance ran 08:57 to 08:58 (today 23 minutes).
+
+## R094: more images, first batch: trust before speed (2026-11-29)
+
+The owner: 「色々なイメージを動かしたり負荷を掛けて信頼を積み上げて行くか」, and on which comes
+first, trust or speed: trust (speed's changes are to the JIT, and more cases are what
+catches them; R085 is open). The roadmap's first stage.
+
+- **Hypothesis**: of eight official images not yet tried (MariaDB 11, RabbitMQ 4,
+  PHP 8.4, Ruby 3.4, Perl 5.40, Apache httpd 2.4, HAProxy 3.1, MongoDB 7), most run
+  as they are, each printing what the real machine prints for a short session. Where
+  one stops, it is of the kinds R041 listed (a system call not in the table, a
+  structure laid out differently, a signal, an instruction), or R085's kind for the
+  three that write their own code (Erlang's JIT in RabbitMQ, PHP's, Ruby's YJIT).
+  MongoDB asks for AVX on x86-64 and is expected to refuse to start, saying so, as it
+  does on a real machine without AVX: r64m says it has none.
+- **What is changed from before**: the images. For each, a session given to its
+  shell, taken first on hal in the same image by digest, then run by r64m's
+  interpreter, JIT and checked JIT (`cargo xtask container`).
+- **Next move for each result**:
+  - Runs and prints the same → its file in `tests/container/`, its line in `SUITES`,
+    its name on the list of images
+  - Stops for a reason of a known kind → fixed as that kind was before, noted here
+  - Stops in a way that needs a decision, or R085's way → noted with what was seen;
+    the image is not on the list; R085 is where it goes
+  - Differs from hal with nothing stopping → the worst kind: the case kept as it
+    fails, and found before anything else
+- **Cut-off**: one image at a time, in the order above from the plainest (Perl,
+  httpd, HAProxy) to the ones that write code; a day.
