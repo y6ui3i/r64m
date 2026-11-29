@@ -162,7 +162,6 @@ fn main() {
         ("perl", include_str!("container/perl.txt")),
         ("httpd", include_str!("container/httpd.txt")),
         ("haproxy", include_str!("container/haproxy.txt")),
-        ("mariadb", include_str!("container/mariadb.txt")),
     ];
     for (file, text) in files {
         // Only where the file's programs are.

@@ -7357,3 +7357,36 @@ starts and answers as on the real machine.**
   not tried first; r64m puts the mapping where it would with none asked. Programs
   that hint (Go's heap, the JVM) take what they are given. Its own card if a program
   is found that needs it.
+
+R094, the fourth image (2026-11-29): MariaDB 11.8 (`mariadb:11`).
+
+- It did not start: InnoDB's reservation of 8 TB was refused. That is R095 (a mapping
+  put in free room, never over what is there), found by this image and the worst
+  thing the batch has found: any process that maps and unmaps 146 GB in all was
+  overwritten.
+- With R095, the session (a data directory made, the server started, a table of two
+  thousand rows filled and asked, the server shut down) is line for line hal's: by the
+  JIT in 6 seconds, by the interpreter in 920 seconds (481 with InnoDB's spinning
+  turned off, `--innodb-spin-wait-delay=0 --innodb-sync-spin-loops=0`: half of the
+  time is the server spinning while it waits for threads that the interpreter runs
+  slowly; the other half not found).
+- **Not on the list yet, and not a case yet.** Of fifteen runs of the session by the
+  JIT under the test, fourteen ended well in 6 seconds and one did not end in 300.
+  What each thread waited for then was not kept (the output was cut to its result
+  lines: a miss of mine). Twelve more runs with the output kept: all well. One in
+  fifteen is not found by waiting; its own card, with the conditions made (the
+  server's start repeated alone, many at once, with who waits written each time).
+  The case's file is kept out of the repository until then (a case that fails one
+  run in fifteen would stop pull requests that have nothing to do with it).
+- Tried and taken out again: a line in a case's file saying which ways it is run by
+  (`#! ways jit`), for a session too long by the interpreter. Nothing uses it now.
+
+| image | cases | the three ways | on the list |
+|---|---|---|---|
+| `perl:5.40-slim` | 9 | pass | yes |
+| `httpd:2.4` | 3 | pass | yes |
+| `haproxy:3.1` | 2 | pass | yes |
+| `mariadb:11` | (2) | by the JIT, 14 of 15 | no: one run did not end |
+
+Still to try of the batch: Ruby 3.4, PHP 8.4, RabbitMQ 4 (the three that write their
+own code), MongoDB 7 (expected to refuse for want of AVX).
