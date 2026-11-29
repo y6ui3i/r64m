@@ -8,6 +8,11 @@ rebuild of [g64m](https://github.com/y6ui3i/g64m), which is written in Goose: no
 port of its code; what g64m found out is used, and the design begins again
 (`docs/adr/`).
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/bench-graviton-dark.svg">
+  <img alt="r64m beside QEMU's user mode and the same work built for arm64, on Graviton3: 2.0 to 4.8 times as fast as QEMU; 2.7 to 9.0 times as long as native" src="docs/bench-graviton-light.svg">
+</picture>
+
 **Where it stands (2026-11-27).** Official images run unchanged by `docker run` alone:
 Alpine's busybox and GCC, Debian's GCC with glibc (`apt-get install` runs), Python 3.13, redis, nginx, memcached, Node.js, a JVM
 (Temurin 21), Go, PostgreSQL, and nginx over TLS in front of FastAPI. About a hundred
@@ -15,19 +20,28 @@ cases from those eleven images are held to what a real x86-64 machine printed fo
 commands, by the interpreter, by the JIT, and by the JIT with every block checked
 against the interpreter ([docs/ci.md](docs/ci.md)).
 
-Beside QEMU 9.2.2's user mode in the same Docker VM, on a MacBook Air (Apple M1), by
-the clock of whoever waits:
+Beside QEMU 9.2.2's user mode (as Docker installs it) and beside the same work built
+for arm64, on AWS Graviton3 (c7g.large: no Rosetta, and no x86 order of memory in the
+processor), by the clock of whoever waits (2026-11-29, R093; no cache of translations):
 
-| work | r64m against QEMU |
-|---|---|
-| NetHack 3.6.7 built by `make` with GCC, one job (590 s under QEMU, 203 s) | 2.9 times as fast |
-| nginx over TLS in front of FastAPI: the container's start to its first answer | 3.0 |
-| the same: a request on a new connection | 2.4 |
-| the same: a request on a connection kept open | 1.9 |
+| work | native arm64 | r64m | QEMU | r64m against QEMU | against native |
+|---|---|---|---|---|---|
+| NetHack 3.6.7 built by `make` with GCC, one job | 110 s | 380 s | 881 s | 2.3 times as fast | 3.5 times as long |
+| one compilation (`cc1 -O2`) | 2.06 s | 5.73 s | 14.40 s | 2.5 | 2.8 |
+| `gcc` compiling and linking a small program | 0.031 s | 0.236 s | 0.671 s | 2.8 | 7.6 |
+| `python3` started and ended | 0.012 s | 0.111 s | 0.348 s | 3.1 | 9.0 |
+| nginx over TLS in front of FastAPI: the container's start to its first answer | 0.61 s | 1.68 s | 8.00 s | 4.8 | 2.7 |
+| the same: a request on a new connection | 3.8 ms | 10.8 ms | 32.8 ms | 3.0 | 2.8 |
+| the same: a request on a connection kept open | 1.09 ms | 4.52 ms | 9.01 ms | 2.0 | 4.1 |
 
-The aim is twice QEMU; the kept connection is under it (raced again on 2026-11-27,
-R067: 1.92, in a measure that moves by a quarter from one launch to the next). Rosetta, where there is one, is faster
-than both: it builds NetHack in 168 s. r64m is for where there is none.
+The aim is twice QEMU: six are past it, and the kept connection is on the line (1.99).
+How to measure it again: `cargo xtask bench --against qemu,native`
+([docs/bench.md](docs/bench.md)).
+
+On a MacBook Air (Apple M1, in the Docker VM; R030 and R067, before R068 to R092):
+NetHack's build 2.9 times QEMU (590 s under QEMU, 203 s), the TLS start 3.0, a new
+connection 2.4, a kept connection 1.9. Rosetta, where there is one, is faster than
+both: it builds NetHack in 168 s. r64m is for where there is none.
 
 Beside the host's own code (R068): the same C compiled for arm64 runs the primitives
 (tight loops of one kind of instruction each) in two thirds of r64m's time: r64m takes
