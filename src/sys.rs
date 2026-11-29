@@ -420,6 +420,77 @@ fn place(m: &mut Mem, p: &Proc, size: u64) -> Result<u64, u64> {
     m.free_under(floor, p.mmap_top, size).or_else(|| m.free_above(HIGH, under_stack, size)).ok_or(ENOMEM)
 }
 
+/// The guest's mappings as the kernel's `/proc/self/maps` would say them of an
+/// x86-64 process (R097): each of the guest's regions with its own protection, at the
+/// guest's addresses. `host` is r64m's own list from the kernel, in which the guest's
+/// memory lies from `base` for `size` bytes: a file mapped there gives its offset,
+/// device, number and path; nothing else of r64m's is said. `heap` is the program's
+/// break as it began and as it is, `stack` the last byte of the first thread's stack.
+/// (PHP finds its stack's limits here, and the JVM and glibc theirs: told r64m's own
+/// list, PHP took its stack for full before it ran a line.)
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn maps_text(regions: &[crate::mem::Region], host: &str, base: u64, size: u64, heap: (u64, u64), stack: u64) -> String {
+    // The host's lines that lie in the guest's memory, at the guest's addresses.
+    let mut lines: Vec<(u64, u64, bool, u64, &str, &str, &str)> = Vec::new();
+    for line in host.lines() {
+        let mut fields = line.splitn(6, ' ');
+        let (Some(range), Some(perms), Some(offset), Some(device), Some(number)) = (fields.next(), fields.next(), fields.next(), fields.next(), fields.next()) else { continue };
+        let name = fields.next().unwrap_or("").trim_start();
+        let Some((from, to)) = range.split_once('-') else { continue };
+        let (Ok(from), Ok(to), Ok(offset)) = (u64::from_str_radix(from, 16), u64::from_str_radix(to, 16), u64::from_str_radix(offset, 16)) else { continue };
+        if to <= base || from >= base + size {
+            continue;
+        }
+        // A piece of the host's line may lie outside: its offset moves with its start.
+        let start = from.max(base);
+        lines.push((start - base, to.min(base + size) - base, perms.ends_with('s'), offset + (start - from), device, number, name));
+    }
+    // Each region cut where the host's lines change, and pieces that are one mapping
+    // to the guest (the same file running on, or no file) put together again.
+    let mut pieces: Vec<(u64, u64, u8, bool, u64, &str, &str, &str)> = Vec::new();
+    for r in regions {
+        let mut at = r.start;
+        for &(from, to, shared, offset, device, number, name) in lines.iter().filter(|l| l.0 < r.end && l.1 > r.start) {
+            let (a, b) = (from.max(at), to.min(r.end));
+            if a > at {
+                pieces.push((at, a, r.prot, false, 0, "00:00", "0", ""));
+            }
+            let file = name.starts_with('/');
+            let piece = if file { (a, b, r.prot, shared, offset + (a - from), device, number, name) } else { (a, b, r.prot, shared, 0, "00:00", "0", "") };
+            match pieces.last_mut() {
+                Some(last) if last.1 == a && (last.2, last.3, last.5, last.6, last.7) == (piece.2, piece.3, piece.5, piece.6, piece.7) && (!file || last.4 + (last.1 - last.0) == piece.4) => last.1 = b,
+                _ => pieces.push(piece),
+            }
+            at = b;
+        }
+        if at < r.end {
+            pieces.push((at, r.end, r.prot, false, 0, "00:00", "0", ""));
+        }
+    }
+    let mut text = String::new();
+    for (from, to, prot, shared, offset, device, number, name) in pieces {
+        let name = if !name.is_empty() {
+            name
+        } else if from < heap.1.next_multiple_of(PAGE) && to > heap.0 && heap.1 > heap.0 {
+            "[heap]"
+        } else if from <= stack && stack < to {
+            "[stack]"
+        } else {
+            ""
+        };
+        let said = format!(
+            "{from:08x}-{to:08x} {}{}{}{} {offset:08x} {device} {number}",
+            if prot & crate::mem::R != 0 { 'r' } else { '-' },
+            if prot & crate::mem::W != 0 { 'w' } else { '-' },
+            if prot & crate::mem::X != 0 { 'x' } else { '-' },
+            if shared { 's' } else { 'p' },
+        );
+        // The kernel's own form: the name begins at the 74th column.
+        text += &if name.is_empty() { format!("{said} \n") } else { format!("{said:<72} {name}\n") };
+    }
+    text
+}
+
 const MAP_SHARED: u64 = 1;
 const MAP_FIXED: u64 = 0x10;
 const MAP_ANONYMOUS: u64 = 0x20;
@@ -909,6 +980,47 @@ mod tests {
         // "Not over anything" (MAP_FIXED_NOREPLACE) is refused where something is.
         assert_eq!(ask(&mut c, &mut m, &mut s, 9, &[b, 4096, 3, 0x10_0022, u64::MAX, 0]), EEXIST.wrapping_neg());
         assert_eq!(m.read_u64(b), Ok(7));
+    }
+
+    #[test]
+    fn the_guests_own_mappings_are_said_as_the_kernel_says_them() {
+        use crate::mem::{Region, R, W, X};
+        // The guest's memory from 0x1000_0000_0000 in the host, 2^40 bytes. A program
+        // of three segments (the host has it as two lines: it does not run the
+        // guest's code, so the first two are one to it), its heap, an anonymous
+        // mapping, the stack; and r64m's own lines before and after.
+        let (base, size) = (0x1000_0000_0000u64, 1u64 << 40);
+        let host = "\
+00200000-00229000 r--p 00000000 00:23 591                                /r/r64m
+100000400000-100000403000 r--p 00000000 fe:01 77                         /usr/bin/prog
+100000403000-100000404000 rw-p 00003000 fe:01 77                         /usr/bin/prog
+100000404000-100000407000 rw-p 00000000 00:00 0                          [heap]
+100007f00000-100007f02000 rw-p 00000000 00:00 0 
+10ffffff7000-10fffffff000 rw-p 00000000 00:00 0 
+ffffc3101000-ffffc3122000 rw-p 00000000 00:00 0                          [stack]
+";
+        let regions = [
+            Region { start: 0x40_0000, end: 0x40_1000, prot: R },
+            Region { start: 0x40_1000, end: 0x40_3000, prot: R | X },
+            Region { start: 0x40_3000, end: 0x40_4000, prot: R | W },
+            Region { start: 0x40_4000, end: 0x40_6000, prot: R | W },
+            Region { start: 0x7f0_0000, end: 0x7f0_1000, prot: 0 },
+            Region { start: 0x7f0_1000, end: 0x7f0_2000, prot: R | W },
+            Region { start: 0xff_ffff_7000, end: 0xff_ffff_f000, prot: R | W },
+        ];
+        let text = maps_text(&regions, host, base, size, (0x40_4000, 0x40_5800), 0xff_ffff_efff);
+        assert_eq!(
+            text,
+            "\
+00400000-00401000 r--p 00000000 fe:01 77                                 /usr/bin/prog
+00401000-00403000 r-xp 00001000 fe:01 77                                 /usr/bin/prog
+00403000-00404000 rw-p 00003000 fe:01 77                                 /usr/bin/prog
+00404000-00406000 rw-p 00000000 00:00 0                                  [heap]
+07f00000-07f01000 ---p 00000000 00:00 0 
+07f01000-07f02000 rw-p 00000000 00:00 0 
+ffffff7000-fffffff000 rw-p 00000000 00:00 0                              [stack]
+"
+        );
     }
 
     #[test]

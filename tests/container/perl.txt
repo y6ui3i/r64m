@@ -3,7 +3,8 @@
 # sort; floats and integers as text; big integers; SHA-256, MD5 and pack; a sort of
 # twenty thousand; a pipe, a fork, its exit code and an alarm that cuts a wait short;
 # a file written and read, and a `die`; and the names the kernel says three
-# processes have (R094: r64m's were all `exe`).
+# processes have (R094: r64m's were all `exe`). And the process's own list of
+# its mappings in `/proc` (R097: r64m's own were shown, at the host's addresses).
 # What the real machine printed (hal, the same image by its digest; 2026-11-29).
 $$ perl -e 'printf "%vd\n", $^V'
 5.40.5
@@ -46,4 +47,8 @@ $$ sleep 30 & sleep 0.3; cat /proc/$!/comm; cat /proc/self/comm; perl -e 'open m
 sleep
 cat
 perl
+? 0
+$$ perl -e 'open my $f, "<", "/proc/self/maps" or die; my @l = <$f>; my $bad = grep { !/^[0-9a-f]+-[0-9a-f]+ [r-][w-][x-][ps] [0-9a-f]{8} [0-9a-f]+:[0-9a-f]+ \d+ / } @l; my ($stack) = grep { /\[stack\]$/ } @l; my ($lo, $hi) = map { hex } $stack =~ /^(\w+)-(\w+)/; print join(" ", scalar(grep { m{/perl$} } @l) > 0 ? "perl" : "no-perl", scalar(grep { m{ r-xp .*/perl$} } @l), scalar(grep { /\[stack\]$/ } @l), scalar(grep { /\[heap\]$/ } @l) > 0 ? "heap" : "no-heap", scalar(grep { /r64m/ } @l), $bad, $hi > $lo && $hi < 2**47 ? "stack-low" : "stack-odd", (grep { m{ r-xp .*libc\.so} } @l) > 0 ? "libc-x" : "no-libc-x"), "\n"; open $f, "<", "/proc/$$/maps" or die; my @m = <$f>; print scalar(@m) == scalar(@l) ? "same\n" : "differ\n"'
+perl 1 1 heap 0 0 stack-low libc-x
+same
 ? 0

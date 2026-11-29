@@ -7526,3 +7526,64 @@ failed): all ended. Not found.**
   to be kept, not its result lines. If a container case of any image is seen not to
   end, that output is the first thing to read.
 - Not r64m's code changed here: nothing.
+
+## R097: more images, the rest of the first batch: those that write their own code (2026-11-29)
+
+R094's batch left four: Ruby 3.4 (YJIT), PHP 8.4 (its JIT), RabbitMQ 4 (Erlang's
+JIT), MongoDB 7. The owner: 「マージして掃き出し」.
+
+- **Hypothesis**: Ruby, PHP and RabbitMQ print what the real machine prints with
+  their own compilers on, by r64m's three ways; or one of them fails as the JVM does
+  under `--jit-hot=1` (R085: code written and rewritten while it runs), and then at
+  r64m's default, which would be worse than R085 and more useful: a second program
+  to find it with. MongoDB refuses to start for want of AVX, saying so, with the
+  code the real machine without AVX gives (hal has AVX, so what hal prints is the
+  server running: the case is of r64m's refusal alone, read against MongoDB's own
+  words for it).
+- **What is changed from before**: the images; each session taken on hal first, as
+  R094's.
+- **Next move for each result**:
+  - As hal → a case, a suite, the list
+  - Differs or stops with the image's compiler on, and passes with it off → R085's
+    kind: the smallest script that differs is kept as the reproduction, on Graviton
+    too
+  - Stops for a call or an instruction → fixed as its kind, noted
+  - Too long by the interpreter for a case (as MariaDB's) → said, and what of it
+    can be a case is made one
+- **Cut-off**: one image at a time; today.
+
+So far (2026-11-29, the Mac for r64m, hal for what the real machine prints):
+
+| image | cases | the three ways | what stopped or differed |
+|---|---|---|---|
+| `ruby:3.4-slim` (3.4.13) | 5 | pass | nothing; YJIT on in two of them |
+| `php:8.4-cli` (8.4.28) | 4 | pass, once put right | every case, at once: see below |
+
+- Ruby with YJIT also under `--jit-hot=1` (R085's condition), six runs of the YJIT
+  case: the same output each time. Not R085's kind.
+- **Found and put right: the process's own list of its mappings.** PHP stopped before
+  its first line, in every case and by every way: `Maximum call stack size of 8339456
+  bytes reached`. PHP 8.3 and later find the limits of their stack in
+  `/proc/self/maps`; glibc (`pthread_getattr_np`) and the JVM read it for the same.
+  r64m handed the open to the kernel, which said r64m's own mappings: r64m's file, its
+  generated code, and `[stack]` at the host's address. PHP took the stack it found
+  there for its own and its own for past the end. (The JVM's crash reports of R085
+  listed the host's addresses under "Dynamic libraries" for the same reason.)
+- Now the guest's: `open` and `openat` of `/proc/self/maps` (and by `thread-self`,
+  the process's number, or one of its threads') give a file of memory with the
+  guest's regions at the guest's addresses, each with its own protection (the host
+  holds the guest's code without the right to run it); a mapped file's offset,
+  device, number and path are taken from the kernel's line for the same memory;
+  `[heap]` and `[stack]` are named; nothing of r64m's is in it. A unit test holds the
+  text; a case reads it in Perl's image (the program's file there and runnable, one
+  stack under 2^47, a heap, libc runnable, nothing of r64m's, every line of the
+  kernel's form, the same by the process's number).
+- PHP then: the four cases as hal by the three ways, its JIT on (`opcache.jit=tracing`,
+  which says it is on).
+- Every container suite by the JIT: 129 cases pass. Perl's, Ruby's and PHP's by the
+  three ways: pass. Unit tests: 129 pass.
+- Not done: `/proc/self/smaps`, `numa_maps`, and another process's `maps` are still
+  the kernel's own (another r64m process's would be r64m's list). The file given is
+  one of memory: its `fstat` is not a `/proc` file's.
+
+Still to try: RabbitMQ 4 and MongoDB 7.

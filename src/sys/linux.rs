@@ -180,6 +180,46 @@ fn fcntl(m: &Mem, fd: u64, cmd: u64, arg: u64) -> Result<u64, u64> {
     Ok(if cmd == F_GETFL { open_flags(done, false) } else { done })
 }
 
+/// Whether a path is the list of this process's own mappings in `/proc`: by `self`,
+/// `thread-self` or the process's number, the process's or one of its threads'.
+fn is_own_maps(path: &[u8]) -> bool {
+    let Some(rest) = path.strip_prefix(b"/proc/").and_then(|rest| std::str::from_utf8(rest).ok()) else { return false };
+    let mut parts = rest.split('/');
+    let who = parts.next().unwrap_or("");
+    if !(who == "self" || who == "thread-self" || who.parse::<u32>().is_ok_and(|n| n == std::process::id())) {
+        return false;
+    }
+    let rest: Vec<&str> = parts.collect();
+    rest == ["maps"] || (rest.len() == 3 && rest[0] == "task" && !rest[1].is_empty() && rest[1].bytes().all(|b| b.is_ascii_digit()) && rest[2] == "maps")
+}
+
+/// `open` and `openat`. The list of the process's own mappings is the guest's, not
+/// r64m's (R097): written into a file of memory, and that opened.
+fn open(m: &mut Mem, s: &Sys, dir: u64, path: u64, flags: u64, mode: u64) -> Result<u64, u64> {
+    const CLOEXEC: u64 = 0o2000000;
+    if !is_own_maps(&string(m, path, 4096)?) {
+        return raw(libc::SYS_openat, [dir, p(m, path)?, open_flags(flags, true), mode, 0, 0]);
+    }
+    m.sync();
+    let heap = {
+        let p = s.proc();
+        (p.brk_start, p.brk)
+    };
+    let host = std::fs::read_to_string("/proc/self/maps").map_err(|e| e.raw_os_error().map_or(EFAULT, |n| n as u64))?;
+    let text = super::maps_text(m.regions(), &host, m.base() as u64, m.size(), heap, m.size() - super::PAGE - 1);
+    let fd = unsafe { libc::memfd_create(c"maps".as_ptr(), if flags & CLOEXEC != 0 { libc::MFD_CLOEXEC } else { 0 }) };
+    if fd < 0 {
+        return Err(errno());
+    }
+    let wrote = unsafe { libc::write(fd, text.as_ptr() as *const libc::c_void, text.len()) };
+    if wrote != text.len() as isize || unsafe { libc::lseek(fd, 0, libc::SEEK_SET) } != 0 {
+        let e = errno();
+        unsafe { libc::close(fd) };
+        return Err(e);
+    }
+    Ok(fd as u64)
+}
+
 /// What a link in `/proc` that names the running program says: the guest's program,
 /// not r64m.
 fn readlink(m: &mut Mem, s: &Sys, dir: u64, path: u64, to: u64, len: u64) -> Result<u64, u64> {
@@ -567,7 +607,7 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
     Some(match n {
         // ---- files
         0 => buf(m, a[1], a[2]).and_then(|to| raw(libc::SYS_read, [a[0], to, a[2], 0, 0, 0])),
-        2 => p(m, a[0]).and_then(|path| raw(libc::SYS_openat, [AT_FDCWD, path, open_flags(a[1], true), a[2], 0, 0])),
+        2 => open(m, s, AT_FDCWD, a[0], a[1], a[2]),
         3 => same(m, libc::SYS_close, 0),
         4 => stat_at(m, AT_FDCWD, a[0], a[1], 0),
         5 => {
@@ -626,7 +666,7 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
         137 => same(m, libc::SYS_statfs, 0b11),
         138 => same(m, libc::SYS_fstatfs, 0b10),
         217 => buf(m, a[1], a[2]).and_then(|to| raw(libc::SYS_getdents64, [a[0], to, a[2], 0, 0, 0])),
-        257 => p(m, a[1]).and_then(|path| raw(libc::SYS_openat, [a[0], path, open_flags(a[2], true), a[3], 0, 0])),
+        257 => open(m, s, a[0], a[1], a[2], a[3]),
         258 => same(m, libc::SYS_mkdirat, 0b10),
         260 => same(m, libc::SYS_fchownat, 0b10),
         262 => stat_at(m, a[0], a[1], a[2], a[3]),
