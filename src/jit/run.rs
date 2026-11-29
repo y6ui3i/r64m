@@ -2120,6 +2120,57 @@ mod tests {
     }
 
     #[test]
+    fn a_store_into_code_between_a_comparison_and_its_jump_keeps_the_comparison() {
+        // cmp eax, ebx; mov [rdi], ecx; jne done; mov edx, 1; done: syscall. The jump
+        // is answered by the host's flags, so the comparison writes no record; the
+        // store is into the page that holds the block, which the host then refuses,
+        // and the interpreter goes on from the store (R085: the JVM writing its own
+        // code from `libjvm`, whose jump then went the wrong way).
+        let code = [0x39, 0xd8, 0x89, 0x0f, 0x75, 0x05, 0xba, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05];
+        let mut m = Mem::reserve().unwrap();
+        m.map(CODE, 4096, R | W | X).unwrap();
+        m.write_bytes(CODE, &code).unwrap();
+        m.map(DATA, 4096, R | W).unwrap();
+        let mut jit = Jit::new(false, 1).unwrap();
+        let c = both(&mut jit, &mut m, CODE, &|c| {
+            c.reg[RAX] = 1;
+            c.reg[RBX] = 2;
+            c.reg[crate::cpu::RDI] = CODE + 0x800;
+            // The flags before: equal, which the jump would take for the comparison's.
+            c.rflags |= 0x40;
+        });
+        assert_eq!(c.reg[RDX], 0, "the jump taken: not equal");
+        assert!(jit.stats.faults >= 1, "the store was refused");
+    }
+
+    #[test]
+    fn a_store_into_code_between_flags_and_what_reads_them() {
+        // cmp eax, ebx; mov [rdi], ecx; then one that reads the flags; syscall.
+        let readers: &[&[u8]] = &[
+            &[0x0f, 0x94, 0xc2],       // sete dl
+            &[0x0f, 0x44, 0xd6],       // cmove edx, esi
+            &[0x83, 0xd2, 0x00],       // adc edx, 0
+            &[0x0f, 0x92, 0xc2],       // setb dl
+        ];
+        for reader in readers {
+            let code = [&[0x39, 0xd8, 0x89, 0x0f][..], reader, &[0x0f, 0x05]].concat();
+            let mut m = Mem::reserve().unwrap();
+            m.map(CODE, 4096, R | W | X).unwrap();
+            m.write_bytes(CODE, &code).unwrap();
+            m.map(DATA, 4096, R | W).unwrap();
+            let mut jit = Jit::new(false, 1).unwrap();
+            both(&mut jit, &mut m, CODE, &|c| {
+                c.reg[RAX] = 1;
+                c.reg[RBX] = 2;
+                c.reg[crate::cpu::RSI] = 7;
+                c.reg[crate::cpu::RDI] = CODE + 0x800;
+                c.rflags |= 0x41;
+            });
+            assert!(jit.stats.faults >= 1, "{reader:02x?}: the store was refused");
+        }
+    }
+
+    #[test]
     fn a_dead_flag_made_live_by_a_store_to_the_code_after_is_recorded_again() {
         // first: add eax, ebx; jmp second      (the add's flags die at `second`'s add)
         // second: add edx, 1; ... the program then writes `second`'s first instruction

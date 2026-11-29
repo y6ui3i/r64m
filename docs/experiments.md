@@ -7315,3 +7315,63 @@ Found so far (2026-11-29, the Mac: OrbStack's arm64 VM, kernel 7.2.12-orbstack):
   the guest; (b) the blocks of a cycle test, beside that bit, a count of stores into
   guarded code that every thread shares: nothing kept from the guest, a load and a
   comparison on every turn of every loop.
+
+### R085, the fix: blocks of a cycle look at the shared count of stores into code (2026-11-29)
+
+The owner chose (b) (「(b) カウンタを見る」).
+
+- **Hypothesis**: if every block that a cycle passes through (those that already
+  look for a signal, R037/R039) also compares the count of stores into guarded code
+  that the threads share with the count its thread last took account of, and leaves
+  for the interpreter where they differ, a thread leaves the old translation of
+  rewritten code at its next return, indirect jump or loop, and drops its guarded
+  blocks at the top of `Jit::run` as it does now. Then `keytool` passes with
+  `--jit-hot=1` (fixed random, where it fails every time), and the cost is a few
+  instructions where a block of a cycle begins.
+- **What is changed from before**: `Cpu` holds where the shared count is (a word
+  that is always 0 where there is one thread) and the count the thread has seen,
+  both set before generated code is entered; the look of a block of a cycle is the
+  test of the bit and then two loads, a load, a comparison and a branch.
+- **Next move for each result**:
+  - Passes (six in six, fixed random), all suites pass, cost under 2% on Graviton →
+    the PR
+  - Passes, cost more → the count read only by blocks made while there is more than
+    one thread
+  - Still fails → a store the count does not see (a `munmap` or `mprotect` of code by
+    another thread, which only the top of the loop sees now), looked at next
+- **Cut-off**: the Mac for the reproduction and the suites; Graviton once for the cost.
+
+Result of the fix as carded (2026-11-29, the Mac, `--jit-hot=1`, fixed random): **not
+a fix.** With the look also comparing the shared count of stores into guarded code,
+three in six failed; with that look kept in every block of writable code too, three
+in six again (the same as without it). Set aside (the patch is not committed). The
+crashes were the same: `free` in `ld-musl`, reached with a Java object (`int[]` now).
+
+- Found besides: `--jit-ordered` orders only the first thread's blocks (`Mode` does
+  not carry it to new threads), and on the Mac the host gives x86's order, so no
+  other thread's blocks are ordered either. Its passing (seven in seven) was of the
+  launcher thread's blocks only.
+- Ten runs each (`--jit-hot=1`, fixed random, three at a time; a scratch build of
+  `main` with switches):
+
+| what | failed |
+|---|---|
+| nothing changed | 4 of 10 |
+| no block of code the guest may write (`R64M_NO_GUARDED`) | 0 of 10 |
+| blocks of code the guest may write `exact` | 8 of 10 |
+| blocks of `libjvm` `exact` | 0 of 10 |
+
+- So it takes `libjvm`'s blocks made not `exact` and blocks of the JVM's own code
+  being there, together; it is not the JVM's code translated wrongly in its flags
+  (`exact`, it fails as before). The two passing lines are each at about 1 in 170 by
+  chance at the rate of four in ten.
+- Supposed and not so: that a store refused because its page holds blocks (the JVM
+  writing its code from `libjvm`) lands between flags left in the host's and what
+  reads them, and the interpreter, going on from the store, reads an old record. Two
+  tests now hold it (a comparison, a refused store, then `jne`, `sete`, `cmove`,
+  `adc`, `setb`): all pass on `main`. Kept as tests.
+- What `exact` changes besides the records: a block does not go on past a
+  conditional jump (R018), and a loop of one block does not go round in generated
+  code (R015). Either keeps a thread in `libjvm`'s generated code where `exact`
+  would come back to `Jit::run` (and its look at other threads' work) every round.
+  Not yet told apart.
