@@ -7503,3 +7503,26 @@ what waited was not kept. Twelve more: all well.
   - None in ninety runs → the rate is under one in thirty here; then under the test
     itself (the test as the container's first process, as it was), sixty runs
 - **Cut-off**: ninety runs here, sixty under the test; today.
+
+**Result (2026-11-29, the Mac, `main`'s r64m by the JIT): not seen again. Ninety runs
+of the session in three containers at once, each given 60 seconds: all ended. Sixty
+runs under the test itself (the test as the container's first process, as when it
+failed): all ended. Not found.**
+
+- With the fifteen and twelve before: one run in 177 did not end. From 150 with none,
+  the rate is at most about one in fifty (3 / 150, at 95%), and whatever it is was
+  not there to be caught: by the card's cut-off it is not run again so.
+- What the one run can still say: it was the session with its waits made long (the
+  server asked for 600 seconds before giving up, where before it was 60), and it
+  passed the test's 300. So it need not have been a wait that never ends: a server
+  that did not come up at all (ended as it started) would look the same, where the
+  shorter wait would have ended the case with an error. Which of the two is not
+  known. Nothing was kept of it (R094).
+- So MariaDB stays off the list for two reasons that are separate: this one run that
+  is not explained, and the interpreter's fifteen minutes for the session (a case is
+  run three ways; R094).
+- What would catch it next time, at no cost: the test already writes what every
+  thread waits in when a case passes its time; the whole of a failing run's output is
+  to be kept, not its result lines. If a container case of any image is seen not to
+  end, that output is the first thing to read.
+- Not r64m's code changed here: nothing.
