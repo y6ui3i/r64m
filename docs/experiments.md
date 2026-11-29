@@ -7283,3 +7283,35 @@ Found so far (2026-11-29, the Mac: OrbStack's arm64 VM, kernel 7.2.12-orbstack):
   half that passes five in five is not shown to hold the fault.
 - The key is made of random numbers (the primes of RSA), so the code that runs, and
   how long, is not the same in two runs; that is a likely part of the rate.
+- Made the same in every run: `/dev/urandom` and `/dev/random` given a fixed file
+  (8 MB, `-v`), the primes are the same each run, and `--jit-hot=1` failed six in six
+  (and three in three again). With the 47,057 differing blocks of that run all
+  `exact`, three in three passed.
+- Halving those, three runs a step: again one block at the end (7fe6fd6b27) that
+  fails alone `exact` (three in three), and on the way many halves that failed one
+  run in three, between failing and passing. Not one wrong translation: what makes it
+  pass is what makes the run slower (`exact`, ordered, `--jit-check`, a larger `HOT`,
+  the log written as blocks are made, half the blocks `exact`).
+- **Found**: with no block made from code the guest may write (`R64M_NO_GUARDED`, a
+  scratch build: such code left to the interpreter), `--jit-hot=1` passed six in six;
+  beside it three in three failed. That is the JVM's own code (its interpreter,
+  stubs, compiled methods), which it writes, patches and frees while other threads
+  run it.
+- The mechanism, as it stands: a thread that stores into guarded code drops its own
+  blocks of that page, and the others drop theirs only when they next come back to
+  the top of `Jit::run` (ADR 0019). A thread that stays in generated code, from block
+  to joined block, runs the old translation of code that has been rewritten, or freed
+  and used again for another method: on x86 the store is seen by every processor
+  at once, and the JVM frees code only after every thread has passed a handshake,
+  which here the old translation passes too. Made at the first arrival, far more of
+  the JVM's code is in blocks; at `HOT` = 4 most of it is run once or twice and stays
+  the interpreter's.
+- Not yet shown: that a thread ran a dropped page's block after another's store (a
+  count of such entries, or the address of the method `free` was reached from).
+- Ways to close it, for the owner (they change ADR 0019's point on other threads):
+  (a) the thread that stores sends the others a signal of r64m's own, whose handler
+  sets the bit that blocks of a cycle test (R039), so that they leave at once and
+  drop the page at the top of the loop: a list of threads and a host signal kept from
+  the guest; (b) the blocks of a cycle test, beside that bit, a count of stores into
+  guarded code that every thread shares: nothing kept from the guest, a load and a
+  comparison on every turn of every loop.
