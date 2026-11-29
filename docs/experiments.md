@@ -7879,3 +7879,32 @@ R097, the last two (2026-11-29):
 Five faults of r64m's from eight images, none of them in the translation of
 instructions: all in what the program is told about itself and its memory. None of
 the three that write their own code failed as the JVM does (R085).
+
+## R098: R085 again on today's `main`, with the JVM's own account (2026-11-29)
+
+R085 stands at: `keytool` under `--jit-hot=1` fails eight runs in ten on Graviton; not
+with no compiler or with C1 alone; twice in ten with C2 alone. Since then `main` has
+changed what a program is told of itself (`/proc/self/maps`, the auxiliary vector,
+R097), which the JVM reads; on the Mac one run in six still failed after that.
+
+- **Hypothesis**: the rate on Graviton is what it was (the changes of R097 are not
+  it), and the failing runs share what the JVM last did to its code: the crash is in
+  or just after a method that was compiled again by C2, or made not entrant, or
+  entered by on-stack replacement. Turning off the one that is shared makes it pass.
+- **What is changed from before**: `main` as it is now; each run keeps the JVM's own
+  record (`-XX:+PrintCompilation`, and its report when it ends badly, whose list of
+  libraries is the guest's since R097); three more switches, six runs each:
+  `-XX:-UseOnStackReplacement`, `-XX:-BackgroundCompilation`,
+  `-XX:TieredStopAtLevel=3` (C1 with its counters, no C2).
+- **Next move for each result**:
+  - One switch makes it pass (none in six where the base fails most) → that
+    mechanism's code in the JVM is what r64m gets wrong: a Java program that does only
+    that (a loop that is replaced on the stack; a method compiled twice) as the
+    reproduction
+  - The reports name the same method or stub each time → that code's bytes taken from
+    the report and run by r64m alone, `--jit-check`
+  - The rate is none in ten on today's `main` → R097 was it: said, and `--jit-hot=1`
+    becomes a case
+  - Nothing shared → the reports are kept and read against one another; no more runs
+- **Cut-off**: ten runs of the base (five minutes), six of each switch (three minutes
+  each); the instance stopped at once after.
