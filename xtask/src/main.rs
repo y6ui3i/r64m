@@ -42,7 +42,7 @@ enum Image {
 
 /// The files of cases (`tests/container/*.txt`) and the image each was taken in.
 /// A file is chosen by its name as a filter of the tests' names.
-const SUITES: [(&str, Image, &[&str]); 14] = [
+const SUITES: [(&str, Image, &[&str]); 15] = [
     ("gcc", Image::Built("gcc"), &["busybox::", "shell::", "gcc::", "threads::"]),
     // The same programs of threads and fork with the GNU C library (R065).
     ("glibc", Image::Built("glibc"), &["threads::"]),
@@ -58,10 +58,11 @@ const SUITES: [(&str, Image, &[&str]); 14] = [
     ("go", Image::Hub("golang@sha256:a7ecaac5efda22510d8c903bdc6b19026543f1eac3317d47363680df22161bd8"), &["go::"]),
     ("postgres", Image::Hub("postgres@sha256:e80acae3f1109e8e4533618b594918936f2858c63afc7204c4773148a673add8"), &["postgres::"]),
     // More images, as they were on 2026-11-29 (R094): perl:5.40-slim, httpd:2.4,
-    // haproxy:3.1.
+    // haproxy:3.1, mariadb:11.
     ("perl", Image::Hub("perl@sha256:6de6c5ca04dd4a5abcc444eca75a7ad2ecfdf751b0fbb0e15282db85f41cfddc"), &["perl::"]),
     ("httpd", Image::Hub("httpd@sha256:eef26a140e2817b6d9fa9b9eba883eb79b5a40032ca988503c8f7e40f90d0959"), &["httpd::"]),
     ("haproxy", Image::Hub("haproxy@sha256:e17b7c578bdec8f289d5549b64de15b2f335c67f5dc687c949b59acac4edb9e4"), &["haproxy::"]),
+    ("mariadb", Image::Hub("mariadb@sha256:73c35e8483b56390cc98f8d6d9840244bd03c929aea7109490641b9389a18088"), &["mariadb::"]),
 ];
 
 /// The repository: where xtask was built from, or where `R64M_ROOT` says (xtask built
