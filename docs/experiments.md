@@ -7641,3 +7641,50 @@ R097, the last two (2026-11-29):
 Five faults of r64m's from eight images, none of them in the translation of
 instructions: all in what the program is told about itself and its memory. None of
 the three that write their own code failed as the JVM does (R085).
+
+## R099: `/proc/self/auxv` the guest's (2026-11-30)
+
+R097 left it: a program that reads its auxiliary vector from `/proc` was given the
+host kernel's, the one r64m itself was started with (arm64's keys, r64m's addresses),
+while the vector on its stack is the one `elf::first_stack` made.
+
+- **Hypothesis**: the file is to be the same words as the vector on the stack, as
+  the kernel's is (it gives the copy it kept at `execve`). A case that reads the file
+  and asks glibc's `getauxval` for each key in it (glibc reads the stack's) finds
+  them all the same but `AT_HWCAP`, as hal does; before the change it finds them
+  all different, and no `AT_EXECFN` to read.
+- **What is changed from before**: `open` gives a file of memory for
+  `/proc/{self,thread-self,PID}/auxv` and `/proc/PID/task/TID/auxv`, as R097 did for
+  `maps`; the words are read off the first stack once it is made and kept with the
+  process.
+- **Next move for each result**:
+  - As hal by the three ways → the case in `python.txt`, a pull request
+  - The case passes before the change too → it does not tell the two apart: another
+    case
+  - Differs in a key → that key's value as r64m gives it on the stack is looked at
+    against hal's (a fault of the stack, not the file)
+- **Cut-off**: today.
+
+**Result (2026-11-30, the Mac for r64m, hal for what the real machine prints): as
+hal, by the three ways.**
+
+- hal (`python@sha256:e48f…`, the image of the suite): the file is pairs ended by a
+  zero pair, each key once; every value is what `getauxval` gives but `AT_HWCAP`'s
+  (key 16: glibc answers that one from its own word); `AT_EXECFN` is
+  `/usr/local/bin/python3`, the page 4096, the clock 100, `AT_SECURE` 0, the platform
+  `x86_64`; `/proc/PID/task/TID/auxv` is the same bytes.
+- r64m with the change: the same four lines, by the interpreter, the JIT and the
+  checked JIT. The Python suite, 84 by the three ways, passes.
+- r64m before the change (`main`'s sources, the same case): fails by all three. So
+  the case tells the two apart.
+- Everything (`cargo xtask ci` on the Mac): 419 pass, none fail; the six ignored are
+  the guest's own `signals` and `unused`, by the three ways each (not looked into
+  here whether they are ignored on `main` on this host too; they are no part of this
+  change).
+- Not compared, and said in the case's comment: which keys there are. hal's kernel
+  gives 22 and a zero pair (also `AT_HWCAP2`, `AT_SYSINFO_EHDR`, `AT_MINSIGSTKSZ`,
+  `AT_RSEQ_FEATURE_SIZE`, `AT_RSEQ_ALIGN`); r64m's stack has 17 and so has its file.
+  The file is true to the stack; the stack is still short of the real kernel's, as
+  R097 left it.
+- A static program's vector is the six entries it always was (the traces have the
+  stack pointer in every line), and its file is those six.
