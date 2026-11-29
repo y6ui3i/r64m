@@ -7526,3 +7526,28 @@ failed): all ended. Not found.**
   to be kept, not its result lines. If a container case of any image is seen not to
   end, that output is the first thing to read.
 - Not r64m's code changed here: nothing.
+
+## R097: more images, the rest of the first batch: those that write their own code (2026-11-29)
+
+R094's batch left four: Ruby 3.4 (YJIT), PHP 8.4 (its JIT), RabbitMQ 4 (Erlang's
+JIT), MongoDB 7. The owner: 「マージして掃き出し」.
+
+- **Hypothesis**: Ruby, PHP and RabbitMQ print what the real machine prints with
+  their own compilers on, by r64m's three ways; or one of them fails as the JVM does
+  under `--jit-hot=1` (R085: code written and rewritten while it runs), and then at
+  r64m's default, which would be worse than R085 and more useful: a second program
+  to find it with. MongoDB refuses to start for want of AVX, saying so, with the
+  code the real machine without AVX gives (hal has AVX, so what hal prints is the
+  server running: the case is of r64m's refusal alone, read against MongoDB's own
+  words for it).
+- **What is changed from before**: the images; each session taken on hal first, as
+  R094's.
+- **Next move for each result**:
+  - As hal → a case, a suite, the list
+  - Differs or stops with the image's compiler on, and passes with it off → R085's
+    kind: the smallest script that differs is kept as the reproduction, on Graviton
+    too
+  - Stops for a call or an instruction → fixed as its kind, noted
+  - Too long by the interpreter for a case (as MariaDB's) → said, and what of it
+    can be a case is made one
+- **Cut-off**: one image at a time; today.
