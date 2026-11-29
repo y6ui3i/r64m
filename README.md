@@ -13,12 +13,15 @@ port of its code; what g64m found out is used, and the design begins again
   <img alt="r64m beside QEMU's user mode and the same work built for arm64, on Graviton3: 2.0 to 4.8 times as fast as QEMU; 2.7 to 9.0 times as long as native" src="docs/bench-graviton-light.svg">
 </picture>
 
-**Where it stands (2026-11-27).** Official images run unchanged by `docker run` alone:
-Alpine's busybox and GCC, Debian's GCC with glibc (`apt-get install` runs), Python 3.13, redis, nginx, memcached, Node.js, a JVM
-(Temurin 21), Go, PostgreSQL, and nginx over TLS in front of FastAPI. About a hundred
-cases from those eleven images are held to what a real x86-64 machine printed for the same
-commands, by the interpreter, by the JIT, and by the JIT with every block checked
-against the interpreter ([docs/ci.md](docs/ci.md)).
+**Where it stands (2026-11-29).** Official images run unchanged by `docker run` alone:
+Alpine's busybox and GCC, Debian's GCC with glibc (`apt-get install` runs), Python 3.13,
+Perl, Ruby with YJIT, PHP with its JIT, Erlang (in RabbitMQ's image), Node.js, a JVM
+(Temurin 21), Go, redis, memcached, PostgreSQL, nginx, Apache httpd, HAProxy, and nginx
+over TLS in front of FastAPI. About 130 cases from those seventeen images are held to
+what a real x86-64 machine printed for the same commands, by the interpreter, by the
+JIT, and by the JIT with every block checked against the interpreter
+([docs/ci.md](docs/ci.md)). The list, with what was run in each, what runs but is not on
+it yet, and what does not run: [docs/images.md](docs/images.md).
 
 Beside QEMU 9.2.2's user mode (as Docker installs it) and beside the same work built
 for arm64, on AWS Graviton3 (c7g.large: no Rosetta, and no x86 order of memory in the
