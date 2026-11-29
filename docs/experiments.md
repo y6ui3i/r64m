@@ -7641,3 +7641,36 @@ R097, the last two (2026-11-29):
 Five faults of r64m's from eight images, none of them in the translation of
 instructions: all in what the program is told about itself and its memory. None of
 the three that write their own code failed as the JVM does (R085).
+
+## R101: the instruction table, with what there is moved into it (2026-11-30)
+
+The first step of [0022](adr/0022-every-instruction-of-ivy-bridge.md): before any
+instruction is added, SSE and SSE2 as the interpreter has them move out of one
+`match` of 360 lines (the prefix looked at inside each arm) into a table keyed by
+(map, mandatory prefix, opcode), a row for each instruction that exists, each with
+the function that does it. The functions take their first source and their vector's
+length from the decoded form, and write their result through one place that knows
+what happens to the bits above the vector, so that the VEX forms are rows to add
+and not functions to write again. The VEX prefix itself is not read yet: it comes
+with its cases from hal.
+
+- **Hypothesis**: nothing a program can see changes. The traces of the real CPU
+  (the cases `x_` and `cx_`) are the same byte for byte, and so is every other
+  suite. Since only nine traces use SSE, that alone would not say it: the old
+  `match` is kept beside the table for the length of this experiment and both are
+  run on the same random state for every (prefix, opcode) with a register and with
+  a memory operand; they leave the same registers, flags, memory and stop.
+- **What is changed from before**: `src/cpu/sse.rs` only. Not the JIT, whose
+  translator reads instructions for itself.
+- **Next move for each result**:
+  - The same everywhere → the old `match` is deleted, the pull request
+  - They differ where the old one ran a form that is no instruction (a prefix
+    that selects nothing, which the old code let through for a few opcodes) → the
+    table is right to have no row; listed in the result, each to get its case from
+    hal when the faults are taken there
+  - They differ in an instruction that exists → the table's function is wrong:
+    fixed, run again
+  - The interpreter slower by more than a run differs from itself (a primitive of
+    floats by the interpreter alone, before and after) → the lookup looked at
+    before anything else is built on it
+- **Cut-off**: today.
