@@ -2242,6 +2242,50 @@ mod tests {
     }
 
     #[test]
+    fn the_jvms_decision_where_a_compiled_method_is_put() {
+        // `ciEnv::register_method` of HotSpot (Temurin 21), from `libjvm` + 0x5d81d4
+        // (R100): flags gathered into a byte, then
+        //   cmp dword [rbp - 0x50], -1; mov [r14 + 0x68], al; mov [r14 + 0x13c], ecx;
+        //   je taken
+        // The two stores are into the new method, which lies in the code cache.
+        // Here: taken: mov edx, 2; syscall. Not taken: mov edx, 1; syscall.
+        let code = [
+            0x0f, 0xb6, 0x4d, 0x8c, 0x0f, 0xb6, 0x45, 0x90, 0xc1, 0xe1, 0x03, 0xc1, 0xe0, 0x02, 0x0a, 0x45, 0x98, 0x89, 0xca,
+            0x41, 0x0f, 0xb6, 0x4e, 0x68, 0x09, 0xd0, 0x83, 0xe1, 0xf2, 0x83, 0xe0, 0x0d, 0x89, 0xca, 0x8b, 0x4d, 0x58, 0x09, 0xd0,
+            0x83, 0x7d, 0xb0, 0xff, // cmp dword [rbp - 0x50], -1
+            0x41, 0x88, 0x46, 0x68, // mov [r14 + 0x68], al
+            0x41, 0x89, 0x8e, 0x3c, 0x01, 0x00, 0x00, // mov [r14 + 0x13c], ecx
+            0x0f, 0x84, 0x07, 0x00, 0x00, 0x00, // je taken
+            0xba, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05, // mov edx, 1; syscall
+            0xba, 0x02, 0x00, 0x00, 0x00, 0x0f, 0x05, // taken: mov edx, 2; syscall
+        ];
+        // Where the new method lies: in the page of the code itself (the store is
+        // into the thread's own blocks' page), and two of the guest's pages on (data
+        // beside code where the host's pages are 16 KB).
+        for method in [CODE + 0x800, CODE + 0x2800] {
+            let mut m = Mem::reserve().unwrap();
+            m.map(CODE, 4096, R | W | X).unwrap();
+            m.write_bytes(CODE, &code).unwrap();
+            m.map(CODE + 0x2000, 4096, R | W).unwrap();
+            m.map(DATA, 4096, R | W).unwrap();
+            let mut jit = Jit::new(false, 1).unwrap();
+            // Twice each: the second time the blocks the first left are there.
+            for (round, bci) in [(0, -1i32), (1, 7), (2, 7), (3, -1), (4, -1), (5, 7)] {
+                m.write_bytes(DATA + 0x800 - 0x50, &bci.to_le_bytes()).unwrap();
+                let mut c = Cpu::new(CODE, DATA + 4096);
+                c.reg[crate::cpu::RBP] = DATA + 0x800;
+                c.reg[14] = method;
+                // The flags before say the opposite of what the comparison will.
+                c.rflags = c.rflags & !0x40 | if bci == -1 { 0 } else { 0x40 };
+                assert!(matches!(jit.run(&mut c, &mut m), Event::Syscall), "the method at {method:#x}, round {round}: not run to its end");
+                assert_eq!(c.reg[RDX], if bci == -1 { 2 } else { 1 }, "the method at {method:#x}, round {round}, entry_bci {bci}");
+            }
+            assert!(jit.stats.forgotten + jit.stats.beside >= 1, "the method at {method:#x}: no store was refused");
+            eprintln!("the method at {method:#x}: forgotten {}, beside {}, faults {}, entered {}", jit.stats.forgotten, jit.stats.beside, jit.stats.faults, jit.stats.entered);
+        }
+    }
+
+    #[test]
     fn a_dead_flag_made_live_by_a_store_to_the_code_after_is_recorded_again() {
         // first: add eax, ebx; jmp second      (the add's flags die at `second`'s add)
         // second: add edx, 1; ... the program then writes `second`'s first instruction

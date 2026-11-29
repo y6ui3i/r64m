@@ -7972,3 +7972,48 @@ with no joins and no table so that every arrival is seen):
   `InstanceKlass::add_osr_nmethod` it reaches, for which kind of method, and where the
   last store was refused before); then that block's bytes as a test.
 - The instance ran 20:02 to 20:25, 23 minutes (today 3 h 17 min in all).
+
+## R100: R085, the decision itself: `register_method`'s comparison, two stores into the code cache, and its jump (2026-11-30)
+
+R098 ended at one decision of the JVM's (`ciEnv::register_method`: the method's own
+code or the class's list of loop versions) that comes out wrong under `--jit-hot=1`.
+Read in `libjvm` (Temurin 21, the suite's image) before anything was run, the
+decision is these four instructions, at `libjvm` + 0x5d81fb:
+
+```
+83 7d b0 ff            cmp  dword [rbp - 0x50], -1    ; entry_bci == InvocationEntryBci?
+41 88 46 68            mov  [r14 + 0x68], al          ; into the new nmethod: the code cache
+41 89 8e 3c 01 00 00   mov  [r14 + 0x13c], ecx        ; again
+0f 84 58 03 00 00      je   +0x358                    ; taken: Method::set_code
+```
+
+A comparison, two stores into the code cache, then the jump that reads the
+comparison. With `--jit-hot=1` the code cache's pages hold blocks (the Java threads')
+and are closed; the compiler's thread holds none of them, so its store goes the way
+of "data beside code" (`run`: the page opened for the one instruction), not the way
+of a store into the thread's own blocks. R085's three tests of a refused store
+between flags and their reader are of the other way: registers compared, one store,
+into the block's own page.
+
+- **Hypothesis**: these bytes, run by blocks with the two stores refused the
+  "beside" way, take the jump wrongly (the flags of the comparison are lost or the
+  earlier flags are read), for one of `entry_bci` = -1 or not; by the interpreter
+  they do not.
+- **What is changed from before**: the JVM's own bytes (from 0x5d81d4, sixteen
+  instructions), not a pattern like them; a comparison of memory with an immediate;
+  two stores; the stores to a page that holds no block of this thread's but shares
+  the host's page with one (the Mac's 16 KB pages; on a 4 KB host the same way is
+  reached only by another thread's blocks); run twice by the same `Jit`, so that the
+  second run finds the blocks the first left, among them one that begins between the
+  stores.
+- **Next move for each result**:
+  - Wrong in the test → the smallest of these bytes that is still wrong, the fault
+    in `run` or the translator found and fixed, the test kept; then `keytool`,
+    `--jit-hot=1`, on the Mac and (said first, with its cost) Graviton
+  - Right in the test, every way → the bytes are not enough: the same with a second
+    thread that closes the page between the two stores (a block made from it), as a
+    Java thread does; if that is right too, the scratch build that follows the
+    compiler's thread through `register_method` in `keytool` itself (which of
+    `set_code` and `add_osr_nmethod` it reaches for which `entry_bci`, and where
+    stores were refused)
+- **Cut-off**: the tests today; any run of `keytool` ten minutes.
