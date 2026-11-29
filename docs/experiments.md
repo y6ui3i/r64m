@@ -7228,3 +7228,41 @@ is more in the cold one, in samples scaled:
 - The cost being weighed: 17 ms on a lone `python3` started from an empty cache, once
   for each program file, against 36 ms saved on every warm start after it (R089).
 - The instance ran 08:57 to 08:58 (today 23 minutes).
+
+## R095: where a mapping is put: free room found, never what is taken (2026-11-29)
+
+Found by R094's first batch: MariaDB 11.8 does not start. InnoDB reserves 8 TB of
+address space (`mmap(NULL, 2^43, PROT_NONE, MAP_NORESERVE)`), and r64m answers ENOMEM.
+A mapping with no address asked is put just under the last one, from 256 MB below the
+interpreter (511 GB) downwards, and never anywhere else: 8 TB cannot be taken off
+511 GB. Looked at further:
+
+- Nothing unmapped is used again, and nothing asks whether the place is taken.
+  `Mem::map` puts a mapping over whatever is there. The program itself is at 366 GB:
+  after 146 GB mapped in all, however much was unmapped between, the next mapping is
+  over the heap and the program.
+- Shown: Python mapping and unmapping 1 GB, `mmap.mmap(-1, 1 << 30).close()`: 100
+  times and 140 times it ends well; 200 times, r64m stops with a fetch from address
+  0. hal does 200 and says so. A server that runs long, or anything that maps large
+  and often, comes to this.
+- `brk` is the same the other way: it maps the heap's new pages over what is there.
+
+- **Hypothesis**: put as Linux puts them, both are gone: a mapping with no address
+  asked goes in the highest free room under the first place (511 GB) that is large
+  enough, above the heap; if there is none, in the lowest free room above the
+  interpreter and under the stack (to 2^47 where the host gives the reservation
+  whole); and `brk` does not grow into what is mapped (it answers the old break, as
+  Linux does). Then the 200 GB loop ends well, MariaDB starts, and a program that
+  maps and unmaps for ever stays where it began.
+- **What is changed from before**: `Mem` says where free room is (the list of regions
+  is in order); `mmap`, `mremap` when it moves, and `shmat` ask it, holding the
+  process's lock from the asking to the mapping, with this thread's list brought up
+  to date first; `brk` asks whether its new pages are free.
+- **Next move for each result**:
+  - The loop passes at 200 and 2,000, MariaDB's case passes, every suite passes → the
+    PR; then MariaDB into the sweep
+  - A suite differs → the addresses a program is given have changed (room is used
+    again where it was not): what leaned on the old places is found
+  - The cache of translations misses more (blocks kept by address) → measured, said
+- **Cut-off**: unit tests for the placing; the loop; all container suites three ways;
+  today.
