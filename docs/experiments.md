@@ -7229,6 +7229,93 @@ is more in the cold one, in samples scaled:
   for each program file, against 36 ms saved on every warm start after it (R089).
 - The instance ran 08:57 to 08:58 (today 23 minutes).
 
+## R093: r64m beside QEMU's user mode and the host's own code, on Graviton (2026-11-29)
+
+The owner: the README's ratios to QEMU are R030's and R067's, from the Mac and from
+before R068 to R092; they are to be measured again, beside QEMU and beside the same
+work built for arm64, and shown as a graph at the README's top (「Gravitonで両方」,
+with R085's runs in the same start of the instance).
+
+- **Hypothesis**: on Graviton (no Rosetta, no x86 order in the processor) r64m is past
+  twice QEMU's user mode on all of R030's and R067's measures: NetHack's build (R030:
+  2.9 on the Mac), the TLS and FastAPI start (3.05), a request on a new connection
+  (2.42), one on a connection kept open (1.92, the one under 2 on the Mac). Beside the
+  host's own code, r64m is between 2.5 and 4 times on the long works (R082: `compile`
+  2.78, `build` 3.51) and further on the short ones (`hello` 6.9, `start` 6.4, before
+  the cache; with a warm cache less).
+- **What is changed from before**: the host (Graviton c7g.large, not the Mac's VM);
+  QEMU as Docker installs it on any arm64 Linux (`tonistiigi/binfmt`, QEMU 9.2.2 where
+  that tag is to be had, as the kernel's handler of x86-64); `cargo xtask bench`
+  given two sides that are not an r64m (`--against qemu,native`: the work run as it
+  is in the x86-64 image, which the kernel gives to QEMU; the same work in the arm64
+  image); the TLS measure by a script of its own (not kept, as R042's was not): the
+  three sides one after another in each of three launches (on the Mac the two were
+  side by side), the key and certificate made once and given to all, the client a
+  native Python on the host through a published port; the least of three for each.
+- **Next move for each result**:
+  - Past twice QEMU on all → the README's table and graph replaced, with the date and
+    host; the Mac's figures kept below as the Mac's
+  - Under twice on some → said as it is in the README; that measure is the next card
+    of speed (by `perf` with the generated code named)
+  - QEMU or native not right (a build's files not the same, a request not 200) →
+    that pair not shown
+- **Cut-off**: one start of the instance with R085's runs; `build` three rounds a
+  side, the others the bench's own rounds; TLS three launches. If QEMU's build passes
+  25 minutes a round, one round of it.
+
+**Result (2026-11-29, Graviton c7g.large; QEMU 9.2.2 by `tonistiigi/binfmt:qemu-v9.2.2`
+as the kernel's handler of x86-64; r64m `main` with no cache; the same work built for
+arm64 as native): past twice QEMU on six of seven measures, and on the line on the
+seventh (a request on a kept connection, 1.99). Beside native: 2.7 to 4.1 times on
+the long works and the requests, 7.6 and 9.0 on the two short ones.**
+
+`cargo xtask bench --against qemu,native` (medians; `build` three rounds a side, the
+rest the bench's own; spreads 0.3% to 3.6%, `start` native 6.5%):
+
+| work | native | r64m | QEMU | QEMU / r64m | r64m / native |
+|---|---|---|---|---|---|
+| `build` (NetHack by `make`, one job) | 109.67 s | 380.27 s | 881.34 s | 2.32 | 3.47 |
+| `compile` (`cc1 -O2`, one file) | 2.063 s | 5.729 s | 14.397 s | 2.51 | 2.78 |
+| `hello` (`gcc`, a small program) | 0.0309 s | 0.2357 s | 0.6706 s | 2.85 | 7.63 |
+| `start` (`python3 -c pass`) | 0.0123 s | 0.1111 s | 0.3484 s | 3.14 | 9.03 |
+
+nginx over TLS in front of FastAPI (R042's measures; three launches, the three sides
+one after another in each; the client a native Python on the host through a published
+port; the least of three):
+
+| measure | native | r64m | QEMU | QEMU / r64m | r64m / native |
+|---|---|---|---|---|---|
+| the container's start to its first answer | 613 ms | 1,680 ms | 7,995 ms | 4.76 | 2.74 |
+| a request on a new connection | 3.80 ms | 10.81 ms | 32.84 ms | 3.04 | 2.84 |
+| a request on a connection kept open | 1.094 ms | 4.519 ms | 9.010 ms | 1.99 | 4.13 |
+
+Launch by launch (start, new, kept): r64m 1,680 / 10.81 / 4.673, 1,948 / 10.87 / 4.904,
+1,716 / 11.06 / 4.519; QEMU 7,995 / 33.49 / 9.027, 8,153 / 33.72 / 9.120, 8,037 /
+32.84 / 9.010; native 613 / 3.89 / 1.125, 635 / 4.06 / 1.138, 629 / 3.80 / 1.094.
+
+- Against the card: the build is 2.32 here where the Mac had 2.9 (R030 and after):
+  QEMU is relatively better on Graviton, or r64m relatively worse (no x86 order from
+  the processor: `make`'s processes have one thread, so that is not it; not looked
+  into). The kept connection is where it was on the Mac (1.92, R067): on the line,
+  not past it. The start is further past (4.76 for 3.05).
+- Beside native the long works are where R082 had them (`compile` 2.78 both times,
+  `build` 3.47 for 3.51). The short ones read further off than R082's (`hello` 7.63
+  for 6.9, `start` 9.03 for 6.4) because native's own times are shorter here (0.031
+  and 0.012 s for 0.034 and 0.017), r64m's being the same.
+- A kept request is 4.1 times native, more than a new connection's 2.8: uvicorn and
+  nginx's worker in their loops, with threads, on a host that orders every load and
+  store. The next card of speed, with the generated code named for `perf`.
+- What went wrong on the way, in the measuring: the image for the TLS measure was
+  first made for arm64 under both names (Docker's old builder took the arm64 build
+  from its cache for the x86-64 one), so r64m's and QEMU's launches did not start;
+  made again from the x86-64 build's own digest, and the three sides run again. The
+  native side's first three launches (648 / 3.83 / 1.091, 603 / 3.88 / 1.088, 626 /
+  3.92 / 1.109) agree with its second three.
+- The README's table and the graph at its top are these now; the Mac's figures are
+  kept under them as the Mac's.
+- The instance ran 11:56 to 14:27, 2 h 31 min, with R085's runs in the same start
+  (today 2 h 54 min in all).
+
 ## R095: where a mapping is put: free room found, never what is taken (2026-11-29)
 
 Found by R094's first batch: MariaDB 11.8 does not start. InnoDB reserves 8 TB of
