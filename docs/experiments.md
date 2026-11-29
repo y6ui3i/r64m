@@ -7433,3 +7433,36 @@ in ten once (the loop of one block turned off: five of ten failed). Then:
   - Fails, and no switch changes it → the compilers and the collector are not it:
     the interpreter's code (the template interpreter, written at start) is left
 - **Cut-off**: the same start of the instance as R093; fifty runs at most.
+
+**Result (2026-11-29, Graviton c7g.large, `main`'s r64m, `--jit-hot=1`, fixed random,
+ten runs a condition, one at a time): it fails on Graviton too, and more steadily
+(eight in ten); it needs the JVM's compilers, and most of all the two together.**
+
+| the JVM | failed | ten runs took |
+|---|---|---|
+| as it is (tiered: C1 and C2) | 8 of 10 | 283 s |
+| `-Xint` (no compiler) | 0 of 10 | 1,523 s |
+| `-XX:TieredStopAtLevel=1` (C1 alone) | 0 of 10 | 461 s |
+| `-XX:-TieredCompilation` (C2 alone) | 2 of 10 | 307 s |
+| `-XX:+UseSerialGC` | 8 of 10 | 266 s |
+
+- Not the Mac's x86 order from the processor: Graviton gives none, every block is
+  ordered once there is a second thread, and it fails there more often than on the
+  Mac. The card's second line is ruled out.
+- Not the collector: with the serial one it fails as before.
+- The compilers: with none it does not fail in ten, nor with C1 alone; with C2 alone
+  twice in ten; with both eight. What the two together do that neither does alone:
+  methods compiled by C1 with counters, then again by C2, the first version made not
+  entrant and its code freed and used again; a loop moved from one version to the
+  other while it runs (on-stack replacement); deoptimization back from C2's code.
+  All of it is code rewritten or replaced while threads run it. (The runs that pass
+  are also the slower ones, `-Xint` five times: on the Mac that alone moved the rate.
+  On Graviton the rate was steady at eight in ten with nothing changed, twice.)
+- With the Mac's finding that it also takes `libjvm`'s blocks made not `exact` (weaker
+  than first taken, see above): the fault is where `libjvm`'s own code, as r64m
+  translates it, works on compiled code that is changing. Next, on Graviton, where
+  the rate holds: the JVM's own log of what it does to its code (`-Xlog:jit+compilation`,
+  `-Xlog:deoptimization`, `-XX:+PrintCompilation`) beside the crash, to name the last
+  thing it did to the method that fails; and `-XX:-UseOnStackReplacement` and
+  `-XX:-BackgroundCompilation` as two more switches.
+- The instance's time is in R093's (the same start).
