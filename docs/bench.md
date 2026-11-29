@@ -10,7 +10,22 @@ cargo xtask bench                                  # every work, this tree's r64
 cargo xtask bench --against old/r64m compile build # two works, this tree's against another
 cargo xtask bench --rounds 3 start                 # fewer or more rounds than the work's own
 cargo xtask bench --cache --against old/r64m       # with a cache of translations, warm
+cargo xtask bench --against qemu,native            # beside QEMU's user mode and the host's own code
 ```
+
+`--against` takes a list. Besides another r64m's file, two sides are not an r64m but
+the work run as it is (R093):
+
+- `qemu`: in the same x86-64 container, in turn with r64m. The kernel gives an x86-64
+  program to whatever is registered for it (`binfmt_misc`), so this is QEMU's user
+  mode where QEMU is that (for one of a known version:
+  `docker run --privileged --rm tonistiigi/binfmt:qemu-v9.2.2 --install amd64`), and
+  Rosetta in a Mac's Docker VM that uses it. r64m itself must not be the one
+  registered (`cargo xtask uninstall`): r64m's side names it and needs no entry.
+- `native`: the same work in the image's arm64 build (`r64m-bench:arm64`, made from
+  the same Dockerfile; Python's by its arm64 digest), in a container of its own.
+
+A line for each side, and each side's median over r64m's (`qemu / a`, `native / a`).
 
 Before anything is timed, every r64m runs the work once, untimed and with no cache
 (said as `first`): in a fresh container the first process pays for reading r64m and
