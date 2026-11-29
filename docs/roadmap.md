@@ -1,0 +1,80 @@
+# Roadmap
+
+What r64m is for ([0018](adr/0018-one-thing-well.md)): on an Arm64 Linux host, behave as
+x86-64, so that software built for x86-64 keeps running when the machine under it is
+Arm. Done means three things ([0020](adr/0020-what-done-means.md)): unchanged images
+run, at twice QEMU's user mode or better by the clock of whoever waits, with a list of
+the images that are known to run.
+
+The aim this roadmap is laid out against: **the first generation of x86-64 software
+(x86-64-v1) needs no x86 machine kept for it.** Then the next generation.
+
+Stages, not dates. Each step is an experiment with a card in
+[experiments.md](experiments.md) before it runs, and its result after.
+
+## Where it stands (0.1, alpha)
+
+- x86-64-v1: the integer instructions, the x87, SSE and SSE2. CPUID says no more.
+- Official images run unchanged under `docker run`: seventeen of them, from BusyBox
+  and GCC to a JVM, PostgreSQL, and Ruby, PHP and Erlang with their own compilers on.
+  About 130 cases are held to what a real x86-64 machine printed. The list:
+  [images.md](images.md).
+- A JIT with blocks joined, returns predicted, and translations kept from one
+  process to the next (`R64M_CACHE`, [0021](adr/0021-translations-kept-across-processes.md)).
+- Known: R085 (Java's `keytool` fails when blocks are made at their first arrival,
+  `--jit-hot=1`; the default passes).
+
+## 1. Trust: x86-64-v1 without surprises
+
+What makes it safe to retire an x86 machine.
+
+- R085 found and fixed, with a test that holds it.
+- A list of images known to run, each with what was run in it, kept in the
+  repository ([images.md](images.md), begun 2026-11-29) and grown from reports
+  ([Discussions](https://github.com/y6ui3i/r64m/discussions)).
+- The images on that list run by CI (on its arm64 runners, as the cases are now), so
+  that one that stops running is seen at once.
+- Every release measured on Graviton beside QEMU and the host's own code (R093), so
+  that a slower release is seen before it is released.
+
+## 2. Speed: fewer times the host's own code
+
+Measured against the same work built for arm64 on the same host (R082, R093).
+
+- See where the time goes: the generated code named for `perf` (a map of blocks to
+  the guest's functions), so that each cut is chosen by numbers.
+- Fewer host instructions for each guest one, and the code that runs often laid out
+  together (R082: the front end and the instruction cache are where r64m loses most).
+- Threads on hosts without x86's order of memory (Graviton): fewer ordered loads and
+  stores where none is needed.
+- The first run of a program cheaper (R089 to R092).
+
+## 3. Breadth: x86-64-v2, then the extensions that pay
+
+Each instruction verified on the real machine (an Ivy Bridge, which has all of v2),
+and CPUID raised only after.
+
+- x86-64-v2: SSE3, SSSE3, SSE4.1, SSE4.2, POPCNT, CMPXCHG16B, LAHF/SAHF (RHEL 9's
+  generation). Chosen by what real images run (`--jit-why` counts what is left to
+  the interpreter).
+- AES-NI and PCLMULQDQ, which Arm has nearly one for one (`AESE`/`AESMC`, `PMULL`):
+  TLS is where they show.
+- Where Arm has no counterpart (SSE4.2's string comparisons), the interpreter.
+
+## Later
+
+- x86-64-v3 (AVX, AVX2, BMI, FMA): it needs a real machine of Haswell's generation or
+  later to be held to.
+- Long-running servers, and a boundary of security: wished for, not begun
+  ([0008](adr/0008-a-programs-memory-is-the-hosts.md) says r64m is not one today).
+- The cache's size kept within a limit; translations shared through memory in a
+  process tree (0021's (c)).
+
+## Not on it
+
+A whole machine (a kernel booted, devices emulated), and other guests or hosts than
+x86-64 on Arm64 Linux. If a machine is ever wanted, it comes by a fork, never grown
+inside ([0018](adr/0018-one-thing-well.md)).
+
+What you would like to run, or what you wish r64m did, changes this order: tell us in
+[Discussions](https://github.com/y6ui3i/r64m/discussions).

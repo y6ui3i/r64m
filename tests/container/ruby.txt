@@ -1,0 +1,48 @@
+#! needs /usr/local/bin/ruby
+# Ruby 3.4 (`ruby:3.4-slim`, R097): its version; strings, a hash, big integers and
+# floats as text; SHA-256, MD5, pack and JSON; then with YJIT (Ruby's own compiler,
+# which writes x86-64 code as the program runs): recursion, sorting, a hash and a
+# string built; threads and a queue, a fork and its exit code, a file, an exception
+# that ends the program.
+# What the real machine printed (hal, the same image by its digest; 2026-11-29).
+$$ ruby -e 'puts RUBY_VERSION, RUBY_PLATFORM'
+3.4.13
+x86_64-linux
+? 0
+$$ ruby -e 's = "The quick brown fox jumps over the lazy dog"; h = Hash.new(0); s.downcase.scan(/[a-z]/) { |c| h[c] += 1 }; puts h.sort_by { |k, v| [-v, k] }.first(6).map { |k, v| "#{k}#{v}" }.join(" "); puts s.split.map(&:capitalize).join(" "), s.reverse; printf("%.15g %.15g %d %s\n", Math.sqrt(2), Math::E, 2**64 + 1, (2**521 - 1) % 1000000007); puts (1..60).reduce(:*), 0.1 + 0.2, 10.fdiv(3).round(10), -7 / 2, -7 % 3'
+o4 e3 h2 r2 t2 u2
+The Quick Brown Fox Jumps Over The Lazy Dog
+god yzal eht revo spmuj xof nworb kciuq ehT
+1.4142135623731 2.71828182845905 18446744073709551617 213363749
+8320987112741390144276341183223364380754172606361245952449277696409600000000000000
+0.30000000000000004
+3.3333333333
+-4
+2
+? 0
+$$ ruby -rdigest -rjson -e 's = (1..100000).map { |i| (32 + i % 95).chr }.join; puts Digest::SHA256.hexdigest(s), Digest::MD5.hexdigest(s); puts [305419896, 4660, 255, 3.141592653589793].pack("NnCG").unpack1("H*"); d = JSON.parse(JSON.generate({"a" => [1, 2, {"b" => "x"}], "n" => 1.5e300})); puts d["a"][2]["b"], d["n"], d.to_json.size'
+b85d67a445b7dd3602e51db0a79150c45904b6f03b375ed4878b2ba1f7c84f05
+2d1aaacaf2b9039f20f61eeda1a00517
+123456781234ff400921fb54442d18
+x
+1.5e+300
+34
+? 0
+$$ ruby --yjit -e 'def fib(n) = n < 2 ? n : fib(n - 1) + fib(n - 2); puts RubyVM::YJIT.enabled?, fib(27); a = (1..200000).map { |i| (i * 7919) % 10007 }; puts a.sort.first(3).join(","), a.sum, a.each_slice(1000).map(&:max).uniq.size; h = {}; 200000.times { |i| h[i % 977] = (h[i % 977] || 0) + i }; puts h.values.sum, h.size; s = +""; 20000.times { |i| s << (i % 26 + 97).chr }; puts s.count("a"), s.hash == s.dup.hash'
+true
+196418
+0,0,0
+1000607907
+10
+19999900000
+977
+770
+true
+? 0
+$$ ruby --yjit -e 'q = Queue.new; ts = 4.times.map { |t| Thread.new { s = 0; 50000.times { |i| s += i * (t + 1) }; q << s } }; ts.each(&:join); puts 4.times.map { q.pop }.sort.join(","); r, w = IO.pipe; pid = fork { r.close; w.puts "child ok"; exit 7 }; w.close; puts r.read; Process.wait(pid); puts $?.exitstatus; File.write("/tmp/t.txt", (1..1000).map { |i| "line #{i}\n" }.join); puts File.size("/tmp/t.txt"), File.readlines("/tmp/t.txt").size; raise "end"' 2>/dev/null
+1249975000,2499950000,3749925000,4999900000
+child ok
+7
+8893
+1000
+? 1

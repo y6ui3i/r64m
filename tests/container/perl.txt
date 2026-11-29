@@ -1,0 +1,64 @@
+#! needs /usr/local/bin/perl
+# Perl 5.40 (`perl:5.40-slim`, R094): its version; regular expressions, a hash and a
+# sort; floats and integers as text; big integers; SHA-256, MD5 and pack; a sort of
+# twenty thousand; a pipe, a fork, its exit code and an alarm that cuts a wait short;
+# a file written and read, and a `die`; and the names the kernel says three
+# processes have (R094: r64m's were all `exe`). And the process's own list of
+# its mappings in `/proc` (R097: r64m's own were shown, at the host's addresses).
+# And what the dynamic linker says it was given at the program's start (the auxiliary
+# vector: R097, the file's name and the platform were not in it).
+# What the real machine printed (hal, the same image by its digest; 2026-11-29).
+$$ perl -e 'printf "%vd\n", $^V'
+5.40.5
+? 0
+$$ perl -e '$_ = "The quick brown fox jumps over the lazy dog"; my %n; $n{lc $_}++ for /[a-z]/gi; print join(" ", map { "$_$n{$_}" } sort { $n{$b} <=> $n{$a} || $a cmp $b } keys %n), "\n"; print scalar reverse("Hello, world"), "\n"; (my $t = $_) =~ s/(\w+)/\u$1/g; print "$t\n"'
+o4 e3 h2 r2 t2 u2 a1 b1 c1 d1 f1 g1 i1 j1 k1 l1 m1 n1 p1 q1 s1 v1 w1 x1 y1 z1
+dlrow ,olleH
+The Quick Brown Fox Jumps Over The Lazy Dog
+? 0
+$$ perl -e 'printf "%.15g %.15g %.15g\n", sqrt(2), exp(1), atan2(1, 1) * 4; printf "%d %s\n", 2**53 + 1, 9007199254740993; printf "%.10e %s\n", 1/3, 0.1 + 0.2; print int(-7 / 2), " ", -7 % 3, " ", 7 ** 0.5 <=> 2.6457513110645906, "\n"'
+1.4142135623731 2.71828182845905 3.14159265358979
+9007199254740992 9007199254740993
+3.3333333333e-01 0.3
+-3 2 0
+? 0
+$$ perl -MMath::BigInt -e 'my $f = Math::BigInt->new(1); $f *= $_ for 1 .. 60; print "$f\n"; print Math::BigInt->new(2)->bpow(521)->bsub(1)->bmod(1000000007), "\n"'
+8320987112741390144276341183223364380754172606361245952449277696409600000000000000
+213363749
+? 0
+$$ perl -MDigest::SHA=sha256_hex -MDigest::MD5=md5_hex -e 'my $s = join "", map { chr(32 + $_ % 95) } 1 .. 100000; print sha256_hex($s), "\n", md5_hex($s), "\n"; print unpack("H*", pack("NnCd>", 305419896, 4660, 255, 3.141592653589793)), "\n"'
+b85d67a445b7dd3602e51db0a79150c45904b6f03b375ed4878b2ba1f7c84f05
+2d1aaacaf2b9039f20f61eeda1a00517
+123456781234ff400921fb54442d18
+? 0
+$$ perl -e 'my @a = map { ($_ * 7919) % 10007 } 1 .. 20000; my @s = sort { $a <=> $b } @a; print "@s[0 .. 4] @s[-3 .. -1]\n"; my %h; $h{$_ % 97} += $_ for @a; print join(",", map { $h{$_} } 0 .. 5), "\n"'
+0 1 1 2 2 10005 10006 10006
+1039064,1039272,1039480,1039688,1033199,1035928
+? 0
+$$ perl -e 'pipe(my $r, my $w); my $pid = fork; if (!$pid) { close $r; print $w "child $$ ok\n" =~ s/\d+/N/r; exit 7 } close $w; print scalar <$r>; waitpid $pid, 0; print $? >> 8, "\n"; local $SIG{ALRM} = sub { print "alarm\n" }; alarm 1; select undef, undef, undef, 3; print "after\n"'
+child N ok
+7
+alarm
+after
+? 0
+$$ perl -e 'open my $f, ">", "/tmp/t.txt" or die; print $f "line $_\n" for 1 .. 1000; close $f; open $f, "<", "/tmp/t.txt"; my ($n, $c) = (0, 0); while (<$f>) { $n++; $c += length } print "$n $c ", -s "/tmp/t.txt", "\n"; print join(" ", (stat "/tmp/t.txt")[2] & 0777, scalar(localtime(86400 * 365)) =~ /1971/ ? "y" : "n"), "\n"; die "end\n"'
+1000 8893 8893
+420 y
+? 255
+$$ sleep 30 & sleep 0.3; cat /proc/$!/comm; cat /proc/self/comm; perl -e 'open my $f, "<", "/proc/$$/comm"; print scalar <$f>'; kill $!
+sleep
+cat
+perl
+? 0
+$$ perl -e 'open my $f, "<", "/proc/self/maps" or die; my @l = <$f>; my $bad = grep { !/^[0-9a-f]+-[0-9a-f]+ [r-][w-][x-][ps] [0-9a-f]{8} [0-9a-f]+:[0-9a-f]+ \d+ / } @l; my ($stack) = grep { /\[stack\]$/ } @l; my ($lo, $hi) = map { hex } $stack =~ /^(\w+)-(\w+)/; print join(" ", scalar(grep { m{/perl$} } @l) > 0 ? "perl" : "no-perl", scalar(grep { m{ r-xp .*/perl$} } @l), scalar(grep { /\[stack\]$/ } @l), scalar(grep { /\[heap\]$/ } @l) > 0 ? "heap" : "no-heap", scalar(grep { /r64m/ } @l), $bad, $hi > $lo && $hi < 2**47 ? "stack-low" : "stack-odd", (grep { m{ r-xp .*libc\.so} } @l) > 0 ? "libc-x" : "no-libc-x"), "\n"; open $f, "<", "/proc/$$/maps" or die; my @m = <$f>; print scalar(@m) == scalar(@l) ? "same\n" : "differ\n"'
+perl 1 1 heap 0 0 stack-low libc-x
+same
+? 0
+$$ LD_SHOW_AUXV=1 /bin/true | grep -E "AT_PLATFORM|AT_EXECFN|AT_CLKTCK|AT_PAGESZ|AT_FLAGS|AT_SECURE" | sed 's/  */ /g' | sort
+AT_CLKTCK: 100
+AT_EXECFN: /bin/true
+AT_FLAGS: 0x0
+AT_PAGESZ: 4096
+AT_PLATFORM: x86_64
+AT_SECURE: 0
+? 0

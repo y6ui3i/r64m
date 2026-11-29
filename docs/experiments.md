@@ -7466,3 +7466,416 @@ ten runs a condition, one at a time): it fails on Graviton too, and more steadil
   thing it did to the method that fails; and `-XX:-UseOnStackReplacement` and
   `-XX:-BackgroundCompilation` as two more switches.
 - The instance's time is in R093's (the same start).
+
+## R093: r64m beside QEMU's user mode and the host's own code, on Graviton (2026-11-29)
+
+The owner: the README's ratios to QEMU are R030's and R067's, from the Mac and from
+before R068 to R092; they are to be measured again, beside QEMU and beside the same
+work built for arm64, and shown as a graph at the README's top (「Gravitonで両方」,
+with R085's runs in the same start of the instance).
+
+- **Hypothesis**: on Graviton (no Rosetta, no x86 order in the processor) r64m is past
+  twice QEMU's user mode on all of R030's and R067's measures: NetHack's build (R030:
+  2.9 on the Mac), the TLS and FastAPI start (3.05), a request on a new connection
+  (2.42), one on a connection kept open (1.92, the one under 2 on the Mac). Beside the
+  host's own code, r64m is between 2.5 and 4 times on the long works (R082: `compile`
+  2.78, `build` 3.51) and further on the short ones (`hello` 6.9, `start` 6.4, before
+  the cache; with a warm cache less).
+- **What is changed from before**: the host (Graviton c7g.large, not the Mac's VM);
+  QEMU as Docker installs it on any arm64 Linux (`tonistiigi/binfmt`, QEMU 9.2.2 where
+  that tag is to be had, as the kernel's handler of x86-64); `cargo xtask bench`
+  given two sides that are not an r64m (`--against qemu,native`: the work run as it
+  is in the x86-64 image, which the kernel gives to QEMU; the same work in the arm64
+  image); the TLS measure by a script of its own (not kept, as R042's was not): the
+  three sides one after another in each of three launches (on the Mac the two were
+  side by side), the key and certificate made once and given to all, the client a
+  native Python on the host through a published port; the least of three for each.
+- **Next move for each result**:
+  - Past twice QEMU on all → the README's table and graph replaced, with the date and
+    host; the Mac's figures kept below as the Mac's
+  - Under twice on some → said as it is in the README; that measure is the next card
+    of speed (by `perf` with the generated code named)
+  - QEMU or native not right (a build's files not the same, a request not 200) →
+    that pair not shown
+- **Cut-off**: one start of the instance with R085's runs; `build` three rounds a
+  side, the others the bench's own rounds; TLS three launches. If QEMU's build passes
+  25 minutes a round, one round of it.
+
+**Result (2026-11-29, Graviton c7g.large; QEMU 9.2.2 by `tonistiigi/binfmt:qemu-v9.2.2`
+as the kernel's handler of x86-64; r64m `main` with no cache; the same work built for
+arm64 as native): past twice QEMU on six of seven measures, and on the line on the
+seventh (a request on a kept connection, 1.99). Beside native: 2.7 to 4.1 times on
+the long works and the requests, 7.6 and 9.0 on the two short ones.**
+
+`cargo xtask bench --against qemu,native` (medians; `build` three rounds a side, the
+rest the bench's own; spreads 0.3% to 3.6%, `start` native 6.5%):
+
+| work | native | r64m | QEMU | QEMU / r64m | r64m / native |
+|---|---|---|---|---|---|
+| `build` (NetHack by `make`, one job) | 109.67 s | 380.27 s | 881.34 s | 2.32 | 3.47 |
+| `compile` (`cc1 -O2`, one file) | 2.063 s | 5.729 s | 14.397 s | 2.51 | 2.78 |
+| `hello` (`gcc`, a small program) | 0.0309 s | 0.2357 s | 0.6706 s | 2.85 | 7.63 |
+| `start` (`python3 -c pass`) | 0.0123 s | 0.1111 s | 0.3484 s | 3.14 | 9.03 |
+
+nginx over TLS in front of FastAPI (R042's measures; three launches, the three sides
+one after another in each; the client a native Python on the host through a published
+port; the least of three):
+
+| measure | native | r64m | QEMU | QEMU / r64m | r64m / native |
+|---|---|---|---|---|---|
+| the container's start to its first answer | 613 ms | 1,680 ms | 7,995 ms | 4.76 | 2.74 |
+| a request on a new connection | 3.80 ms | 10.81 ms | 32.84 ms | 3.04 | 2.84 |
+| a request on a connection kept open | 1.094 ms | 4.519 ms | 9.010 ms | 1.99 | 4.13 |
+
+Launch by launch (start, new, kept): r64m 1,680 / 10.81 / 4.673, 1,948 / 10.87 / 4.904,
+1,716 / 11.06 / 4.519; QEMU 7,995 / 33.49 / 9.027, 8,153 / 33.72 / 9.120, 8,037 /
+32.84 / 9.010; native 613 / 3.89 / 1.125, 635 / 4.06 / 1.138, 629 / 3.80 / 1.094.
+
+- Against the card: the build is 2.32 here where the Mac had 2.9 (R030 and after):
+  QEMU is relatively better on Graviton, or r64m relatively worse (no x86 order from
+  the processor: `make`'s processes have one thread, so that is not it; not looked
+  into). The kept connection is where it was on the Mac (1.92, R067): on the line,
+  not past it. The start is further past (4.76 for 3.05).
+- Beside native the long works are where R082 had them (`compile` 2.78 both times,
+  `build` 3.47 for 3.51). The short ones read further off than R082's (`hello` 7.63
+  for 6.9, `start` 9.03 for 6.4) because native's own times are shorter here (0.031
+  and 0.012 s for 0.034 and 0.017), r64m's being the same.
+- A kept request is 4.1 times native, more than a new connection's 2.8: uvicorn and
+  nginx's worker in their loops, with threads, on a host that orders every load and
+  store. The next card of speed, with the generated code named for `perf`.
+- What went wrong on the way, in the measuring: the image for the TLS measure was
+  first made for arm64 under both names (Docker's old builder took the arm64 build
+  from its cache for the x86-64 one), so r64m's and QEMU's launches did not start;
+  made again from the x86-64 build's own digest, and the three sides run again. The
+  native side's first three launches (648 / 3.83 / 1.091, 603 / 3.88 / 1.088, 626 /
+  3.92 / 1.109) agree with its second three.
+- The README's table and the graph at its top are these now; the Mac's figures are
+  kept under them as the Mac's.
+- The instance ran 11:56 to 14:27, 2 h 31 min, with R085's runs in the same start
+  (today 2 h 54 min in all).
+
+## R094: more images, first batch: trust before speed (2026-11-29)
+
+The owner: 「色々なイメージを動かしたり負荷を掛けて信頼を積み上げて行くか」, and on which comes
+first, trust or speed: trust (speed's changes are to the JIT, and more cases are what
+catches them; R085 is open). The roadmap's first stage.
+
+- **Hypothesis**: of eight official images not yet tried (MariaDB 11, RabbitMQ 4,
+  PHP 8.4, Ruby 3.4, Perl 5.40, Apache httpd 2.4, HAProxy 3.1, MongoDB 7), most run
+  as they are, each printing what the real machine prints for a short session. Where
+  one stops, it is of the kinds R041 listed (a system call not in the table, a
+  structure laid out differently, a signal, an instruction), or R085's kind for the
+  three that write their own code (Erlang's JIT in RabbitMQ, PHP's, Ruby's YJIT).
+  MongoDB asks for AVX on x86-64 and is expected to refuse to start, saying so, as it
+  does on a real machine without AVX: r64m says it has none.
+- **What is changed from before**: the images. For each, a session given to its
+  shell, taken first on hal in the same image by digest, then run by r64m's
+  interpreter, JIT and checked JIT (`cargo xtask container`).
+- **Next move for each result**:
+  - Runs and prints the same → its file in `tests/container/`, its line in `SUITES`,
+    its name on the list of images
+  - Stops for a reason of a known kind → fixed as that kind was before, noted here
+  - Stops in a way that needs a decision, or R085's way → noted with what was seen;
+    the image is not on the list; R085 is where it goes
+  - Differs from hal with nothing stopping → the worst kind: the case kept as it
+    fails, and found before anything else
+- **Cut-off**: one image at a time, in the order above from the plainest (Perl,
+  httpd, HAProxy) to the ones that write code; a day.
+
+So far (2026-11-29, the Mac for r64m, hal for what the real machine prints):
+
+| image | cases | the three ways | what stopped or differed |
+|---|---|---|---|
+| `perl:5.40-slim` | 9 | pass | nothing |
+| `httpd:2.4` (2.4.71) | 3 | pass | nothing of r64m's |
+| `haproxy:3.1` (3.1.17) | 2 | pass | nothing of r64m's |
+
+- **Found and put right: a process's name.** r64m starts itself again for each
+  program, by its own path, and the kernel named every process `exe`
+  (`/proc/PID/comm`; what `ps`, `pidof` and `pkill` go by). It is now given the
+  program's name as r64m begins, as `execve` gives it. A case holds it (`sleep`,
+  `cat`, `perl`, read from `/proc`).
+- Not r64m's, the cases': httpd's three ways ran at once in one container and met at
+  port 80 (cases that name `/tmp` are run one at a time: the case now does); HAProxy
+  seemed to outlive its SIGTERM because the test is the container's first process and
+  does not reap a daemon that ends, so `kill -0` of a zombie said yes (the case now
+  asks the port).
+- Seen, not changed: r64m says on standard error each system call it answers ENOSYS
+  (`clone3`, `rseq`, `set_robust_list`, `capget`), once a process. A guest that joins
+  its standard error to its output shows those lines among its own. Under Docker the
+  kernel starts r64m with no option, so they are there too: whether they should be is
+  the owner's to say (they are how a missing call was found each time).
+
+## R095: where a mapping is put: free room found, never what is taken (2026-11-29)
+
+Found by R094's first batch: MariaDB 11.8 does not start. InnoDB reserves 8 TB of
+address space (`mmap(NULL, 2^43, PROT_NONE, MAP_NORESERVE)`), and r64m answers ENOMEM.
+A mapping with no address asked is put just under the last one, from 256 MB below the
+interpreter (511 GB) downwards, and never anywhere else: 8 TB cannot be taken off
+511 GB. Looked at further:
+
+- Nothing unmapped is used again, and nothing asks whether the place is taken.
+  `Mem::map` puts a mapping over whatever is there. The program itself is at 366 GB:
+  after 146 GB mapped in all, however much was unmapped between, the next mapping is
+  over the heap and the program.
+- Shown: Python mapping and unmapping 1 GB, `mmap.mmap(-1, 1 << 30).close()`: 100
+  times and 140 times it ends well; 200 times, r64m stops with a fetch from address
+  0. hal does 200 and says so. A server that runs long, or anything that maps large
+  and often, comes to this.
+- `brk` is the same the other way: it maps the heap's new pages over what is there.
+
+- **Hypothesis**: put as Linux puts them, both are gone: a mapping with no address
+  asked goes in the highest free room under the first place (511 GB) that is large
+  enough, above the heap; if there is none, in the lowest free room above the
+  interpreter and under the stack (to 2^47 where the host gives the reservation
+  whole); and `brk` does not grow into what is mapped (it answers the old break, as
+  Linux does). Then the 200 GB loop ends well, MariaDB starts, and a program that
+  maps and unmaps for ever stays where it began.
+- **What is changed from before**: `Mem` says where free room is (the list of regions
+  is in order); `mmap`, `mremap` when it moves, and `shmat` ask it, holding the
+  process's lock from the asking to the mapping, with this thread's list brought up
+  to date first; `brk` asks whether its new pages are free.
+- **Next move for each result**:
+  - The loop passes at 200 and 2,000, MariaDB's case passes, every suite passes → the
+    PR; then MariaDB into the sweep
+  - A suite differs → the addresses a program is given have changed (room is used
+    again where it was not): what leaned on the old places is found
+  - The cache of translations misses more (blocks kept by address) → measured, said
+- **Cut-off**: unit tests for the placing; the loop; all container suites three ways;
+  today.
+
+**Result (2026-11-29, the Mac): as supposed. A mapping is put in free room and never
+over what is there; the loop that stopped r64m at 200 GB ends well at 2,000; MariaDB
+starts and answers as on the real machine.**
+
+- `Mem` says where room is free (`free_under`, `free_above`, `mapped_in`: the list of
+  regions is in order). A mapping with no address asked takes the highest free room
+  under the first place (256 MB under the interpreter) and a gigabyte above the heap's
+  end; with none there, the lowest above 2^39 and under the stack. `mmap`, `mremap`
+  when it moves and `shmat` hold the process's lock from the asking to the mapping,
+  with the thread's list brought up to date first. `brk` leaves the break where it is
+  if its new pages are not free.
+- `MAP_FIXED_NOREPLACE` was taken as `MAP_FIXED` and mapped over what was there; it is
+  refused with EEXIST now, as Linux refuses it. (The JVM asks for its heap so, once,
+  at 0x82e00000: free in every run looked at, so this was not R085's fault.)
+- With nothing unmapped the places are the ones they were: each under the last. The
+  test of that is unchanged and passes.
+- Python, `mmap.mmap(-1, 1 << 30).close()` 200 times and 2,000 times: `ok` both (before:
+  a fetch from address 0 at 200; hal: `ok`).
+- MariaDB 11.8's session (a data directory made, the server started, a table of two
+  thousand rows asked, shut down): line for line hal's. Its 8 TB is at 2^39.
+- Unit tests: 128 pass (two new: room used again, a thousand gigabytes mapped and
+  unmapped at one place, more than fits under the interpreter put above it, all of
+  the reservation refused, `MAP_FIXED_NOREPLACE` refused over a mapping; the heap not
+  grown into a mapping).
+- A fault of this change's own, found by the suites and put right: `shmat` asked for
+  the process's lock again while it held it (to note the segment), and the thread
+  waited for itself. PostgreSQL's case (`postgres --check` attaches a System V
+  segment) did not end: the interpreter's way was stopped at its thirty minutes, and
+  the checked JIT's was waiting when the run was ended by hand. The segment is noted
+  by the lock that is held. No unit test reaches `shmat` (it is Linux's alone and
+  needs a segment): PostgreSQL's case is what holds it.
+- Every container suite, the three ways, with that put right: 315 cases pass, none
+  fails (run whole a second time; the first run, before it, had passed the 312 that
+  are not PostgreSQL's).
+- Not done here, and Linux does it: an address asked without `MAP_FIXED` (a hint) is
+  not tried first; r64m puts the mapping where it would with none asked. Programs
+  that hint (Go's heap, the JVM) take what they are given. Its own card if a program
+  is found that needs it.
+
+R094, the fourth image (2026-11-29): MariaDB 11.8 (`mariadb:11`).
+
+- It did not start: InnoDB's reservation of 8 TB was refused. That is R095 (a mapping
+  put in free room, never over what is there), found by this image and the worst
+  thing the batch has found: any process that maps and unmaps 146 GB in all was
+  overwritten.
+- With R095, the session (a data directory made, the server started, a table of two
+  thousand rows filled and asked, the server shut down) is line for line hal's: by the
+  JIT in 6 seconds, by the interpreter in 920 seconds (481 with InnoDB's spinning
+  turned off, `--innodb-spin-wait-delay=0 --innodb-sync-spin-loops=0`: half of the
+  time is the server spinning while it waits for threads that the interpreter runs
+  slowly; the other half not found).
+- **Not on the list yet, and not a case yet.** Of fifteen runs of the session by the
+  JIT under the test, fourteen ended well in 6 seconds and one did not end in 300.
+  What each thread waited for then was not kept (the output was cut to its result
+  lines: a miss of mine). Twelve more runs with the output kept: all well. One in
+  fifteen is not found by waiting; its own card, with the conditions made (the
+  server's start repeated alone, many at once, with who waits written each time).
+  The case's file is kept out of the repository until then (a case that fails one
+  run in fifteen would stop pull requests that have nothing to do with it).
+- Tried and taken out again: a line in a case's file saying which ways it is run by
+  (`#! ways jit`), for a session too long by the interpreter. Nothing uses it now.
+
+| image | cases | the three ways | on the list |
+|---|---|---|---|
+| `perl:5.40-slim` | 9 | pass | yes |
+| `httpd:2.4` | 3 | pass | yes |
+| `haproxy:3.1` | 2 | pass | yes |
+| `mariadb:11` | (2) | by the JIT, 14 of 15 | no: one run did not end |
+
+Still to try of the batch: Ruby 3.4, PHP 8.4, RabbitMQ 4 (the three that write their
+own code), MongoDB 7 (expected to refuse for want of AVX).
+
+## R096: MariaDB's session that did not end, one run in fifteen (2026-11-29)
+
+R094: with R095, MariaDB 11.8's session (a data directory made, the server started,
+two thousand rows asked, the server shut down) is hal's line for line by the JIT in
+6 seconds; but of fifteen runs under the test one did not end in 300 seconds, and
+what waited was not kept. Twelve more: all well.
+
+- **Hypothesis**: one of the session's programs waits for something that does not
+  come, by a fault of r64m's in a call that waits or a signal (R066's and R043's
+  kind: a wake that is lost, a signal that arrives between the look and the wait),
+  not by MariaDB's. Run enough times with what each thread waits in written down
+  when a run passes a minute, it shows the same place each time.
+- **What is changed from before**: the conditions are made, not waited for: the
+  session in a loop in three containers at once (the Mac's eight cores, so that
+  threads are moved about and delayed), each run given 60 seconds; when one passes
+  them, every process and thread is written with its state and the call it is in
+  (`/proc`, with the right to read another user's: the server is `mysql`), and which
+  step of the session it was. r64m is `main`'s.
+- **Next move for each result**:
+  - The same thread in the same call each time → that call's handling in r64m read
+    against what Linux does, and a small program that does the same made to fail
+  - Different places → what they share (a signal, a futex, a child's end)
+  - None in ninety runs → the rate is under one in thirty here; then under the test
+    itself (the test as the container's first process, as it was), sixty runs
+- **Cut-off**: ninety runs here, sixty under the test; today.
+
+**Result (2026-11-29, the Mac, `main`'s r64m by the JIT): not seen again. Ninety runs
+of the session in three containers at once, each given 60 seconds: all ended. Sixty
+runs under the test itself (the test as the container's first process, as when it
+failed): all ended. Not found.**
+
+- With the fifteen and twelve before: one run in 177 did not end. From 150 with none,
+  the rate is at most about one in fifty (3 / 150, at 95%), and whatever it is was
+  not there to be caught: by the card's cut-off it is not run again so.
+- What the one run can still say: it was the session with its waits made long (the
+  server asked for 600 seconds before giving up, where before it was 60), and it
+  passed the test's 300. So it need not have been a wait that never ends: a server
+  that did not come up at all (ended as it started) would look the same, where the
+  shorter wait would have ended the case with an error. Which of the two is not
+  known. Nothing was kept of it (R094).
+- So MariaDB stays off the list for two reasons that are separate: this one run that
+  is not explained, and the interpreter's fifteen minutes for the session (a case is
+  run three ways; R094).
+- What would catch it next time, at no cost: the test already writes what every
+  thread waits in when a case passes its time; the whole of a failing run's output is
+  to be kept, not its result lines. If a container case of any image is seen not to
+  end, that output is the first thing to read.
+- Not r64m's code changed here: nothing.
+
+## R097: more images, the rest of the first batch: those that write their own code (2026-11-29)
+
+R094's batch left four: Ruby 3.4 (YJIT), PHP 8.4 (its JIT), RabbitMQ 4 (Erlang's
+JIT), MongoDB 7. The owner: 「マージして掃き出し」.
+
+- **Hypothesis**: Ruby, PHP and RabbitMQ print what the real machine prints with
+  their own compilers on, by r64m's three ways; or one of them fails as the JVM does
+  under `--jit-hot=1` (R085: code written and rewritten while it runs), and then at
+  r64m's default, which would be worse than R085 and more useful: a second program
+  to find it with. MongoDB refuses to start for want of AVX, saying so, with the
+  code the real machine without AVX gives (hal has AVX, so what hal prints is the
+  server running: the case is of r64m's refusal alone, read against MongoDB's own
+  words for it).
+- **What is changed from before**: the images; each session taken on hal first, as
+  R094's.
+- **Next move for each result**:
+  - As hal → a case, a suite, the list
+  - Differs or stops with the image's compiler on, and passes with it off → R085's
+    kind: the smallest script that differs is kept as the reproduction, on Graviton
+    too
+  - Stops for a call or an instruction → fixed as its kind, noted
+  - Too long by the interpreter for a case (as MariaDB's) → said, and what of it
+    can be a case is made one
+- **Cut-off**: one image at a time; today.
+
+So far (2026-11-29, the Mac for r64m, hal for what the real machine prints):
+
+| image | cases | the three ways | what stopped or differed |
+|---|---|---|---|
+| `ruby:3.4-slim` (3.4.13) | 5 | pass | nothing; YJIT on in two of them |
+| `php:8.4-cli` (8.4.28) | 4 | pass, once put right | every case, at once: see below |
+
+- Ruby with YJIT also under `--jit-hot=1` (R085's condition), six runs of the YJIT
+  case: the same output each time. Not R085's kind.
+- **Found and put right: the process's own list of its mappings.** PHP stopped before
+  its first line, in every case and by every way: `Maximum call stack size of 8339456
+  bytes reached`. PHP 8.3 and later find the limits of their stack in
+  `/proc/self/maps`; glibc (`pthread_getattr_np`) and the JVM read it for the same.
+  r64m handed the open to the kernel, which said r64m's own mappings: r64m's file, its
+  generated code, and `[stack]` at the host's address. PHP took the stack it found
+  there for its own and its own for past the end. (The JVM's crash reports of R085
+  listed the host's addresses under "Dynamic libraries" for the same reason.)
+- Now the guest's: `open` and `openat` of `/proc/self/maps` (and by `thread-self`,
+  the process's number, or one of its threads') give a file of memory with the
+  guest's regions at the guest's addresses, each with its own protection (the host
+  holds the guest's code without the right to run it); a mapped file's offset,
+  device, number and path are taken from the kernel's line for the same memory;
+  `[heap]` and `[stack]` are named; nothing of r64m's is in it. A unit test holds the
+  text; a case reads it in Perl's image (the program's file there and runnable, one
+  stack under 2^47, a heap, libc runnable, nothing of r64m's, every line of the
+  kernel's form, the same by the process's number).
+- PHP then: the four cases as hal by the three ways, its JIT on (`opcache.jit=tracing`,
+  which says it is on).
+- Every container suite by the JIT: 129 cases pass. Perl's, Ruby's and PHP's by the
+  three ways: pass. Unit tests: 129 pass.
+- Not done: `/proc/self/smaps`, `numa_maps`, and another process's `maps` are still
+  the kernel's own (another r64m process's would be r64m's list). The file given is
+  one of memory: its `fstat` is not a `/proc` file's.
+
+Still to try: RabbitMQ 4 and MongoDB 7.
+
+R097, the last two (2026-11-29):
+
+| image | cases | the three ways | what stopped or differed |
+|---|---|---|---|
+| `rabbitmq:4` (Erlang 29, Ubuntu 26.04) | 4 | pass, once put right | the image's own `cat`, `ls`, `head`: see below |
+| `mongo:7` | none | | `mongod` needs AVX: see below |
+
+- Erlang with its compiler (`emu_flavor` is `jit`: BeamAsm writes x86-64 code for
+  every module loaded): three cases as hal by the three ways, with nothing put right.
+- **Found and put right: the auxiliary vector.** In this image every `cat`, `ls`,
+  `head`, `dirname` and `env` ended as it began (a read of address 0 in `strlen`),
+  under `main` before today too. Ubuntu 26.04's coreutils are the ones written in
+  Rust, and they read the string `AT_EXECFN` points at without asking whether there
+  is one. Linux gives every program that entry (the file's name as `execve` was given
+  it), and `AT_PLATFORM`, `AT_HWCAP`, `AT_CLKTCK`, `AT_FLAGS`; r64m gave none of
+  them. It gives them now to a program with a dynamic linker (a static program's
+  stack is left as it was, for the traces): `AT_HWCAP` is the word CPUID says (one
+  constant for both). Two cases hold it: what glibc's linker says it was given
+  (`LD_SHOW_AUXV`, in Perl's image), and a session of the Rust coreutils in this one.
+  Every image built on Ubuntu 26.04 was stopped by this.
+- RabbitMQ's server itself, by the JIT: started, a vhost and a user added and
+  listed, its version asked, stopped: the same lines as hal, in 19 seconds (hal: 11).
+  One run. Not a case: by the interpreter it would be many minutes (as MariaDB's).
+- MongoDB: `mongosh --version` is hal's. `mongod` does not run, as expected, but not
+  as a real machine without AVX stops it: r64m ends with its own words (`an
+  instruction not written yet: C5`, code 2), where the processor would raise the
+  invalid-opcode fault and the kernel send SIGILL (code 132). MongoDB does not ask
+  CPUID first. Whether an instruction that CPUID says is not there (a VEX prefix)
+  should be SIGILL to the guest and not r64m's end is the owner's to say: r64m's own
+  words name what is missing; SIGILL is what x86-64 does, and a program that tries an
+  instruction under a handler would go on.
+- Every container suite by the JIT: 134 cases pass. Perl's and RabbitMQ's by the three
+  ways: pass. Unit tests: 129 pass.
+- Not done: `/proc/self/auxv` is still the kernel's own (r64m's vector, not the
+  guest's); `AT_HWCAP2`, `AT_SYSINFO_EHDR` (there is no vDSO), `AT_MINSIGSTKSZ` are
+  not given.
+
+**Result of the first batch (R094 and R097), eight images:**
+
+| image | on the list | found by it |
+|---|---|---|
+| Perl 5.40 | yes | |
+| Apache httpd 2.4 | yes | |
+| HAProxy 3.1 | yes | a process was named `exe` |
+| MariaDB 11.8 | no (one run in 177 did not end; 15 minutes by the interpreter) | R095: mappings put over the program after 146 GB |
+| Ruby 3.4, YJIT | yes | |
+| PHP 8.4, its JIT | yes | `/proc/self/maps` was r64m's own |
+| RabbitMQ 4 (Erlang 29) | Erlang yes; the server runs by the JIT | no `AT_EXECFN`: Ubuntu 26.04's coreutils did not start |
+| MongoDB 7 | no: needs AVX | how r64m ends on an instruction it has not |
+
+Five faults of r64m's from eight images, none of them in the translation of
+instructions: all in what the program is told about itself and its memory. None of
+the three that write their own code failed as the JVM does (R085).

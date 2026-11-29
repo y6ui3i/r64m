@@ -159,6 +159,12 @@ fn main() {
         ("java", include_str!("container/java.txt")),
         ("go", include_str!("container/go.txt")),
         ("postgres", include_str!("container/postgres.txt")),
+        ("perl", include_str!("container/perl.txt")),
+        ("httpd", include_str!("container/httpd.txt")),
+        ("haproxy", include_str!("container/haproxy.txt")),
+        ("ruby", include_str!("container/ruby.txt")),
+        ("php", include_str!("container/php.txt")),
+        ("rabbitmq", include_str!("container/rabbitmq.txt")),
     ];
     for (file, text) in files {
         // Only where the file's programs are.

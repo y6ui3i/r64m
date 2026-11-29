@@ -58,8 +58,9 @@ pub struct Proc {
     /// began.
     brk: u64,
     brk_start: u64,
-    /// Below here the next mapping without an address of its own is put: they go
-    /// downwards from under the interpreter, as Linux's do.
+    /// Under here a mapping without an address of its own is put, in the highest
+    /// free room: they go downwards from under the interpreter, as Linux's do, and
+    /// room that was unmapped is used again (R095).
     mmap_top: u64,
     /// What the program asked to be done at each signal (`rt_sigaction`): the
     /// handler, the flags, the restorer and the mask, as it gave them. Kept and given
@@ -381,6 +382,11 @@ fn brk(m: &mut Mem, s: &mut Sys, to: u64) -> u64 {
     }
     let (old, new) = (p.brk.next_multiple_of(PAGE), to.next_multiple_of(PAGE));
     let done = if new > old {
+        // Not into what is mapped: the break stays, as Linux leaves it (R095).
+        m.sync();
+        if m.mapped_in(old, new) {
+            return p.brk;
+        }
         m.map(old, new - old, crate::mem::R | crate::mem::W)
     } else if new < old {
         s.change(new, old);
@@ -392,6 +398,97 @@ fn brk(m: &mut Mem, s: &mut Sys, to: u64) -> u64 {
         p.brk = to;
     }
     p.brk
+}
+
+/// How far above the heap's end mappings without an address keep, that the heap may
+/// grow; and where the room above the interpreter begins, which is used when there
+/// is none below (a reservation of terabytes: R095, MariaDB's).
+const HEAP_ROOM: u64 = 1 << 30;
+const HIGH: u64 = 1 << 39;
+const EEXIST: u64 = 17;
+
+/// Where a mapping of `size` bytes with no address asked is put: the highest free
+/// room under the first place and above the heap, or else the lowest above the
+/// interpreter and under the stack. Never where something is (R095: they went one
+/// under the other and never back, and after 146 GB in all the next was put over
+/// the program). The process's lock is to be held from here until it is mapped, so
+/// that no other thread is given the same room.
+fn place(m: &mut Mem, p: &Proc, size: u64) -> Result<u64, u64> {
+    m.sync();
+    let floor = p.brk.next_multiple_of(PAGE) + HEAP_ROOM;
+    let under_stack = m.size().saturating_sub(crate::elf::STACK_SIZE + (256 << 20));
+    m.free_under(floor, p.mmap_top, size).or_else(|| m.free_above(HIGH, under_stack, size)).ok_or(ENOMEM)
+}
+
+/// The guest's mappings as the kernel's `/proc/self/maps` would say them of an
+/// x86-64 process (R097): each of the guest's regions with its own protection, at the
+/// guest's addresses. `host` is r64m's own list from the kernel, in which the guest's
+/// memory lies from `base` for `size` bytes: a file mapped there gives its offset,
+/// device, number and path; nothing else of r64m's is said. `heap` is the program's
+/// break as it began and as it is, `stack` the last byte of the first thread's stack.
+/// (PHP finds its stack's limits here, and the JVM and glibc theirs: told r64m's own
+/// list, PHP took its stack for full before it ran a line.)
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn maps_text(regions: &[crate::mem::Region], host: &str, base: u64, size: u64, heap: (u64, u64), stack: u64) -> String {
+    // The host's lines that lie in the guest's memory, at the guest's addresses.
+    let mut lines: Vec<(u64, u64, bool, u64, &str, &str, &str)> = Vec::new();
+    for line in host.lines() {
+        let mut fields = line.splitn(6, ' ');
+        let (Some(range), Some(perms), Some(offset), Some(device), Some(number)) = (fields.next(), fields.next(), fields.next(), fields.next(), fields.next()) else { continue };
+        let name = fields.next().unwrap_or("").trim_start();
+        let Some((from, to)) = range.split_once('-') else { continue };
+        let (Ok(from), Ok(to), Ok(offset)) = (u64::from_str_radix(from, 16), u64::from_str_radix(to, 16), u64::from_str_radix(offset, 16)) else { continue };
+        if to <= base || from >= base + size {
+            continue;
+        }
+        // A piece of the host's line may lie outside: its offset moves with its start.
+        let start = from.max(base);
+        lines.push((start - base, to.min(base + size) - base, perms.ends_with('s'), offset + (start - from), device, number, name));
+    }
+    // Each region cut where the host's lines change, and pieces that are one mapping
+    // to the guest (the same file running on, or no file) put together again.
+    let mut pieces: Vec<(u64, u64, u8, bool, u64, &str, &str, &str)> = Vec::new();
+    for r in regions {
+        let mut at = r.start;
+        for &(from, to, shared, offset, device, number, name) in lines.iter().filter(|l| l.0 < r.end && l.1 > r.start) {
+            let (a, b) = (from.max(at), to.min(r.end));
+            if a > at {
+                pieces.push((at, a, r.prot, false, 0, "00:00", "0", ""));
+            }
+            let file = name.starts_with('/');
+            let piece = if file { (a, b, r.prot, shared, offset + (a - from), device, number, name) } else { (a, b, r.prot, shared, 0, "00:00", "0", "") };
+            match pieces.last_mut() {
+                Some(last) if last.1 == a && (last.2, last.3, last.5, last.6, last.7) == (piece.2, piece.3, piece.5, piece.6, piece.7) && (!file || last.4 + (last.1 - last.0) == piece.4) => last.1 = b,
+                _ => pieces.push(piece),
+            }
+            at = b;
+        }
+        if at < r.end {
+            pieces.push((at, r.end, r.prot, false, 0, "00:00", "0", ""));
+        }
+    }
+    let mut text = String::new();
+    for (from, to, prot, shared, offset, device, number, name) in pieces {
+        let name = if !name.is_empty() {
+            name
+        } else if from < heap.1.next_multiple_of(PAGE) && to > heap.0 && heap.1 > heap.0 {
+            "[heap]"
+        } else if from <= stack && stack < to {
+            "[stack]"
+        } else {
+            ""
+        };
+        let said = format!(
+            "{from:08x}-{to:08x} {}{}{}{} {offset:08x} {device} {number}",
+            if prot & crate::mem::R != 0 { 'r' } else { '-' },
+            if prot & crate::mem::W != 0 { 'w' } else { '-' },
+            if prot & crate::mem::X != 0 { 'x' } else { '-' },
+            if shared { 's' } else { 'p' },
+        );
+        // The kernel's own form: the name begins at the 74th column.
+        text += &if name.is_empty() { format!("{said} \n") } else { format!("{said:<72} {name}\n") };
+    }
+    text
 }
 
 const MAP_SHARED: u64 = 1;
@@ -423,17 +520,23 @@ fn mmap(m: &mut Mem, s: &mut Sys, addr: u64, len: u64, prot: u64, flags: u64, fd
     if file && flags & MAP_SHARED != 0 && prot & crate::mem::W != 0 && !shared {
         return Err(ENOSYS);
     }
+    // Held until the mapping is made, so that no other thread is given the same room.
+    let proc = s.proc.clone();
+    let held = proc.lock().unwrap_or_else(|e| e.into_inner());
     let at = if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
         if addr % PAGE != 0 {
             return Err(EINVAL);
         }
+        // "Not over anything": refused where something is, as Linux refuses it.
+        if flags & MAP_FIXED_NOREPLACE != 0 {
+            m.sync();
+            if m.mapped_in(addr, addr.saturating_add(size)) {
+                return Err(EEXIST);
+            }
+        }
         addr
     } else {
-        // Taken at once, so that no other thread is given the same.
-        let mut p = s.proc();
-        let at = p.mmap_top.checked_sub(size).ok_or(ENOMEM)?;
-        p.mmap_top = at;
-        at
+        place(m, &held, size)?
     };
     if shared {
         m.map_shared(at, size, prot, file.then_some((fd as i32, offset))).map_err(map_errno)?;
@@ -525,13 +628,11 @@ fn mremap(m: &mut Mem, s: &mut Sys, old: u64, old_len: u64, new_len: u64, flags:
     if flags & MAYMOVE == 0 {
         return Err(ENOMEM);
     }
-    let to = {
-        let mut p = s.proc();
-        let to = p.mmap_top.checked_sub(now).ok_or(ENOMEM)?;
-        p.mmap_top = to;
-        to
-    };
+    let proc = s.proc.clone();
+    let held = proc.lock().unwrap_or_else(|e| e.into_inner());
+    let to = place(m, &held, now)?;
     m.map(to, now, crate::mem::R | crate::mem::W).map_err(map_errno)?;
+    drop(held);
     let mut held = vec![0u8; was as usize];
     m.read_bytes(old, &mut held).map_err(|_| EFAULT)?;
     m.write_bytes(to, &held).map_err(|_| EFAULT)?;
@@ -557,21 +658,17 @@ fn shmat(m: &mut Mem, s: &mut Sys, id: u64, addr: u64, flags: u64) -> Result<u64
     if size == 0 || addr % PAGE != 0 {
         return Err(EINVAL);
     }
-    let at = if addr != 0 {
-        addr
-    } else {
-        let mut p = s.proc();
-        let at = p.mmap_top.checked_sub(size).ok_or(ENOMEM)?;
-        p.mmap_top = at;
-        at
-    };
+    let proc = s.proc.clone();
+    let mut held = proc.lock().unwrap_or_else(|e| e.into_inner());
+    let at = if addr != 0 { addr } else { place(m, &held, size)? };
     let prot = if flags & READ_ONLY != 0 { crate::mem::R } else { crate::mem::R | crate::mem::W };
     m.adopt(at, size, prot, |host| {
         let got = unsafe { libc::shmat(id as i32, host as *const libc::c_void, (flags & READ_ONLY) as i32 | libc::SHM_REMAP) };
         if got as isize == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
     })
     .map_err(map_errno)?;
-    s.proc().segments.insert(at, size);
+    // (By the lock that is held: asked for again here, the thread waited for itself.)
+    held.segments.insert(at, size);
     s.change(at, at + size);
     Ok(at)
 }
@@ -848,6 +945,96 @@ mod tests {
         assert_eq!(ask(&mut c, &mut m, &mut s, 9, &[0x10_0800, 4096, 3, 0x32, u64::MAX, 0]), EINVAL.wrapping_neg());
         assert_eq!(ask(&mut c, &mut m, &mut s, 9, &[0, 4096, 8, 0x22, u64::MAX, 0]), EINVAL.wrapping_neg());
         assert_eq!(ask(&mut c, &mut m, &mut s, 10, &[0x10_0000, 4096, 3]), ENOMEM.wrapping_neg());
+    }
+
+    #[test]
+    fn a_mapping_is_put_in_free_room_and_never_over_what_is_there() {
+        let (mut c, mut m, mut s) = guest();
+        let map = |c: &mut Cpu, m: &mut Mem, s: &mut Sys, len: u64| ask(c, m, s, 9, &[0, len, 3, 0x22, u64::MAX, 0]);
+        // Room that was unmapped is used again: the same place for the same size.
+        let (a, b) = (map(&mut c, &mut m, &mut s, 1 << 20), map(&mut c, &mut m, &mut s, 4096));
+        assert_eq!(ask(&mut c, &mut m, &mut s, 11, &[a, 1 << 20]), 0);
+        assert_eq!(map(&mut c, &mut m, &mut s, 1 << 20), a);
+        // What does not fit there goes under what is mapped, not over it.
+        assert_eq!(ask(&mut c, &mut m, &mut s, 11, &[a, 1 << 20]), 0);
+        let wide = map(&mut c, &mut m, &mut s, 2 << 20);
+        assert_eq!(wide + (2 << 20), b);
+        m.write_u64(b, 7).unwrap();
+        // Mapped and unmapped a thousand times, a gigabyte each (R095: after 146 GB
+        // in all the next one was put over the program): always the same place.
+        let first = map(&mut c, &mut m, &mut s, 1 << 30);
+        for _ in 0..1000 {
+            assert_eq!(ask(&mut c, &mut m, &mut s, 11, &[first, 1 << 30]), 0);
+            assert_eq!(map(&mut c, &mut m, &mut s, 1 << 30), first);
+        }
+        assert_eq!(m.read_u64(b), Ok(7));
+        // More than there is under the interpreter (InnoDB's reservation): above it,
+        // where the reservation has the room; and refused where it has not.
+        let huge = m.size() / 4;
+        let got = map(&mut c, &mut m, &mut s, huge);
+        if huge > INTERP_AT {
+            assert!(got >= HIGH && got + huge < m.size(), "{got:#x}");
+        }
+        let all = m.size();
+        assert_eq!(map(&mut c, &mut m, &mut s, all), ENOMEM.wrapping_neg());
+        // "Not over anything" (MAP_FIXED_NOREPLACE) is refused where something is.
+        assert_eq!(ask(&mut c, &mut m, &mut s, 9, &[b, 4096, 3, 0x10_0022, u64::MAX, 0]), EEXIST.wrapping_neg());
+        assert_eq!(m.read_u64(b), Ok(7));
+    }
+
+    #[test]
+    fn the_guests_own_mappings_are_said_as_the_kernel_says_them() {
+        use crate::mem::{Region, R, W, X};
+        // The guest's memory from 0x1000_0000_0000 in the host, 2^40 bytes. A program
+        // of three segments (the host has it as two lines: it does not run the
+        // guest's code, so the first two are one to it), its heap, an anonymous
+        // mapping, the stack; and r64m's own lines before and after.
+        let (base, size) = (0x1000_0000_0000u64, 1u64 << 40);
+        let host = "\
+00200000-00229000 r--p 00000000 00:23 591                                /r/r64m
+100000400000-100000403000 r--p 00000000 fe:01 77                         /usr/bin/prog
+100000403000-100000404000 rw-p 00003000 fe:01 77                         /usr/bin/prog
+100000404000-100000407000 rw-p 00000000 00:00 0                          [heap]
+100007f00000-100007f02000 rw-p 00000000 00:00 0 
+10ffffff7000-10fffffff000 rw-p 00000000 00:00 0 
+ffffc3101000-ffffc3122000 rw-p 00000000 00:00 0                          [stack]
+";
+        let regions = [
+            Region { start: 0x40_0000, end: 0x40_1000, prot: R },
+            Region { start: 0x40_1000, end: 0x40_3000, prot: R | X },
+            Region { start: 0x40_3000, end: 0x40_4000, prot: R | W },
+            Region { start: 0x40_4000, end: 0x40_6000, prot: R | W },
+            Region { start: 0x7f0_0000, end: 0x7f0_1000, prot: 0 },
+            Region { start: 0x7f0_1000, end: 0x7f0_2000, prot: R | W },
+            Region { start: 0xff_ffff_7000, end: 0xff_ffff_f000, prot: R | W },
+        ];
+        let text = maps_text(&regions, host, base, size, (0x40_4000, 0x40_5800), 0xff_ffff_efff);
+        assert_eq!(
+            text,
+            "\
+00400000-00401000 r--p 00000000 fe:01 77                                 /usr/bin/prog
+00401000-00403000 r-xp 00001000 fe:01 77                                 /usr/bin/prog
+00403000-00404000 rw-p 00003000 fe:01 77                                 /usr/bin/prog
+00404000-00406000 rw-p 00000000 00:00 0                                  [heap]
+07f00000-07f01000 ---p 00000000 00:00 0 
+07f01000-07f02000 rw-p 00000000 00:00 0 
+ffffff7000-fffffff000 rw-p 00000000 00:00 0                              [stack]
+"
+        );
+    }
+
+    #[test]
+    fn the_heap_does_not_grow_into_what_is_mapped() {
+        let (mut c, mut m, mut s) = guest();
+        let brk = ask(&mut c, &mut m, &mut s, 12, &[0]);
+        let next = brk.next_multiple_of(4096) + 2 * 4096;
+        // Something mapped two pages above the heap's end, at an address asked for.
+        assert_eq!(ask(&mut c, &mut m, &mut s, 9, &[next, 4096, 3, 0x32, u64::MAX, 0]), next);
+        m.write_u64(next, 5).unwrap();
+        // Up to it the heap grows; into it, the break stays where it was.
+        assert_eq!(ask(&mut c, &mut m, &mut s, 12, &[next]), next);
+        assert_eq!(ask(&mut c, &mut m, &mut s, 12, &[next + 4096]), next);
+        assert_eq!(m.read_u64(next), Ok(5));
     }
 
     #[test]
