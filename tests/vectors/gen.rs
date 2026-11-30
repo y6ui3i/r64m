@@ -198,6 +198,9 @@ fn mem(reg: u8, at: usize) -> Vec<u8> {
 /// The row's program, or nothing for a row whose instruction is not of one form
 /// (`Own`: held by a case written by hand).
 pub fn program(row: &Row) -> Option<Vec<u8>> {
+    if row.ops == "Own" {
+        return None;
+    }
     let mut random = Random(0x9e37_79b9_7f4a_7c15 ^ (row.pp as u64) << 8 ^ row.op as u64 ^ (row.map.len() as u64) << 16);
     let strings = row.ops == "Str";
     let trials = if strings { TRIALS_OF_STRINGS } else { TRIALS };
@@ -232,7 +235,8 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
     c.bytes.extend(((TOP - 0x100) as u32).to_le_bytes());
     c.bytes.push(0xbe);
     c.bytes.extend((DATA as u32).to_le_bytes());
-    for trial in 0..trials {
+    // The legacy forms, for a row that has one.
+    for trial in 0..if row.enc & 1 != 0 { trials } else { 0 } {
         let (a, b, g) = (trial * SLOT, trial * SLOT + 16, trial * SLOT + 32);
         // The byte after the operands: any, and every third time a small one, where a
         // count of bytes or a predicate has its edges.
@@ -361,7 +365,7 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
     const N: u8 = 8;
     const LIG: u8 = 16;
     const NR: u8 = 32;
-    if row.enc & X != 0 {
+    if row.enc & (X | Y) != 0 {
         // The rows whose general operand is 64 bits wide with W: tried with it and
         // without. The comparisons of strings too, to see what W is to them there.
         let takes_w = strings || matches!((row.map.as_str(), row.op), ("0f", 0x2a | 0x2c | 0x2d | 0x6e | 0x7e) | ("0f3a", 0x16 | 0x22));
@@ -379,7 +383,7 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
             for long in [false, true] {
                 // The longer form where the row has it; and for a scalar row, which
                 // does not look at the length, with the length's bit set too.
-                if long && row.enc & (Y | LIG) == 0 {
+                if long && row.enc & (Y | LIG) == 0 || !long && row.enc & X == 0 {
                     continue;
                 }
                 match row.ops.as_str() {
@@ -396,6 +400,17 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
                         c.load_long(3, first);
                         c.row_vex(three, long, wide, named(false), &mem(0, b), byte);
                     }
+                    // A fourth register, YMM4, named in the byte's high half.
+                    "VW4" => {
+                        c.load_long(0, a);
+                        c.load_long(1, b);
+                        c.load_long(3, first);
+                        c.load_long(4, a + 16);
+                        let fourth = Some(4 << 4 | any as u8 & 15);
+                        c.row_vex(three, long, wide, named(true), &regs(0, 1), fourth);
+                        c.load_long(0, a);
+                        c.row_vex(three, long, wide, named(false), &mem(0, b), fourth);
+                    }
                     "WV" | "WVs" | "WVd" => {
                         c.load_long(0, a);
                         c.load_long(1, b);
@@ -406,6 +421,7 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
                     }
                     "MV" | "MVd" => {
                         c.load_long(0, a);
+                        c.load_long(3, first);
                         c.row_vex(three, long, wide, named(false), &mem(0, b), byte);
                         c.load_long(2, b);
                     }
@@ -469,7 +485,7 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
             }
             // And the legacy form on registers whose upper halves are not zero: it
             // leaves them. (Where the form is of two XMM registers.)
-            if matches!(row.ops.as_str(), "VW" | "VWs" | "VWd" | "VWw" | "WV" | "WVs" | "WVd") {
+            if row.enc & 1 != 0 && matches!(row.ops.as_str(), "VW" | "VWs" | "VWd" | "VWw" | "WV" | "WVs" | "WVd") {
                 c.load_long(0, a);
                 c.load_long(1, b);
                 c.row(false, &regs(0, 1), byte);
@@ -641,9 +657,31 @@ fn mxcsr() -> Vec<u8> {
     file(data, code)
 }
 
+/// VZEROUPPER and VZEROALL: every register filled, upper half and all, before each.
+fn vzero() -> Vec<u8> {
+    let mut random = Random(0x77);
+    let mut data = Vec::new();
+    for _ in 0..16 * 4 {
+        data.extend(random.next().to_le_bytes());
+    }
+    let mut code = begun();
+    for zero in [0xf8u8, 0xfc] {
+        for y in 0..16u8 {
+            // vmovdqu ymm, [rsi + 32 * y]: the register's top bit is VEX's R, written
+            // upside down.
+            code.extend([0xc5, if y < 8 { 0xfe } else { 0x7e }, 0x6f]);
+            code.extend(mem(y & 7, 32 * y as usize));
+        }
+        code.extend([0xc5, zero, 0x77]);
+    }
+    code.extend(ENDED);
+    file(data, code)
+}
+
 /// The cases that are not made from rows.
 pub fn others() -> Vec<Other> {
     vec![
+        Other { name: "v_vzero", what: "vzeroupper, vzeroall", program: vzero() },
         Other { name: "v_mxcsr", what: "ldmxcsr, stmxcsr, and the same behind VEX", program: mxcsr() },
         Other { name: "v_cmpxchg16b", what: "cmpxchg16b", program: exchange(true) },
         Other { name: "v_cmpxchg8b", what: "cmpxchg8b", program: exchange(false) },
