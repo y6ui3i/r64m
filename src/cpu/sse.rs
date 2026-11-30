@@ -305,7 +305,7 @@ fn far64(op: u8, a: u64, b: u64) -> u64 {
 /// opposites.
 fn fcmp(pred: u64, a: f64, b: f64) -> bool {
     let un = a.is_nan() || b.is_nan();
-    match pred & 7 {
+    match pred & 15 {
         0 => !un && a == b,
         1 => !un && a < b,
         2 => !un && a <= b,
@@ -313,7 +313,17 @@ fn fcmp(pred: u64, a: f64, b: f64) -> bool {
         4 => un || a != b,
         5 => un || a >= b,
         6 => un || a > b,
-        _ => !un,
+        7 => !un,
+        // The eight more that only the VEX encoding reaches (its byte has five
+        // bits; the fifth says which comparisons signal, which is not kept here).
+        8 => un || a == b,
+        9 => un || a < b,
+        10 => un || a <= b,
+        11 => false,
+        12 => !un && a != b,
+        13 => !un && a >= b,
+        14 => !un && a > b,
+        _ => true,
     }
 }
 
@@ -410,9 +420,13 @@ impl Run<'_> {
     /// 0F AE: FXSAVE, FXRSTOR, LDMXCSR and STMXCSR by the reg field with a memory
     /// operand; the fences with a register one, and CLFLUSH, which have nothing to do
     /// here.
-    fn group15(&mut self, _: &Form) -> R<()> {
+    fn group15(&mut self, f: &Form) -> R<()> {
         self.modrm(0)?;
         let field = self.reg & 7;
+        // Behind VEX there are LDMXCSR and STMXCSR alone.
+        if f.vex && (self.md == 3 || !matches!(field, 2 | 3)) {
+            return Err(Stop::Undefined);
+        }
         if self.md == 3 {
             return if field < 5 { Err(self.not_written()) } else { Ok(()) };
         }
@@ -523,6 +537,8 @@ const Y: u8 = 4;
 const N: u8 = 8;
 /// VEX.L is not looked at: a scalar instruction.
 const LIG: u8 = 16;
+/// VEX.vvvv names the first source only where r/m is a register (MOVSS and MOVSD).
+const NR: u8 = 32;
 
 type Do = for<'a, 'b, 'c> fn(&'a mut Run<'b>, &'c Form) -> R<()>;
 
@@ -565,31 +581,31 @@ const fn own(pp: u8, op: u8, name: &'static str, run: Do) -> Row {
 #[rustfmt::skip]
 pub(super) static MAP_0F: &[Row] = &[
     // SSE3 (R106).
-    row(2, 0x12, "movsldup", Ops::VW, |r, f| r.movdup(f)), row(3, 0x12, "movddup", Ops::VWd, |r, f| r.movdup(f)),
-    row(2, 0x16, "movshdup", Ops::VW, |r, f| r.movdup(f)),
-    row(1, 0x7c, "haddpd", Ops::VW, |r, f| r.sse3(f)), row(3, 0x7c, "haddps", Ops::VW, |r, f| r.sse3(f)),
-    row(1, 0x7d, "hsubpd", Ops::VW, |r, f| r.sse3(f)), row(3, 0x7d, "hsubps", Ops::VW, |r, f| r.sse3(f)),
-    row(1, 0xd0, "addsubpd", Ops::VW, |r, f| r.sse3(f)), row(3, 0xd0, "addsubps", Ops::VW, |r, f| r.sse3(f)),
-    row(3, 0xf0, "lddqu", Ops::VM, |r, f| r.movntdqa(f)),
+    row(2, 0x12, "movsldup", Ops::VW, |r, f| r.movdup(f)).vex(X | Y), row(3, 0x12, "movddup", Ops::VWd, |r, f| r.movdup(f)).vex(X | Y),
+    row(2, 0x16, "movshdup", Ops::VW, |r, f| r.movdup(f)).vex(X | Y),
+    row(1, 0x7c, "haddpd", Ops::VW, |r, f| r.sse3(f)).vex(X | Y | N), row(3, 0x7c, "haddps", Ops::VW, |r, f| r.sse3(f)).vex(X | Y | N),
+    row(1, 0x7d, "hsubpd", Ops::VW, |r, f| r.sse3(f)).vex(X | Y | N), row(3, 0x7d, "hsubps", Ops::VW, |r, f| r.sse3(f)).vex(X | Y | N),
+    row(1, 0xd0, "addsubpd", Ops::VW, |r, f| r.sse3(f)).vex(X | Y | N), row(3, 0xd0, "addsubps", Ops::VW, |r, f| r.sse3(f)).vex(X | Y | N),
+    row(3, 0xf0, "lddqu", Ops::VM, |r, f| r.movntdqa(f)).vex(X | Y),
     row(0, 0x10, "movups", Ops::VW, |r, f| r.mov_in(f)).vex(X | Y), row(1, 0x10, "movupd", Ops::VW, |r, f| r.mov_in(f)).vex(X | Y),
-    row(2, 0x10, "movss", Ops::VWs, |r, f| r.mov_in(f)), row(3, 0x10, "movsd", Ops::VWd, |r, f| r.mov_in(f)),
+    row(2, 0x10, "movss", Ops::VWs, |r, f| r.mov_in(f)).vex(X | NR | LIG), row(3, 0x10, "movsd", Ops::VWd, |r, f| r.mov_in(f)).vex(X | NR | LIG),
     row(0, 0x11, "movups", Ops::WV, |r, f| r.mov_out(f)).vex(X | Y), row(1, 0x11, "movupd", Ops::WV, |r, f| r.mov_out(f)).vex(X | Y),
-    row(2, 0x11, "movss", Ops::WVs, |r, f| r.mov_out(f)), row(3, 0x11, "movsd", Ops::WVd, |r, f| r.mov_out(f)),
-    row(0, 0x12, "movlps, movhlps", Ops::VWd, |r, f| r.movl_in(f)), row(1, 0x12, "movlpd", Ops::VMd, |r, f| r.movl_in(f)),
-    row(0, 0x13, "movlps", Ops::MVd, |r, f| r.movl_out(f)), row(1, 0x13, "movlpd", Ops::MVd, |r, f| r.movl_out(f)),
-    row(0, 0x14, "unpcklps", Ops::VW, |r, f| r.unpck(f)), row(1, 0x14, "unpcklpd", Ops::VW, |r, f| r.unpck(f)),
-    row(0, 0x15, "unpckhps", Ops::VW, |r, f| r.unpck(f)), row(1, 0x15, "unpckhpd", Ops::VW, |r, f| r.unpck(f)),
-    row(0, 0x16, "movhps, movlhps", Ops::VWd, |r, f| r.movh_in(f)), row(1, 0x16, "movhpd", Ops::VMd, |r, f| r.movh_in(f)),
-    row(0, 0x17, "movhps", Ops::MVd, |r, f| r.movh_out(f)), row(1, 0x17, "movhpd", Ops::MVd, |r, f| r.movh_out(f)),
+    row(2, 0x11, "movss", Ops::WVs, |r, f| r.mov_out(f)).vex(X | NR | LIG), row(3, 0x11, "movsd", Ops::WVd, |r, f| r.mov_out(f)).vex(X | NR | LIG),
+    row(0, 0x12, "movlps, movhlps", Ops::VWd, |r, f| r.movl_in(f)).vex(X | N), row(1, 0x12, "movlpd", Ops::VMd, |r, f| r.movl_in(f)).vex(X | N),
+    row(0, 0x13, "movlps", Ops::MVd, |r, f| r.movl_out(f)).vex(X), row(1, 0x13, "movlpd", Ops::MVd, |r, f| r.movl_out(f)).vex(X),
+    row(0, 0x14, "unpcklps", Ops::VW, |r, f| r.unpck(f)).vex(X | Y | N), row(1, 0x14, "unpcklpd", Ops::VW, |r, f| r.unpck(f)).vex(X | Y | N),
+    row(0, 0x15, "unpckhps", Ops::VW, |r, f| r.unpck(f)).vex(X | Y | N), row(1, 0x15, "unpckhpd", Ops::VW, |r, f| r.unpck(f)).vex(X | Y | N),
+    row(0, 0x16, "movhps, movlhps", Ops::VWd, |r, f| r.movh_in(f)).vex(X | N), row(1, 0x16, "movhpd", Ops::VMd, |r, f| r.movh_in(f)).vex(X | N),
+    row(0, 0x17, "movhps", Ops::MVd, |r, f| r.movh_out(f)).vex(X), row(1, 0x17, "movhpd", Ops::MVd, |r, f| r.movh_out(f)).vex(X),
     row(0, 0x28, "movaps", Ops::VW, |r, f| r.mov_whole_in(f)).vex(X | Y), row(1, 0x28, "movapd", Ops::VW, |r, f| r.mov_whole_in(f)).vex(X | Y),
     row(0, 0x29, "movaps", Ops::WV, |r, f| r.mov_whole_out(f)).vex(X | Y), row(1, 0x29, "movapd", Ops::WV, |r, f| r.mov_whole_out(f)).vex(X | Y),
-    row(2, 0x2a, "cvtsi2ss", Ops::VE, |r, f| r.cvtsi2(f)), row(3, 0x2a, "cvtsi2sd", Ops::VE, |r, f| r.cvtsi2(f)),
-    row(0, 0x2b, "movntps", Ops::MV, |r, f| r.mov_past_cache(f)), row(1, 0x2b, "movntpd", Ops::MV, |r, f| r.mov_past_cache(f)),
-    row(2, 0x2c, "cvttss2si", Ops::GWs, |r, f| r.cvt2si(f)), row(3, 0x2c, "cvttsd2si", Ops::GWd, |r, f| r.cvt2si(f)),
-    row(2, 0x2d, "cvtss2si", Ops::GWs, |r, f| r.cvt2si(f)), row(3, 0x2d, "cvtsd2si", Ops::GWd, |r, f| r.cvt2si(f)),
-    row(0, 0x2e, "ucomiss", Ops::VWs, |r, f| r.comi(f)), row(1, 0x2e, "ucomisd", Ops::VWd, |r, f| r.comi(f)),
-    row(0, 0x2f, "comiss", Ops::VWs, |r, f| r.comi(f)), row(1, 0x2f, "comisd", Ops::VWd, |r, f| r.comi(f)),
-    row(0, 0x50, "movmskps", Ops::GU, |r, f| r.movmsk(f)), row(1, 0x50, "movmskpd", Ops::GU, |r, f| r.movmsk(f)),
+    row(2, 0x2a, "cvtsi2ss", Ops::VE, |r, f| r.cvtsi2(f)).vex(X | N | LIG), row(3, 0x2a, "cvtsi2sd", Ops::VE, |r, f| r.cvtsi2(f)).vex(X | N | LIG),
+    row(0, 0x2b, "movntps", Ops::MV, |r, f| r.mov_past_cache(f)).vex(X | Y), row(1, 0x2b, "movntpd", Ops::MV, |r, f| r.mov_past_cache(f)).vex(X | Y),
+    row(2, 0x2c, "cvttss2si", Ops::GWs, |r, f| r.cvt2si(f)).vex(X), row(3, 0x2c, "cvttsd2si", Ops::GWd, |r, f| r.cvt2si(f)).vex(X),
+    row(2, 0x2d, "cvtss2si", Ops::GWs, |r, f| r.cvt2si(f)).vex(X), row(3, 0x2d, "cvtsd2si", Ops::GWd, |r, f| r.cvt2si(f)).vex(X),
+    row(0, 0x2e, "ucomiss", Ops::VWs, |r, f| r.comi(f)).vex(X | LIG), row(1, 0x2e, "ucomisd", Ops::VWd, |r, f| r.comi(f)).vex(X | LIG),
+    row(0, 0x2f, "comiss", Ops::VWs, |r, f| r.comi(f)).vex(X | LIG), row(1, 0x2f, "comisd", Ops::VWd, |r, f| r.comi(f)).vex(X | LIG),
+    row(0, 0x50, "movmskps", Ops::GU, |r, f| r.movmsk(f)).vex(X | Y), row(1, 0x50, "movmskpd", Ops::GU, |r, f| r.movmsk(f)).vex(X | Y),
     row(0, 0x51, "sqrtps", Ops::VW, |r, f| r.arith(f)).vex(X | Y), row(1, 0x51, "sqrtpd", Ops::VW, |r, f| r.arith(f)).vex(X | Y),
     row(2, 0x51, "sqrtss", Ops::VWs, |r, f| r.arith(f)).vex(X | N | LIG), row(3, 0x51, "sqrtsd", Ops::VWd, |r, f| r.arith(f)).vex(X | N | LIG),
     row(0, 0x52, "rsqrtps", Ops::VW, |r, f| r.arith(f)).vex(X | Y), row(2, 0x52, "rsqrtss", Ops::VWs, |r, f| r.arith(f)).vex(X | N | LIG),
@@ -602,10 +618,10 @@ pub(super) static MAP_0F: &[Row] = &[
     row(2, 0x58, "addss", Ops::VWs, |r, f| r.arith(f)).vex(X | N | LIG), row(3, 0x58, "addsd", Ops::VWd, |r, f| r.arith(f)).vex(X | N | LIG),
     row(0, 0x59, "mulps", Ops::VW, |r, f| r.arith(f)).vex(X | Y | N), row(1, 0x59, "mulpd", Ops::VW, |r, f| r.arith(f)).vex(X | Y | N),
     row(2, 0x59, "mulss", Ops::VWs, |r, f| r.arith(f)).vex(X | N | LIG), row(3, 0x59, "mulsd", Ops::VWd, |r, f| r.arith(f)).vex(X | N | LIG),
-    row(0, 0x5a, "cvtps2pd", Ops::VWd, |r, f| r.cvt_floats(f)), row(1, 0x5a, "cvtpd2ps", Ops::VW, |r, f| r.cvt_floats(f)),
-    row(2, 0x5a, "cvtss2sd", Ops::VWs, |r, f| r.cvt_floats(f)), row(3, 0x5a, "cvtsd2ss", Ops::VWd, |r, f| r.cvt_floats(f)),
-    row(0, 0x5b, "cvtdq2ps", Ops::VW, |r, f| r.cvt_dq_ps(f)), row(1, 0x5b, "cvtps2dq", Ops::VW, |r, f| r.cvt_dq_ps(f)),
-    row(2, 0x5b, "cvttps2dq", Ops::VW, |r, f| r.cvt_dq_ps(f)),
+    row(0, 0x5a, "cvtps2pd", Ops::VWd, |r, f| r.cvt_floats(f)).vex(X | Y), row(1, 0x5a, "cvtpd2ps", Ops::VW, |r, f| r.cvt_floats(f)).vex(X | Y),
+    row(2, 0x5a, "cvtss2sd", Ops::VWs, |r, f| r.cvt_floats(f)).vex(X | N | LIG), row(3, 0x5a, "cvtsd2ss", Ops::VWd, |r, f| r.cvt_floats(f)).vex(X | N | LIG),
+    row(0, 0x5b, "cvtdq2ps", Ops::VW, |r, f| r.cvt_dq_ps(f)).vex(X | Y), row(1, 0x5b, "cvtps2dq", Ops::VW, |r, f| r.cvt_dq_ps(f)).vex(X | Y),
+    row(2, 0x5b, "cvttps2dq", Ops::VW, |r, f| r.cvt_dq_ps(f)).vex(X | Y),
     row(0, 0x5c, "subps", Ops::VW, |r, f| r.arith(f)).vex(X | Y | N), row(1, 0x5c, "subpd", Ops::VW, |r, f| r.arith(f)).vex(X | Y | N),
     row(2, 0x5c, "subss", Ops::VWs, |r, f| r.arith(f)).vex(X | N | LIG), row(3, 0x5c, "subsd", Ops::VWd, |r, f| r.arith(f)).vex(X | N | LIG),
     row(0, 0x5d, "minps", Ops::VW, |r, f| r.arith(f)).vex(X | Y | N), row(1, 0x5d, "minpd", Ops::VW, |r, f| r.arith(f)).vex(X | Y | N),
@@ -614,58 +630,58 @@ pub(super) static MAP_0F: &[Row] = &[
     row(2, 0x5e, "divss", Ops::VWs, |r, f| r.arith(f)).vex(X | N | LIG), row(3, 0x5e, "divsd", Ops::VWd, |r, f| r.arith(f)).vex(X | N | LIG),
     row(0, 0x5f, "maxps", Ops::VW, |r, f| r.arith(f)).vex(X | Y | N), row(1, 0x5f, "maxpd", Ops::VW, |r, f| r.arith(f)).vex(X | Y | N),
     row(2, 0x5f, "maxss", Ops::VWs, |r, f| r.arith(f)).vex(X | N | LIG), row(3, 0x5f, "maxsd", Ops::VWd, |r, f| r.arith(f)).vex(X | N | LIG),
-    row(1, 0x60, "punpcklbw", Ops::VW, |r, f| r.packed(f)), row(1, 0x61, "punpcklwd", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0x62, "punpckldq", Ops::VW, |r, f| r.packed(f)), row(1, 0x63, "packsswb", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0x64, "pcmpgtb", Ops::VW, |r, f| r.packed(f)), row(1, 0x65, "pcmpgtw", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0x66, "pcmpgtd", Ops::VW, |r, f| r.packed(f)), row(1, 0x67, "packuswb", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0x68, "punpckhbw", Ops::VW, |r, f| r.packed(f)), row(1, 0x69, "punpckhwd", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0x6a, "punpckhdq", Ops::VW, |r, f| r.packed(f)), row(1, 0x6b, "packssdw", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0x6c, "punpcklqdq", Ops::VW, |r, f| r.packed(f)), row(1, 0x6d, "punpckhqdq", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0x6e, "movd, movq", Ops::VE, |r, f| r.mov_from_general(f)),
+    row(1, 0x60, "punpcklbw", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0x61, "punpcklwd", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0x62, "punpckldq", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0x63, "packsswb", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0x64, "pcmpgtb", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0x65, "pcmpgtw", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0x66, "pcmpgtd", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0x67, "packuswb", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0x68, "punpckhbw", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0x69, "punpckhwd", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0x6a, "punpckhdq", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0x6b, "packssdw", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0x6c, "punpcklqdq", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0x6d, "punpckhqdq", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0x6e, "movd, movq", Ops::VE, |r, f| r.mov_from_general(f)).vex(X),
     row(1, 0x6f, "movdqa", Ops::VW, |r, f| r.mov_whole_in(f)).vex(X | Y), row(2, 0x6f, "movdqu", Ops::VW, |r, f| r.mov_whole_in(f)).vex(X | Y),
-    byte(1, 0x70, "pshufd", Ops::VW, |r, f| r.pshuf(f)), byte(2, 0x70, "pshufhw", Ops::VW, |r, f| r.pshuf(f)),
-    byte(3, 0x70, "pshuflw", Ops::VW, |r, f| r.pshuf(f)),
-    byte(1, 0x71, "psrlw, psraw, psllw by a constant", Ops::U, |r, f| r.shift_by_constant(f)),
-    byte(1, 0x72, "psrld, psrad, pslld by a constant", Ops::U, |r, f| r.shift_by_constant(f)),
-    byte(1, 0x73, "psrlq, psrldq, psllq, pslldq by a constant", Ops::U, |r, f| r.shift_by_constant(f)),
-    row(1, 0x74, "pcmpeqb", Ops::VW, |r, f| r.packed(f)), row(1, 0x75, "pcmpeqw", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0x76, "pcmpeqd", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0x7e, "movd, movq", Ops::EV, |r, f| r.mov_to_general(f)), row(2, 0x7e, "movq", Ops::VWd, |r, f| r.movq_in(f)),
+    byte(1, 0x70, "pshufd", Ops::VW, |r, f| r.pshuf(f)).vex(X), byte(2, 0x70, "pshufhw", Ops::VW, |r, f| r.pshuf(f)).vex(X),
+    byte(3, 0x70, "pshuflw", Ops::VW, |r, f| r.pshuf(f)).vex(X),
+    byte(1, 0x71, "psrlw, psraw, psllw by a constant", Ops::U, |r, f| r.shift_by_constant(f)).vex(X | N),
+    byte(1, 0x72, "psrld, psrad, pslld by a constant", Ops::U, |r, f| r.shift_by_constant(f)).vex(X | N),
+    byte(1, 0x73, "psrlq, psrldq, psllq, pslldq by a constant", Ops::U, |r, f| r.shift_by_constant(f)).vex(X | N),
+    row(1, 0x74, "pcmpeqb", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0x75, "pcmpeqw", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0x76, "pcmpeqd", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0x7e, "movd, movq", Ops::EV, |r, f| r.mov_to_general(f)).vex(X), row(2, 0x7e, "movq", Ops::VWd, |r, f| r.movq_in(f)).vex(X),
     row(1, 0x7f, "movdqa", Ops::WV, |r, f| r.mov_whole_out(f)).vex(X | Y), row(2, 0x7f, "movdqu", Ops::WV, |r, f| r.mov_whole_out(f)).vex(X | Y),
-    own(0, 0xae, "fxsave, fxrstor, ldmxcsr, stmxcsr, the fences, clflush", |r, f| r.group15(f)),
+    own(0, 0xae, "fxsave, fxrstor, ldmxcsr, stmxcsr, the fences, clflush", |r, f| r.group15(f)).vex(X),
     own(1, 0xae, "clflush behind 66h", |r, f| r.group15(f)),
     own(2, 0xae, "group 15 behind F3h", |r, f| r.group15(f)),
     own(3, 0xae, "group 15 behind F2h", |r, f| r.group15(f)),
-    byte(0, 0xc2, "cmpps", Ops::VW, |r, f| r.cmp(f)), byte(1, 0xc2, "cmppd", Ops::VW, |r, f| r.cmp(f)),
-    byte(2, 0xc2, "cmpss", Ops::VWs, |r, f| r.cmp(f)), byte(3, 0xc2, "cmpsd", Ops::VWd, |r, f| r.cmp(f)),
+    byte(0, 0xc2, "cmpps", Ops::VW, |r, f| r.cmp(f)).vex(X | Y | N), byte(1, 0xc2, "cmppd", Ops::VW, |r, f| r.cmp(f)).vex(X | Y | N),
+    byte(2, 0xc2, "cmpss", Ops::VWs, |r, f| r.cmp(f)).vex(X | N | LIG), byte(3, 0xc2, "cmpsd", Ops::VWd, |r, f| r.cmp(f)).vex(X | N | LIG),
     row(0, 0xc3, "movnti", Ops::MG, |r, f| r.movnti(f)),
-    byte(1, 0xc4, "pinsrw", Ops::VEw, |r, f| r.pinsrw(f)), byte(1, 0xc5, "pextrw", Ops::GU, |r, f| r.pextrw(f)),
-    byte(0, 0xc6, "shufps", Ops::VW, |r, f| r.shuf(f)), byte(1, 0xc6, "shufpd", Ops::VW, |r, f| r.shuf(f)),
-    row(1, 0xd1, "psrlw", Ops::VW, |r, f| r.packed(f)), row(1, 0xd2, "psrld", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0xd3, "psrlq", Ops::VW, |r, f| r.packed(f)), row(1, 0xd4, "paddq", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0xd5, "pmullw", Ops::VW, |r, f| r.packed(f)), row(1, 0xd6, "movq", Ops::WVd, |r, f| r.movq_out(f)),
-    row(1, 0xd7, "pmovmskb", Ops::GU, |r, f| r.pmovmskb(f)), row(1, 0xd8, "psubusb", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0xd9, "psubusw", Ops::VW, |r, f| r.packed(f)), row(1, 0xda, "pminub", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0xdb, "pand", Ops::VW, |r, f| r.packed(f)), row(1, 0xdc, "paddusb", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0xdd, "paddusw", Ops::VW, |r, f| r.packed(f)), row(1, 0xde, "pmaxub", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0xdf, "pandn", Ops::VW, |r, f| r.packed(f)), row(1, 0xe0, "pavgb", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0xe1, "psraw", Ops::VW, |r, f| r.packed(f)), row(1, 0xe2, "psrad", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0xe3, "pavgw", Ops::VW, |r, f| r.packed(f)), row(1, 0xe4, "pmulhuw", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0xe5, "pmulhw", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0xe6, "cvttpd2dq", Ops::VW, |r, f| r.cvt_dq_pd(f)), row(2, 0xe6, "cvtdq2pd", Ops::VWd, |r, f| r.cvt_dq_pd(f)),
-    row(3, 0xe6, "cvtpd2dq", Ops::VW, |r, f| r.cvt_dq_pd(f)),
-    row(1, 0xe7, "movntdq", Ops::MV, |r, f| r.mov_past_cache(f)), row(1, 0xe8, "psubsb", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0xe9, "psubsw", Ops::VW, |r, f| r.packed(f)), row(1, 0xea, "pminsw", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0xeb, "por", Ops::VW, |r, f| r.packed(f)), row(1, 0xec, "paddsb", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0xed, "paddsw", Ops::VW, |r, f| r.packed(f)), row(1, 0xee, "pmaxsw", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0xef, "pxor", Ops::VW, |r, f| r.packed(f)), row(1, 0xf1, "psllw", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0xf2, "pslld", Ops::VW, |r, f| r.packed(f)), row(1, 0xf3, "psllq", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0xf4, "pmuludq", Ops::VW, |r, f| r.packed(f)), row(1, 0xf5, "pmaddwd", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0xf6, "psadbw", Ops::VW, |r, f| r.packed(f)), row(1, 0xf7, "maskmovdqu", Ops::VU, |r, f| r.maskmov(f)),
-    row(1, 0xf8, "psubb", Ops::VW, |r, f| r.packed(f)), row(1, 0xf9, "psubw", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0xfa, "psubd", Ops::VW, |r, f| r.packed(f)), row(1, 0xfb, "psubq", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0xfc, "paddb", Ops::VW, |r, f| r.packed(f)), row(1, 0xfd, "paddw", Ops::VW, |r, f| r.packed(f)),
-    row(1, 0xfe, "paddd", Ops::VW, |r, f| r.packed(f)),
+    byte(1, 0xc4, "pinsrw", Ops::VEw, |r, f| r.pinsrw(f)).vex(X | N), byte(1, 0xc5, "pextrw", Ops::GU, |r, f| r.pextrw(f)).vex(X),
+    byte(0, 0xc6, "shufps", Ops::VW, |r, f| r.shuf(f)).vex(X | Y | N), byte(1, 0xc6, "shufpd", Ops::VW, |r, f| r.shuf(f)).vex(X | Y | N),
+    row(1, 0xd1, "psrlw", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0xd2, "psrld", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0xd3, "psrlq", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0xd4, "paddq", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0xd5, "pmullw", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0xd6, "movq", Ops::WVd, |r, f| r.movq_out(f)).vex(X),
+    row(1, 0xd7, "pmovmskb", Ops::GU, |r, f| r.pmovmskb(f)).vex(X), row(1, 0xd8, "psubusb", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0xd9, "psubusw", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0xda, "pminub", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0xdb, "pand", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0xdc, "paddusb", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0xdd, "paddusw", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0xde, "pmaxub", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0xdf, "pandn", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0xe0, "pavgb", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0xe1, "psraw", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0xe2, "psrad", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0xe3, "pavgw", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0xe4, "pmulhuw", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0xe5, "pmulhw", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0xe6, "cvttpd2dq", Ops::VW, |r, f| r.cvt_dq_pd(f)).vex(X | Y), row(2, 0xe6, "cvtdq2pd", Ops::VWd, |r, f| r.cvt_dq_pd(f)).vex(X | Y),
+    row(3, 0xe6, "cvtpd2dq", Ops::VW, |r, f| r.cvt_dq_pd(f)).vex(X | Y),
+    row(1, 0xe7, "movntdq", Ops::MV, |r, f| r.mov_past_cache(f)).vex(X | Y), row(1, 0xe8, "psubsb", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0xe9, "psubsw", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0xea, "pminsw", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0xeb, "por", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0xec, "paddsb", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0xed, "paddsw", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0xee, "pmaxsw", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0xef, "pxor", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0xf1, "psllw", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0xf2, "pslld", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0xf3, "psllq", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0xf4, "pmuludq", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0xf5, "pmaddwd", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0xf6, "psadbw", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0xf7, "maskmovdqu", Ops::VU, |r, f| r.maskmov(f)).vex(X),
+    row(1, 0xf8, "psubb", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0xf9, "psubw", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0xfa, "psubd", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0xfb, "psubq", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0xfc, "paddb", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0xfd, "paddw", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0xfe, "paddd", Ops::VW, |r, f| r.packed(f)).vex(X | N),
 ];
 
 /// The rows, a line each, for `r64m --rows`: the map, the prefix, the opcode, the
@@ -700,62 +716,62 @@ const fn index(rows: &[Row]) -> [u8; 1024] {
 /// and not written: see the head of this file.)
 #[rustfmt::skip]
 pub(super) static MAP_0F38: &[Row] = &[
-    row(1, 0x00, "pshufb", Ops::VW, |r, f| r.pshufb(f)),
-    row(1, 0x01, "phaddw", Ops::VW, |r, f| r.across(f)), row(1, 0x02, "phaddd", Ops::VW, |r, f| r.across(f)),
-    row(1, 0x03, "phaddsw", Ops::VW, |r, f| r.across(f)), row(1, 0x04, "pmaddubsw", Ops::VW, |r, f| r.pmaddubsw(f)),
-    row(1, 0x05, "phsubw", Ops::VW, |r, f| r.across(f)), row(1, 0x06, "phsubd", Ops::VW, |r, f| r.across(f)),
-    row(1, 0x07, "phsubsw", Ops::VW, |r, f| r.across(f)),
-    row(1, 0x08, "psignb", Ops::VW, |r, f| r.psign(f)), row(1, 0x09, "psignw", Ops::VW, |r, f| r.psign(f)),
-    row(1, 0x0a, "psignd", Ops::VW, |r, f| r.psign(f)), row(1, 0x0b, "pmulhrsw", Ops::VW, |r, f| r.pmulhrsw(f)),
-    row(1, 0x1c, "pabsb", Ops::VW, |r, f| r.pabs(f)), row(1, 0x1d, "pabsw", Ops::VW, |r, f| r.pabs(f)),
-    row(1, 0x1e, "pabsd", Ops::VW, |r, f| r.pabs(f)),
+    row(1, 0x00, "pshufb", Ops::VW, |r, f| r.pshufb(f)).vex(X | N),
+    row(1, 0x01, "phaddw", Ops::VW, |r, f| r.across(f)).vex(X | N), row(1, 0x02, "phaddd", Ops::VW, |r, f| r.across(f)).vex(X | N),
+    row(1, 0x03, "phaddsw", Ops::VW, |r, f| r.across(f)).vex(X | N), row(1, 0x04, "pmaddubsw", Ops::VW, |r, f| r.pmaddubsw(f)).vex(X | N),
+    row(1, 0x05, "phsubw", Ops::VW, |r, f| r.across(f)).vex(X | N), row(1, 0x06, "phsubd", Ops::VW, |r, f| r.across(f)).vex(X | N),
+    row(1, 0x07, "phsubsw", Ops::VW, |r, f| r.across(f)).vex(X | N),
+    row(1, 0x08, "psignb", Ops::VW, |r, f| r.psign(f)).vex(X | N), row(1, 0x09, "psignw", Ops::VW, |r, f| r.psign(f)).vex(X | N),
+    row(1, 0x0a, "psignd", Ops::VW, |r, f| r.psign(f)).vex(X | N), row(1, 0x0b, "pmulhrsw", Ops::VW, |r, f| r.pmulhrsw(f)).vex(X | N),
+    row(1, 0x1c, "pabsb", Ops::VW, |r, f| r.pabs(f)).vex(X), row(1, 0x1d, "pabsw", Ops::VW, |r, f| r.pabs(f)).vex(X),
+    row(1, 0x1e, "pabsd", Ops::VW, |r, f| r.pabs(f)).vex(X),
     // SSE4.1 (R105).
     row(1, 0x10, "pblendvb", Ops::VW0, |r, f| r.blendv(f)), row(1, 0x14, "blendvps", Ops::VW0, |r, f| r.blendv(f)),
-    row(1, 0x15, "blendvpd", Ops::VW0, |r, f| r.blendv(f)), row(1, 0x17, "ptest", Ops::VW, |r, f| r.ptest(f)),
-    row(1, 0x20, "pmovsxbw", Ops::VWd, |r, f| r.pmovx(f)), row(1, 0x21, "pmovsxbd", Ops::VWs, |r, f| r.pmovx(f)),
-    row(1, 0x22, "pmovsxbq", Ops::VWw, |r, f| r.pmovx(f)), row(1, 0x23, "pmovsxwd", Ops::VWd, |r, f| r.pmovx(f)),
-    row(1, 0x24, "pmovsxwq", Ops::VWs, |r, f| r.pmovx(f)), row(1, 0x25, "pmovsxdq", Ops::VWd, |r, f| r.pmovx(f)),
-    row(1, 0x28, "pmuldq", Ops::VW, |r, f| r.sse41(f)), row(1, 0x29, "pcmpeqq", Ops::VW, |r, f| r.sse41(f)),
-    row(1, 0x2a, "movntdqa", Ops::VM, |r, f| r.movntdqa(f)), row(1, 0x2b, "packusdw", Ops::VW, |r, f| r.sse41(f)),
-    row(1, 0x30, "pmovzxbw", Ops::VWd, |r, f| r.pmovx(f)), row(1, 0x31, "pmovzxbd", Ops::VWs, |r, f| r.pmovx(f)),
-    row(1, 0x32, "pmovzxbq", Ops::VWw, |r, f| r.pmovx(f)), row(1, 0x33, "pmovzxwd", Ops::VWd, |r, f| r.pmovx(f)),
-    row(1, 0x34, "pmovzxwq", Ops::VWs, |r, f| r.pmovx(f)), row(1, 0x35, "pmovzxdq", Ops::VWd, |r, f| r.pmovx(f)),
-    row(1, 0x38, "pminsb", Ops::VW, |r, f| r.sse41(f)), row(1, 0x39, "pminsd", Ops::VW, |r, f| r.sse41(f)),
-    row(1, 0x3a, "pminuw", Ops::VW, |r, f| r.sse41(f)), row(1, 0x3b, "pminud", Ops::VW, |r, f| r.sse41(f)),
-    row(1, 0x3c, "pmaxsb", Ops::VW, |r, f| r.sse41(f)), row(1, 0x3d, "pmaxsd", Ops::VW, |r, f| r.sse41(f)),
-    row(1, 0x3e, "pmaxuw", Ops::VW, |r, f| r.sse41(f)), row(1, 0x3f, "pmaxud", Ops::VW, |r, f| r.sse41(f)),
-    row(1, 0x40, "pmulld", Ops::VW, |r, f| r.sse41(f)), row(1, 0x41, "phminposuw", Ops::VW, |r, f| r.sse41(f)),
+    row(1, 0x15, "blendvpd", Ops::VW0, |r, f| r.blendv(f)), row(1, 0x17, "ptest", Ops::VW, |r, f| r.ptest(f)).vex(X | Y),
+    row(1, 0x20, "pmovsxbw", Ops::VWd, |r, f| r.pmovx(f)).vex(X), row(1, 0x21, "pmovsxbd", Ops::VWs, |r, f| r.pmovx(f)).vex(X),
+    row(1, 0x22, "pmovsxbq", Ops::VWw, |r, f| r.pmovx(f)).vex(X), row(1, 0x23, "pmovsxwd", Ops::VWd, |r, f| r.pmovx(f)).vex(X),
+    row(1, 0x24, "pmovsxwq", Ops::VWs, |r, f| r.pmovx(f)).vex(X), row(1, 0x25, "pmovsxdq", Ops::VWd, |r, f| r.pmovx(f)).vex(X),
+    row(1, 0x28, "pmuldq", Ops::VW, |r, f| r.sse41(f)).vex(X | N), row(1, 0x29, "pcmpeqq", Ops::VW, |r, f| r.sse41(f)).vex(X | N),
+    row(1, 0x2a, "movntdqa", Ops::VM, |r, f| r.movntdqa(f)).vex(X), row(1, 0x2b, "packusdw", Ops::VW, |r, f| r.sse41(f)).vex(X | N),
+    row(1, 0x30, "pmovzxbw", Ops::VWd, |r, f| r.pmovx(f)).vex(X), row(1, 0x31, "pmovzxbd", Ops::VWs, |r, f| r.pmovx(f)).vex(X),
+    row(1, 0x32, "pmovzxbq", Ops::VWw, |r, f| r.pmovx(f)).vex(X), row(1, 0x33, "pmovzxwd", Ops::VWd, |r, f| r.pmovx(f)).vex(X),
+    row(1, 0x34, "pmovzxwq", Ops::VWs, |r, f| r.pmovx(f)).vex(X), row(1, 0x35, "pmovzxdq", Ops::VWd, |r, f| r.pmovx(f)).vex(X),
+    row(1, 0x38, "pminsb", Ops::VW, |r, f| r.sse41(f)).vex(X | N), row(1, 0x39, "pminsd", Ops::VW, |r, f| r.sse41(f)).vex(X | N),
+    row(1, 0x3a, "pminuw", Ops::VW, |r, f| r.sse41(f)).vex(X | N), row(1, 0x3b, "pminud", Ops::VW, |r, f| r.sse41(f)).vex(X | N),
+    row(1, 0x3c, "pmaxsb", Ops::VW, |r, f| r.sse41(f)).vex(X | N), row(1, 0x3d, "pmaxsd", Ops::VW, |r, f| r.sse41(f)).vex(X | N),
+    row(1, 0x3e, "pmaxuw", Ops::VW, |r, f| r.sse41(f)).vex(X | N), row(1, 0x3f, "pmaxud", Ops::VW, |r, f| r.sse41(f)).vex(X | N),
+    row(1, 0x40, "pmulld", Ops::VW, |r, f| r.sse41(f)).vex(X | N), row(1, 0x41, "phminposuw", Ops::VW, |r, f| r.sse41(f)).vex(X),
     // SSE4.2's sum of bytes (R107). (Without F2h these two opcodes are MOVBE, which
     // an Ivy Bridge has not.)
     row(3, 0xf0, "crc32 of a byte", Ops::GE, |r, f| r.crc32(f)), row(3, 0xf1, "crc32", Ops::GE, |r, f| r.crc32(f)),
     // AES-NI (R109).
-    row(1, 0xdb, "aesimc", Ops::VW, |r, f| r.aes(f)), row(1, 0xdc, "aesenc", Ops::VW, |r, f| r.aes(f)),
-    row(1, 0xdd, "aesenclast", Ops::VW, |r, f| r.aes(f)), row(1, 0xde, "aesdec", Ops::VW, |r, f| r.aes(f)),
-    row(1, 0xdf, "aesdeclast", Ops::VW, |r, f| r.aes(f)),
+    row(1, 0xdb, "aesimc", Ops::VW, |r, f| r.aes(f)).vex(X), row(1, 0xdc, "aesenc", Ops::VW, |r, f| r.aes(f)).vex(X | N),
+    row(1, 0xdd, "aesenclast", Ops::VW, |r, f| r.aes(f)).vex(X | N), row(1, 0xde, "aesdec", Ops::VW, |r, f| r.aes(f)).vex(X | N),
+    row(1, 0xdf, "aesdeclast", Ops::VW, |r, f| r.aes(f)).vex(X | N),
     // SSE4.2's packed integer (R106).
-    row(1, 0x37, "pcmpgtq", Ops::VW, |r, f| r.sse41(f)),
+    row(1, 0x37, "pcmpgtq", Ops::VW, |r, f| r.sse41(f)).vex(X | N),
 ];
 
 /// The map behind 0F 3Ah: every instruction of it has a byte after its operands.
 #[rustfmt::skip]
 pub(super) static MAP_0F3A: &[Row] = &[
-    byte(1, 0x0f, "palignr", Ops::VW, |r, f| r.palignr(f)),
+    byte(1, 0x0f, "palignr", Ops::VW, |r, f| r.palignr(f)).vex(X | N),
     // SSE4.1 (R105).
-    byte(1, 0x08, "roundps", Ops::VW, |r, f| r.round(f)), byte(1, 0x09, "roundpd", Ops::VW, |r, f| r.round(f)),
-    byte(1, 0x0a, "roundss", Ops::VWs, |r, f| r.round(f)), byte(1, 0x0b, "roundsd", Ops::VWd, |r, f| r.round(f)),
-    byte(1, 0x0c, "blendps", Ops::VW, |r, f| r.blend(f)), byte(1, 0x0d, "blendpd", Ops::VW, |r, f| r.blend(f)),
-    byte(1, 0x0e, "pblendw", Ops::VW, |r, f| r.blend(f)),
-    byte(1, 0x14, "pextrb", Ops::EV, |r, f| r.pextr(f)), byte(1, 0x15, "pextrw", Ops::EV, |r, f| r.pextr(f)),
-    byte(1, 0x16, "pextrd, pextrq", Ops::EV, |r, f| r.pextr(f)), byte(1, 0x17, "extractps", Ops::EV, |r, f| r.pextr(f)),
-    byte(1, 0x20, "pinsrb", Ops::VE, |r, f| r.pinsr(f)), byte(1, 0x21, "insertps", Ops::VWs, |r, f| r.insertps(f)),
-    byte(1, 0x22, "pinsrd, pinsrq", Ops::VE, |r, f| r.pinsr(f)),
-    byte(1, 0x40, "dpps", Ops::VW, |r, f| r.dot(f)), byte(1, 0x41, "dppd", Ops::VW, |r, f| r.dot(f)),
-    byte(1, 0x42, "mpsadbw", Ops::VW, |r, f| r.mpsadbw(f)),
+    byte(1, 0x08, "roundps", Ops::VW, |r, f| r.round(f)).vex(X | Y), byte(1, 0x09, "roundpd", Ops::VW, |r, f| r.round(f)).vex(X | Y),
+    byte(1, 0x0a, "roundss", Ops::VWs, |r, f| r.round(f)).vex(X | N | LIG), byte(1, 0x0b, "roundsd", Ops::VWd, |r, f| r.round(f)).vex(X | N | LIG),
+    byte(1, 0x0c, "blendps", Ops::VW, |r, f| r.blend(f)).vex(X | Y | N), byte(1, 0x0d, "blendpd", Ops::VW, |r, f| r.blend(f)).vex(X | Y | N),
+    byte(1, 0x0e, "pblendw", Ops::VW, |r, f| r.blend(f)).vex(X | N),
+    byte(1, 0x14, "pextrb", Ops::EV, |r, f| r.pextr(f)).vex(X), byte(1, 0x15, "pextrw", Ops::EV, |r, f| r.pextr(f)).vex(X),
+    byte(1, 0x16, "pextrd, pextrq", Ops::EV, |r, f| r.pextr(f)).vex(X), byte(1, 0x17, "extractps", Ops::EV, |r, f| r.pextr(f)).vex(X),
+    byte(1, 0x20, "pinsrb", Ops::VE, |r, f| r.pinsr(f)).vex(X | N), byte(1, 0x21, "insertps", Ops::VWs, |r, f| r.insertps(f)).vex(X | N),
+    byte(1, 0x22, "pinsrd, pinsrq", Ops::VE, |r, f| r.pinsr(f)).vex(X | N),
+    byte(1, 0x40, "dpps", Ops::VW, |r, f| r.dot(f)).vex(X | Y | N), byte(1, 0x41, "dppd", Ops::VW, |r, f| r.dot(f)).vex(X | N),
+    byte(1, 0x42, "mpsadbw", Ops::VW, |r, f| r.mpsadbw(f)).vex(X | N),
     // PCLMULQDQ and AES-NI's last (R109).
-    byte(1, 0x44, "pclmulqdq", Ops::VW, |r, f| r.pclmulqdq(f)), byte(1, 0xdf, "aeskeygenassist", Ops::VW, |r, f| r.aeskeygenassist(f)),
+    byte(1, 0x44, "pclmulqdq", Ops::VW, |r, f| r.pclmulqdq(f)).vex(X | N), byte(1, 0xdf, "aeskeygenassist", Ops::VW, |r, f| r.aeskeygenassist(f)).vex(X),
     // SSE4.2's comparisons of strings (R107).
-    byte(1, 0x60, "pcmpestrm", Ops::Str, |r, f| r.pcmpstr(f)), byte(1, 0x61, "pcmpestri", Ops::Str, |r, f| r.pcmpstr(f)),
-    byte(1, 0x62, "pcmpistrm", Ops::Str, |r, f| r.pcmpstr(f)), byte(1, 0x63, "pcmpistri", Ops::Str, |r, f| r.pcmpstr(f)),
+    byte(1, 0x60, "pcmpestrm", Ops::Str, |r, f| r.pcmpstr(f)).vex(X), byte(1, 0x61, "pcmpestri", Ops::Str, |r, f| r.pcmpstr(f)).vex(X),
+    byte(1, 0x62, "pcmpistrm", Ops::Str, |r, f| r.pcmpstr(f)).vex(X), byte(1, 0x63, "pcmpistri", Ops::Str, |r, f| r.pcmpstr(f)).vex(X),
 ];
 
 /// The maps, each with the bytes it is behind as `r64m --rows` writes them.
@@ -895,16 +911,27 @@ impl Run<'_> {
             (false, enc) if enc & X != 0 => 1,
             (true, enc) if enc & Y != 0 => 2,
             (true, enc) if enc & X != 0 && enc & LIG != 0 => 1,
+            // A length the row has not: no instruction. (Seen on hal for the four
+            // conversions of a scalar to a general register, which the manual says
+            // do not look at the length: an Ivy Bridge refuses them with L set,
+            // R111. For the other rows it is the manual's word.)
+            (true, enc) if enc & X != 0 => return Err(Stop::Undefined),
             _ => return Err(self.not_written()),
         };
+        match row.after {
+            After::Modrm => self.modrm(0)?,
+            After::ModrmByte => self.modrm(1)?,
+            After::Own => {}
+        }
         // A register in vvvv that the instruction does not use: no instruction. (The
         // field is written upside down, and is to be 1111b: register 0. hal refused
         // sixteen cases that had it otherwise, R110.)
-        if row.enc & N == 0 && vvvv != 0 {
+        let named = row.enc & N != 0 || (row.enc & NR != 0 && self.md == 3);
+        if !named && vvvv != 0 {
             return Err(Stop::Undefined);
         }
-        let f = Form { pp, op, lanes, w, v: (row.enc & N != 0).then_some(vvvv), vex: true };
-        self.run_row(row, &f)
+        let f = Form { pp, op, lanes, w, v: named.then_some(vvvv), vex: true };
+        (row.run)(self, &f)
     }
 
     fn run_row(&mut self, row: &Row, f: &Form) -> R<()> {
@@ -1156,12 +1183,11 @@ impl Run<'_> {
         if self.md != 3 {
             return Err(self.not_written());
         }
-        let [lo, hi] = self.lane(self.rm, 0);
-        let signs = if f.pp == 1 {
-            lo >> 63 | hi >> 63 << 1
-        } else {
-            lo >> 31 & 1 | lo >> 63 << 1 | (hi >> 31 & 1) << 2 | hi >> 63 << 3
-        };
+        let mut signs = 0;
+        for k in 0..f.lanes {
+            let [lo, hi] = self.lane(self.rm, k);
+            signs |= if f.pp == 1 { (lo >> 63 | hi >> 63 << 1) << (2 * k) } else { (lo >> 31 & 1 | lo >> 63 << 1 | (hi >> 31 & 1) << 2 | hi >> 63 << 3) << (4 * k) };
+        }
         self.sr(self.reg, 32, signs);
         Ok(())
     }
@@ -1202,6 +1228,18 @@ impl Run<'_> {
 
     /// Between single and double.
     fn cvt_floats(&mut self, f: &Form) -> R<()> {
+        if f.lanes == 2 {
+            // At 256 bits: four singles of 128 bits to four doubles; four doubles
+            // of 256 bits to four singles, which fill an XMM register.
+            if f.pp == 0 {
+                let s = self.second(0)?;
+                self.put(f, self.reg, [[cvt_sd(s[0]), cvt_sd(s[0] >> 32)], [cvt_sd(s[1]), cvt_sd(s[1] >> 32)]]);
+            } else {
+                let s = self.whole_second(f)?;
+                self.put128(f, self.reg, [cvt_ds(s[0][0]) | cvt_ds(s[0][1]) << 32, cvt_ds(s[1][0]) | cvt_ds(s[1][1]) << 32]);
+            }
+            return Ok(());
+        }
         let a = self.first(f, self.reg, 0);
         let v = match f.pp {
             0 => {
@@ -1275,6 +1313,19 @@ impl Run<'_> {
 
     /// Two integers to doubles, and two doubles to integers.
     fn cvt_dq_pd(&mut self, f: &Form) -> R<()> {
+        if f.lanes == 2 {
+            // At 256 bits: four integers of 128 bits to four doubles; four doubles
+            // of 256 bits to four integers, which fill an XMM register.
+            if f.pp == 2 {
+                let s = self.second(0)?;
+                self.put(f, self.reg, [[i32_double(s[0]), i32_double(s[0] >> 32)], [i32_double(s[1]), i32_double(s[1] >> 32)]]);
+            } else {
+                let s = self.whole_second(f)?;
+                let one = |run: &Self, d: u64| run.to_i32(fd(d), f.pp == 1);
+                self.put128(f, self.reg, [one(self, s[0][0]) | one(self, s[0][1]) << 32, one(self, s[1][0]) | one(self, s[1][1]) << 32]);
+            }
+            return Ok(());
+        }
         let v = if f.pp == 2 {
             let s = self.second64()?;
             [i32_double(s), i32_double(s >> 32)]
@@ -1293,17 +1344,17 @@ impl Run<'_> {
         match f.pp {
             2 => {
                 let (x, y) = (self.first(f, self.reg, 0), self.second32()?);
-                let pred = self.fb()?;
+                let pred = self.fb()? & if f.vex { 31 } else { 7 };
                 self.put128(f, self.reg, [x[0] & !LOW32 | single(pred, x[0], y), x[1]]);
             }
             3 => {
                 let (x, y) = (self.first(f, self.reg, 0), self.second64()?);
-                let pred = self.fb()?;
+                let pred = self.fb()? & if f.vex { 31 } else { 7 };
                 self.put128(f, self.reg, [double(pred, x[0], y), x[1]]);
             }
             pp => {
                 let y = self.whole_second(f)?;
-                let pred = self.fb()?;
+                let pred = self.fb()? & if f.vex { 31 } else { 7 };
                 let mut v = [[0; 2]; 2];
                 for k in 0..f.lanes {
                     let x = self.first(f, self.reg, k);
@@ -1329,7 +1380,10 @@ impl Run<'_> {
         let mut v = [[0; 2]; 2];
         for k in 0..f.lanes {
             let x = self.first(f, self.reg, k);
-            v[k] = if f.pp == 1 { [x[(imm & 1) as usize], y[k][(imm >> 1 & 1) as usize]] } else { pick4(x, y[k], imm) };
+            // SHUFPD's byte has two bits for each lane; SHUFPS's eight are every
+            // lane's.
+            let two = imm >> (2 * k);
+            v[k] = if f.pp == 1 { [x[(two & 1) as usize], y[k][(two >> 1 & 1) as usize]] } else { pick4(x, y[k], imm) };
         }
         self.put(f, self.reg, v);
         Ok(())
@@ -1612,9 +1666,15 @@ impl Run<'_> {
     /// MOVSLDUP and MOVSHDUP: the second source's even singles, or its odd ones,
     /// each twice. MOVDDUP: its low double twice.
     fn movdup(&mut self, f: &Form) -> R<()> {
-        if f.pp == 3 {
+        if f.pp == 3 && f.lanes == 1 {
             let low = self.second64()?;
             self.put128(f, self.reg, [low, low]);
+            return Ok(());
+        }
+        if f.pp == 3 {
+            // At 256 bits: each lane's low double twice.
+            let v = self.whole_second(f)?.map(|lane| [lane[0], lane[0]]);
+            self.put(f, self.reg, v);
             return Ok(());
         }
         let mut v = self.whole_second(f)?;
@@ -1741,7 +1801,8 @@ impl Run<'_> {
         let mut v = [[0; 2]; 2];
         for k in 0..f.lanes {
             let (x, y) = (elements(self.first(f, self.reg, k), w), elements(b[k], w));
-            let picked: Vec<i64> = (0..x.len()).map(|i| if byte >> i & 1 != 0 { y[i] } else { x[i] }).collect();
+            // The byte's bits go on from one lane's elements to the next's.
+            let picked: Vec<i64> = (0..x.len()).map(|i| if byte >> (k * x.len() + i) & 1 != 0 { y[i] } else { x[i] }).collect();
             v[k] = lane_from(&picked, w);
         }
         self.put(f, self.reg, v);

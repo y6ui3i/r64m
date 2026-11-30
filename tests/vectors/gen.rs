@@ -143,14 +143,20 @@ impl Code {
 
     /// The row's instruction behind a VEX prefix: of three bytes if `three`, else of
     /// two; `long` for 256 bits; `v` the register in vvvv, if the row names one.
-    fn row_vex(&mut self, three: bool, long: bool, v: Option<u8>, modrm: &[u8], byte: Option<u8>) {
+    /// `wide` is VEX.W, which only the prefix of three bytes has.
+    fn row_vex(&mut self, three: bool, long: bool, wide: bool, v: Option<u8>, modrm: &[u8], byte: Option<u8>) {
         let row = self.row.clone();
         // The register is written upside down; none is 1111b, which is register 0
         // upside down.
-        let last = (!v.unwrap_or(0) & 15) << 3 | (long as u8) << 2 | row.pp;
-        if three || row.map != "0f" {
+        let last = (wide as u8) << 7 | (!v.unwrap_or(0) & 15) << 3 | (long as u8) << 2 | row.pp;
+        if three || wide || row.map != "0f" {
             // R, X and B not set (written upside down: ones), and the map's number.
-            self.bytes.extend([0xc4, 0xe0 | (row.map.len() / 2) as u8, last]);
+            let map = match row.map.as_str() {
+                "0f" => 1,
+                "0f38" => 2,
+                _ => 3,
+            };
+            self.bytes.extend([0xc4, 0xe0 | map, last]);
         } else {
             self.bytes.extend([0xc5, 0x80 | last]);
         }
@@ -354,12 +360,22 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
     const Y: u8 = 4;
     const N: u8 = 8;
     const LIG: u8 = 16;
+    const NR: u8 = 32;
     if row.enc & X != 0 {
+        // The rows whose general operand is 64 bits wide with W: tried with it and
+        // without. The comparisons of strings too, to see what W is to them there.
+        let takes_w = strings || matches!((row.map.as_str(), row.op), ("0f", 0x2a | 0x2c | 0x2d | 0x6e | 0x7e) | ("0f3a", 0x16 | 0x22));
         for trial in (0..TRIALS - 2).step_by(2) {
             let (a, first, b) = (trial * SLOT, trial * SLOT + 32, trial * SLOT + 64);
-            let byte = Some(random.next() as u8);
-            let v = (row.enc & N != 0).then_some(3);
+            // The general operand's word: the first of the first source's.
+            let g = first;
+            let any = random.next();
+            let byte = Some(if trial % 3 == 2 { (any % 40) as u8 } else { any as u8 });
+            // The register in vvvv: for a row that names its first source there,
+            // always or only between registers.
+            let named = |between_registers: bool| (row.enc & N != 0 || (row.enc & NR != 0 && between_registers)).then_some(3);
             let three = trial % 4 == 2;
+            let wide = takes_w && trial % 8 >= 4;
             for long in [false, true] {
                 // The longer form where the row has it; and for a scalar row, which
                 // does not look at the length, with the length's bit set too.
@@ -371,25 +387,93 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
                         c.load_long(0, a);
                         c.load_long(1, b);
                         c.load_long(3, first);
-                        c.row_vex(three, long, v, &regs(0, 1), byte);
+                        c.row_vex(three, long, wide, named(true), &regs(0, 1), byte);
                         c.load_long(0, a);
-                        c.row_vex(three, long, v, &mem(0, b), byte);
+                        c.row_vex(three, long, wide, named(false), &mem(0, b), byte);
                     }
-                    "WV" => {
+                    "VM" | "VMd" => {
+                        c.load_long(0, a);
+                        c.load_long(3, first);
+                        c.row_vex(three, long, wide, named(false), &mem(0, b), byte);
+                    }
+                    "WV" | "WVs" | "WVd" => {
                         c.load_long(0, a);
                         c.load_long(1, b);
-                        c.row_vex(three, long, v, &regs(0, 1), byte);
-                        c.row_vex(three, long, v, &mem(0, b), byte);
+                        c.load_long(3, first);
+                        c.row_vex(three, long, wide, named(true), &regs(0, 1), byte);
+                        c.row_vex(three, long, wide, named(false), &mem(0, b), byte);
                         c.load_long(2, b);
                     }
+                    "MV" | "MVd" => {
+                        c.load_long(0, a);
+                        c.row_vex(three, long, wide, named(false), &mem(0, b), byte);
+                        c.load_long(2, b);
+                    }
+                    "VE" | "VEw" => {
+                        c.load_long(0, a);
+                        c.load_long(3, first);
+                        c.load_general(0, g);
+                        c.row_vex(three, long, wide, named(true), &regs(0, 0), byte);
+                        c.load_long(0, a);
+                        c.row_vex(three, long, wide, named(false), &mem(0, g), byte);
+                    }
+                    "EV" => {
+                        c.load_long(0, a);
+                        c.load_general(0, g);
+                        c.row_vex(three, long, wide, named(true), &regs(0, 0), byte);
+                        c.row_vex(three, long, wide, named(false), &mem(0, b), byte);
+                        c.load_general(1, b);
+                    }
+                    "GWs" | "GWd" => {
+                        c.load_long(1, b);
+                        c.load_general(0, g);
+                        c.row_vex(three, long, wide, named(true), &regs(0, 1), byte);
+                        c.row_vex(three, long, wide, named(false), &mem(0, b), byte);
+                    }
+                    "GU" => {
+                        c.load_long(1, b);
+                        c.load_general(0, g);
+                        c.row_vex(three, long, wide, named(true), &regs(0, 1), byte);
+                    }
+                    "VU" => {
+                        c.bytes.extend([0x48, 0x8d]);
+                        c.bytes.extend(mem(7, b));
+                        c.load_long(0, a);
+                        c.load_long(1, b);
+                        c.row_vex(three, long, wide, named(true), &regs(0, 1), byte);
+                        c.load_long(2, b);
+                    }
+                    "U" => {
+                        // The result goes to the register in vvvv.
+                        let kinds: &[u8] = if row.op == 0x73 { &[2, 3, 6, 7] } else { &[2, 4, 6] };
+                        let count = if trial % 4 == 0 { byte.map(|n| n % 70) } else { byte };
+                        for &kind in kinds {
+                            c.load_long(1, b);
+                            c.load_long(3, first);
+                            c.row_vex(three, long, wide, named(true), &regs(kind, 1), count);
+                        }
+                    }
+                    "Str" => {
+                        c.load_general(0, g);
+                        c.load_general(2, g + 8);
+                        c.load_long(0, first);
+                        c.load_long(2, a);
+                        c.load_long(1, b);
+                        c.row_vex(three, long, wide, named(true), &regs(2, 1), Some(any as u8));
+                        c.row_vex(three, long, wide, named(false), &mem(2, b), Some(any as u8));
+                    }
+                    // Group 15 behind VEX is in the cases that are not made from rows.
+                    "Own" => {}
                     other => panic!("{}: no VEX case is written for the operands {other}", row.name),
                 }
             }
             // And the legacy form on registers whose upper halves are not zero: it
-            // leaves them.
-            c.load_long(0, a);
-            c.load_long(1, b);
-            c.row(false, &regs(0, 1), byte);
+            // leaves them. (Where the form is of two XMM registers.)
+            if matches!(row.ops.as_str(), "VW" | "VWs" | "VWd" | "VWw" | "WV" | "WVs" | "WVd") {
+                c.load_long(0, a);
+                c.load_long(1, b);
+                c.row(false, &regs(0, 1), byte);
+            }
         }
     }
     // mov eax, 60; xor edi, edi; syscall
@@ -534,9 +618,33 @@ fn fisttp() -> Vec<u8> {
     file(data, code)
 }
 
+/// LDMXCSR and STMXCSR, and the same behind VEX: MXCSR loaded with each rounding
+/// and with the two bits that change what a denormal is, and stored again.
+fn mxcsr() -> Vec<u8> {
+    let values: [u32; 6] = [0x1f80, 0x3f80, 0x5f80, 0x7f80, 0x9fc0, 0x1f80];
+    let mut data = Vec::new();
+    let mut code = begun();
+    for (i, value) in values.into_iter().enumerate() {
+        data.extend(value.to_le_bytes());
+        data.extend([0x5a; 28]);
+        let (from, to) = (32 * i, 32 * i + 16);
+        for vex in [false, true] {
+            for field in [2u8, 3] {
+                // ldmxcsr [from]; stmxcsr [to]
+                code.extend(if vex { &[0xc5, 0xf8, 0xae][..] } else { &[0x0f, 0xae][..] });
+                code.extend(mem(field, if field == 2 { from } else { to }));
+            }
+            general(&mut code, 0, to);
+        }
+    }
+    code.extend(ENDED);
+    file(data, code)
+}
+
 /// The cases that are not made from rows.
 pub fn others() -> Vec<Other> {
     vec![
+        Other { name: "v_mxcsr", what: "ldmxcsr, stmxcsr, and the same behind VEX", program: mxcsr() },
         Other { name: "v_cmpxchg16b", what: "cmpxchg16b", program: exchange(true) },
         Other { name: "v_cmpxchg8b", what: "cmpxchg8b", program: exchange(false) },
         Other { name: "v_fisttp", what: "fisttp", program: fisttp() },
