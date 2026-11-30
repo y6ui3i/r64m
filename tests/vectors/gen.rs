@@ -89,6 +89,35 @@ const NOTABLE: [u64; 20] = [
     0x3fe0_0000_0000_0000, // 0.5, which rounding to an integer shows
 ];
 
+/// The width of the floats a row works on, 32 or 64 bits, if its result or MXCSR's
+/// flags depend on them as numbers (R116); nothing for a row that moves bits about.
+fn floats(row: &Row) -> Option<u32> {
+    let by_prefix = if row.pp == 0 || row.pp == 2 { 32 } else { 64 };
+    match (row.map.as_str(), row.op) {
+        ("0f", 0x51 | 0x58 | 0x59 | 0x5a | 0x5c..=0x5f | 0x2c..=0x2f | 0xc2) => Some(by_prefix),
+        // Whole numbers to floats: any bits will do.
+        ("0f", 0x2a) => None,
+        ("0f", 0x5b) if row.pp != 0 => Some(32),
+        ("0f", 0xe6) if row.pp != 2 => Some(64),
+        // HADDPS, HSUBPS and ADDSUBPS are behind F2h.
+        ("0f", 0x7c | 0x7d | 0xd0) => Some(if row.pp == 3 { 32 } else { 64 }),
+        ("0f3a", 0x08 | 0x0a | 0x40 | 0x1d) => Some(32),
+        ("0f3a", 0x09 | 0x0b | 0x41) => Some(64),
+        _ => None,
+    }
+}
+
+/// Does the row raise MXCSR's flags, so that its case sets MXCSR anew before each
+/// trial? The rows of `floats`, and those from whole numbers and from 16 bits.
+fn raises(row: &Row) -> bool {
+    floats(row).is_some() || matches!((row.map.as_str(), row.op), ("0f", 0x2a | 0x5b | 0xe6) | ("0f38", 0x13))
+}
+
+/// The values MXCSR is given, in turn, before a trial of a row that `raises`: as a
+/// new program has it most often; each other rounding; denormals as zeros;
+/// results flushed to zero; both.
+const MXCSRS: [u32; 8] = [0x1f80, 0x1f80, 0x3f80, 0x5f80, 0x7f80, 0x1fc0, 0x9f80, 0xbfc0];
+
 /// xorshift64: the same numbers for the same seed, everywhere.
 struct Random(u64);
 
@@ -104,6 +133,37 @@ impl Random {
     fn word(&mut self) -> u64 {
         if self.next() % 3 == 0 { NOTABLE[(self.next() % NOTABLE.len() as u64) as usize] } else { self.next() }
     }
+
+    /// A float of `bits` bits (32 or 64) of some kind: a zero, a denormal, the
+    /// smallest and the largest numbers, infinity, a quiet and a signalling
+    /// not-number, a number about one, a small whole number and a half, any bits.
+    fn float(&mut self, bits: u32) -> u64 {
+        let (r, s) = (self.next(), self.next());
+        let fraction = if bits == 32 { 23 } else { 52 };
+        let top = (1u64 << (bits - 1 - fraction)) - 1;
+        let mask = (1u64 << fraction) - 1;
+        let any = s & mask;
+        let sign = (r >> 60 & 1) << (bits - 1);
+        sign | match r % 14 {
+            0 => 0,
+            1 => any.max(1),
+            2 => 1 << fraction | any & 1,
+            3 => (top - 1) << fraction | any,
+            4 => top << fraction,
+            5 => top << fraction | 1 << (fraction - 1) | any,
+            6 => top << fraction | (any & (mask >> 1)).max(1),
+            7 | 8 => (top / 2 + (s >> 56) % 5 - 2) << fraction | any,
+            // A whole number of a few bits, or that and a half.
+            9 | 10 => (top / 2 + 1 + (s >> 56) % 30) << fraction | (any >> (fraction - 6)) << (fraction - 6),
+            11 => (2 + (s >> 56) % 40) << fraction | any,
+            _ => s & if bits == 32 { 0xffff_ffff } else { !0 },
+        }
+    }
+
+    /// A word of such floats: two of 32 bits, or one of 64.
+    fn floats(&mut self, bits: u32) -> u64 {
+        if bits == 32 { self.float(32) | self.float(32) << 32 } else { self.float(64) }
+    }
 }
 
 /// The program's code as it is written, with the encodings the cases use: the
@@ -112,6 +172,11 @@ impl Random {
 struct Code {
     bytes: Vec<u8>,
     row: Row,
+    /// For a row that raises MXCSR's flags: where in the data the values are that
+    /// MXCSR is given before each of the row's instructions, and which trial this
+    /// is (it chooses among them).
+    mxcsr: Option<usize>,
+    trial: usize,
 }
 
 impl Code {
@@ -136,7 +201,18 @@ impl Code {
     }
 
     /// The row's instruction, its register field `reg` and its r/m as given.
+    /// LDMXCSR of this trial's value, for a row that raises flags: MXCSR as it is to
+    /// be, with no flag up, before the row's instruction.
+    fn anew(&mut self) {
+        if let Some(at) = self.mxcsr {
+            self.bytes.extend([0x0f, 0xae]);
+            let slot = at + 4 * (self.trial % MXCSRS.len());
+            self.bytes.extend(mem(2, slot));
+        }
+    }
+
     fn row(&mut self, wide: bool, modrm: &[u8], byte: Option<u8>) {
+        self.anew();
         let row = self.row.clone();
         self.put(row.pp, wide, &row.map, row.op, modrm, if row.byte { byte } else { None });
     }
@@ -145,6 +221,7 @@ impl Code {
     /// two; `long` for 256 bits; `v` the register in vvvv, if the row names one.
     /// `wide` is VEX.W, which only the prefix of three bytes has.
     fn row_vex(&mut self, three: bool, long: bool, wide: bool, v: Option<u8>, modrm: &[u8], byte: Option<u8>) {
+        self.anew();
         let row = self.row.clone();
         // The register is written upside down; none is 1111b, which is register 0
         // upside down.
@@ -203,11 +280,18 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
     }
     let mut random = Random(0x9e37_79b9_7f4a_7c15 ^ (row.pp as u64) << 8 ^ row.op as u64 ^ (row.map.len() as u64) << 16);
     let strings = row.ops == "Str";
+    let (floats, raises) = (floats(row), raises(row));
     let trials = if strings { TRIALS_OF_STRINGS } else { TRIALS };
     let mut data = Vec::with_capacity(trials * SLOT);
     for trial in 0..trials {
         for word in 0..SLOT / 8 {
-            let mut w = random.word();
+            let mut w = match floats {
+                // The operands of a row of floats are floats of its width, of every
+                // kind; the last two words of a slot (a general register's, and a
+                // mask's) as for any row.
+                Some(bits) if word < 4 => random.floats(bits),
+                _ => random.word(),
+            };
             if strings {
                 // Strings of a few values, so that elements are equal and ranges are
                 // met, with zeros now and then; lengths about the strings' ends.
@@ -223,13 +307,20 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
             }
             // A count for a shift, a small number, a quarter of the time: the second
             // operand's low word and the general register's.
-            if trial % 4 == 3 && (word == 2 || word == 4) {
+            if trial % 4 == 3 && (word == 4 || (word == 2 && floats.is_none())) {
                 w = random.next() % 70;
             }
             data.extend(w.to_le_bytes());
         }
     }
-    let mut c = Code { bytes: Vec::new(), row: row.clone() };
+    // After the slots, for a row that raises flags: the values MXCSR is given.
+    let mxcsrs = data.len();
+    if raises {
+        for m in MXCSRS {
+            data.extend(m.to_le_bytes());
+        }
+    }
+    let mut c = Code { bytes: Vec::new(), row: row.clone(), mxcsr: raises.then_some(mxcsrs), trial: 0 };
     // mov rsp, TOP - 100h; mov esi, DATA
     c.bytes.extend([0x48, 0xc7, 0xc4]);
     c.bytes.extend(((TOP - 0x100) as u32).to_le_bytes());
@@ -237,6 +328,7 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
     c.bytes.extend((DATA as u32).to_le_bytes());
     // The legacy forms, for a row that has one.
     for trial in 0..if row.enc & 1 != 0 { trials } else { 0 } {
+        c.trial = trial;
         let (a, b, g) = (trial * SLOT, trial * SLOT + 16, trial * SLOT + 32);
         // The byte after the operands: any, and every third time a small one, where a
         // count of bytes or a predicate has its edges.
@@ -370,6 +462,8 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
         // without. The comparisons of strings too, to see what W is to them there.
         let takes_w = strings || matches!((row.map.as_str(), row.op), ("0f", 0x2a | 0x2c | 0x2d | 0x6e | 0x7e) | ("0f3a", 0x16 | 0x22));
         for trial in (0..TRIALS - 2).step_by(2) {
+            // (Every other trial: so half as often, that MXCSR's values all come up.)
+            c.trial = trial / 2;
             let (a, first, b) = (trial * SLOT, trial * SLOT + 32, trial * SLOT + 64);
             // The general operand's word: the first of the first source's.
             let g = first;

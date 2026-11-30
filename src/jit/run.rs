@@ -1062,7 +1062,10 @@ fn differs(want: &Cpu, got: &Cpu, written: &[(u64, Vec<u8>)], m: &Mem) -> Option
             said.push(format!("XMM{i} {:016x}{:016x} -> {:016x}{:016x}", a[1], a[0], b[1], b[0]));
         }
     }
-    if want.mxcsr != got.mxcsr {
+    // MXCSR, but for its flag for a denormal operand: the host has no such flag for
+    // a block's arithmetic to raise, and blocks do not raise it (ADR 0015; R116).
+    const DENORMAL: u32 = 2;
+    if want.mxcsr & !DENORMAL != got.mxcsr & !DENORMAL {
         said.push(format!("MXCSR {:#x} -> {:#x}", want.mxcsr, got.mxcsr));
     }
     // What the interpreter left at each place it wrote: the last write to a byte is
@@ -3282,7 +3285,17 @@ mod tests {
                 c.reg[RAX] = 0x1111_2222_3333_4444;
                 c.reg[RSI] = DATA;
             });
-            assert_eq!(n as usize, list.len() * values.len());
+            // Every case by a block, but the two forms of 32 bits where the value is
+            // not a number or is 2^31 - 1 or more: those are left to the interpreter,
+            // which says whether the conversion is invalid (R116).
+            let left = values
+                .iter()
+                .filter(|&&v| {
+                    let x = if pre == 0xf2 { f64::from_bits(v) } else { f32::from_bits(v as u32) as f64 };
+                    x.is_nan() || x >= 2147483647.0
+                })
+                .count();
+            assert_eq!(n as usize, list.len() * values.len() - 2 * left);
         }
         // Said outright: what x86 gives where the host would give something else.
         for (v, want32, want64) in [

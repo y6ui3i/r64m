@@ -3,16 +3,14 @@
 //! - An XMM register is two 64-bit words, low then high (`xmm[2i]` and `xmm[2i + 1]`).
 //! - There are no MMX registers: a compiler for x86-64 does not use them. The forms of
 //!   these opcodes that name one are not written.
-//! - Floats are the host's. MXCSR's rounding mode is obeyed where a float becomes an
-//!   integer, and not in arithmetic, which rounds to nearest. No exception is raised
-//!   and MXCSR's six status bits stay as the program wrote them.
+//! - Floats are `soft`'s: whole-number arithmetic under MXCSR as it is (its rounding,
+//!   its two bits for denormals), raising its six flags (R116). No exception is
+//!   delivered: the masks are taken to be set.
 //! - Nothing checks that the memory operand of an aligned move is aligned.
-//! - What the host's arithmetic does differently from x86 where a number is missing is
-//!   done here by hand: see `far32`.
 //!
 //! All of it is as g64m has it, which is as the real CPU's traces have it.
 
-use super::{sx, Run, Stop, ARITH, CF, PF, R, RAX, RCX, RDI, RDX, ZF};
+use super::{sx, Run, Stop, ARITH, CF, R, RAX, RCX, RDI, RDX, ZF};
 
 const LOW32: u64 = 0xffff_ffff;
 
@@ -216,189 +214,94 @@ fn shuf4(x: u64, imm: u64) -> u64 {
 
 // ---- Floats -----------------------------------------------------------------------------
 
-fn fs(q: u64) -> f32 {
-    f32::from_bits(q as u32)
+// All of it is `soft`'s (R116): done on whole numbers under MXCSR as it is, with the six
+// flags. MXCSR and what an instruction raises are kept here while a row runs, so that
+// the functions below need not be handed them.
+thread_local! { static MX: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0x1f80, 0)) }; }
+
+fn mxcsr() -> u32 {
+    MX.get().0
 }
 
-fn fd(q: u64) -> f64 {
-    f64::from_bits(q)
-}
-
-fn nan32(x: u64) -> bool {
-    x & 0x7f80_0000 == 0x7f80_0000 && x & 0x007f_ffff != 0
-}
-
-fn nan64(x: u64) -> bool {
-    x & 0x7ff0_0000_0000_0000 == 0x7ff0_0000_0000_0000 && x & 0x000f_ffff_ffff_ffff != 0
-}
-
-/// Add, subtract, multiply, divide, the square root, and the two reciprocals, which
-/// are exact here where the chip's are approximate.
-macro_rules! fop {
-    ($op:expr, $a:expr, $b:expr) => {
-        match $op {
-            0x58 => $a + $b,
-            0x59 => $a * $b,
-            0x5c => $a - $b,
-            0x5e => $a / $b,
-            _ => $b.sqrt(),
-        }
-    };
+fn raised<T>((value, flags): (T, u32)) -> T {
+    let (mxcsr, so_far) = MX.get();
+    MX.set((mxcsr, so_far | flags));
+    value
 }
 
 /// The arithmetic of one opcode on the bits of two singles (the low halves of `a` and
-/// `b`), with what the chip does where a number is missing:
-/// - the smaller and the larger give the second operand when either is not a number,
-///   and when the two are equal (so for zeros of both signs);
-/// - an operand that is not a number comes out, the first before the second, made
-///   quiet;
-/// - a result that is not a number, of operands that were, is the one "real
-///   indefinite": quiet, with the sign set.
+/// `b`): add, subtract, multiply, divide and the square root, rounded as MXCSR says;
+/// the smaller and the larger; and the two reciprocals, which are the CPU's own
+/// tables (R103) and raise nothing.
 fn far32(op: u8, a: u64, b: u64) -> u64 {
+    use super::soft::{self, Op};
     let (a, b) = (a & LOW32, b & LOW32);
-    // RSQRTSS and RCPSS are not arithmetic: the CPU's own tables (R103).
     match op {
-        0x52 => return super::approx::rsqrt(b as u32) as u64,
-        0x53 => return super::approx::rcp(b as u32) as u64,
-        _ => {}
-    }
-    if op == 0x5d || op == 0x5f {
-        if nan32(a) || nan32(b) {
-            return b;
+        0x52 => super::approx::rsqrt(b as u32) as u64,
+        0x53 => super::approx::rcp(b as u32) as u64,
+        0x5d | 0x5f => raised(soft::min_max(32, op == 0x5f, a, b, mxcsr())),
+        _ => {
+            let op = match op {
+                0x58 => Op::Add,
+                0x59 => Op::Mul,
+                0x5c => Op::Sub,
+                0x5e => Op::Div,
+                _ => Op::Sqrt,
+            };
+            raised(soft::single(op, a as u32, b as u32, mxcsr())) as u64
         }
-        let (x, y) = (fs(a), fs(b));
-        return if (op == 0x5d && x < y) || (op == 0x5f && x > y) { a } else { b };
     }
-    let unary = op == 0x51;
-    if !unary && nan32(a) {
-        return a | 0x0040_0000;
-    }
-    if nan32(b) {
-        return b | 0x0040_0000;
-    }
-    let (x, y) = (fs(a), fs(b));
-    let r: f32 = fop!(op, x, y);
-    if r.is_nan() { 0xffc0_0000 } else { r.to_bits() as u64 }
 }
 
 /// The same for two doubles.
 fn far64(op: u8, a: u64, b: u64) -> u64 {
-    if op == 0x5d || op == 0x5f {
-        if nan64(a) || nan64(b) {
-            return b;
+    use super::soft::{self, Op};
+    match op {
+        0x5d | 0x5f => raised(soft::min_max(64, op == 0x5f, a, b, mxcsr())),
+        _ => {
+            let op = match op {
+                0x58 => Op::Add,
+                0x59 => Op::Mul,
+                0x5c => Op::Sub,
+                0x5e => Op::Div,
+                _ => Op::Sqrt,
+            };
+            raised(soft::double(op, a, b, mxcsr()))
         }
-        let (x, y) = (fd(a), fd(b));
-        return if (op == 0x5d && x < y) || (op == 0x5f && x > y) { a } else { b };
-    }
-    if op != 0x51 && nan64(a) {
-        return a | 0x0008_0000_0000_0000;
-    }
-    if nan64(b) {
-        return b | 0x0008_0000_0000_0000;
-    }
-    let (x, y) = (fd(a), fd(b));
-    let r: f64 = fop!(op, x, y);
-    if r.is_nan() { 0xfff8_0000_0000_0000 } else { r.to_bits() }
-}
-
-/// A comparison by predicate 0 to 7: equal, less, less or equal, unordered, and their
-/// opposites.
-fn fcmp(pred: u64, a: f64, b: f64) -> bool {
-    let un = a.is_nan() || b.is_nan();
-    match pred & 15 {
-        0 => !un && a == b,
-        1 => !un && a < b,
-        2 => !un && a <= b,
-        3 => un,
-        4 => un || a != b,
-        5 => un || a >= b,
-        6 => un || a > b,
-        7 => !un,
-        // The eight more that only the VEX encoding reaches (its byte has five
-        // bits; the fifth says which comparisons signal, which is not kept here).
-        8 => un || a == b,
-        9 => un || a < b,
-        10 => un || a <= b,
-        11 => false,
-        12 => !un && a != b,
-        13 => !un && a >= b,
-        14 => !un && a > b,
-        _ => true,
     }
 }
 
-/// A double's bits as a single's. What is not a number keeps its sign and the top of
-/// what it carries, and is made quiet.
+/// Does a comparison by a predicate (of five bits: the legacy encoding has three of
+/// them) hold of two numbers of `bits` bits?
+fn holds(bits: u32, predicate: u64, a: u64, b: u64) -> bool {
+    raised(super::soft::compare(bits, predicate as u32, a, b, mxcsr()))
+}
+
+/// A double's bits as a single's, and a single's (in the low half) as a double's.
 fn cvt_ds(q: u64) -> u64 {
-    if nan64(q) {
-        return (q >> 63) << 31 | 0x7fc0_0000 | q >> 29 & 0x003f_ffff;
-    }
-    (fd(q) as f32).to_bits() as u64
+    raised(super::soft::convert(32, q, mxcsr()))
 }
 
-/// A single's bits as a double's, in the same way.
 fn cvt_sd(q: u64) -> u64 {
-    let q = q & LOW32;
-    if nan32(q) {
-        return (q >> 31) << 63 | 0x7ff8_0000_0000_0000 | (q & 0x003f_ffff) << 29;
-    }
-    (fs(q) as f64).to_bits()
+    raised(super::soft::convert(64, q & LOW32, mxcsr()))
 }
 
 /// A 32-bit integer in the low half of `v` as a single's bits, and as a double's.
 fn i32_single(v: u64) -> u64 {
-    (v as i32 as f32).to_bits() as u64
+    raised(super::soft::from_integer(32, v as i32 as i64, mxcsr()))
 }
 
 fn i32_double(v: u64) -> u64 {
-    (v as i32 as f64).to_bits()
+    raised(super::soft::from_integer(64, v as i32 as i64, mxcsr()))
+}
+
+/// A number of `bits` bits as a whole number of `width`: rounded as MXCSR says, or
+/// cut off; what does not fit is the "integer indefinite".
+fn to_int(bits: u32, x: u64, width: u32, cut: bool) -> u64 {
+    raised(super::soft::integer(bits, x, width, cut, mxcsr()))
 }
 
 impl Run<'_> {
-    /// A float as a whole number: cut off, or rounded as MXCSR says (to nearest, down,
-    /// up, or toward zero).
-    fn round_rc(&self, v: f64, cut: bool) -> f64 {
-        if cut {
-            return v.trunc();
-        }
-        match self.c.mxcsr >> 13 & 3 {
-            0 => v.round_ties_even(),
-            1 => v.floor(),
-            2 => v.ceil(),
-            _ => v.trunc(),
-        }
-    }
-
-    /// As a 32-bit integer; out of range, or not a number, the "integer indefinite".
-    fn to_i32(&self, v: f64, cut: bool) -> u64 {
-        let x = self.round_rc(v, cut);
-        if x.is_nan() || !(-2147483648.0..2147483648.0).contains(&x) {
-            return 0x8000_0000;
-        }
-        x as i64 as u64 & LOW32
-    }
-
-    fn to_i64(&self, v: f64, cut: bool) -> u64 {
-        let x = self.round_rc(v, cut);
-        if x.is_nan() || !(-9223372036854775808.0..9223372036854775808.0).contains(&x) {
-            return 0x8000_0000_0000_0000;
-        }
-        x as i64 as u64
-    }
-
-    /// The flags of a comparison of two singles or two doubles: ZF, PF and CF, the rest
-    /// of the six clear.
-    fn comis(&mut self, x: f64, y: f64) {
-        self.c.rflags &= !ARITH;
-        if x.is_nan() || y.is_nan() {
-            self.c.rflags |= ZF | PF | CF;
-        } else if x < y {
-            self.c.rflags |= CF;
-        } else if x == y {
-            self.c.rflags |= ZF;
-        }
-    }
-
     /// FXSAVE: the x87's and SSE's state in 512 bytes of memory, which is how a kernel
     /// keeps it for a program that is not running. The control and status words, a bit
     /// for each x87 register in use, MXCSR and the bits of it that exist, the eight x87
@@ -1038,7 +941,7 @@ impl Run<'_> {
         };
         let f = Form { pp, op, lanes: 1, w: self.rex & 8 != 0, v: None, vex: false };
         self.c.in_use |= Self::marks(row, &f);
-        self.run_row(row, &f)
+        self.under_mxcsr(|run| run.run_row(row, &f))
     }
 
     /// An instruction behind a VEX prefix: `map` as VEX numbers the maps (1 behind
@@ -1078,7 +981,7 @@ impl Run<'_> {
         }
         let f = Form { pp, op, lanes, w, v: named.then_some(vvvv), vex: true };
         self.c.in_use |= Self::marks(row, &f);
-        (row.run)(self, &f)
+        self.under_mxcsr(|run| (row.run)(run, &f))
     }
 
     /// An instruction of the table marks SSE's part of the state as in use, whatever
@@ -1089,6 +992,15 @@ impl Run<'_> {
     /// the machine and are taken not to.
     fn marks(row: &Row, f: &Form) -> u8 {
         if matches!(row.ops, Ops::Own | Ops::GE | Ops::MG) { 0 } else if f.lanes == 2 { 6 } else { 2 }
+    }
+
+    /// Runs a row with MXCSR as it is where the float functions find it, and adds
+    /// to MXCSR what they raised.
+    fn under_mxcsr(&mut self, run: impl FnOnce(&mut Self) -> R<()>) -> R<()> {
+        MX.set((self.c.mxcsr, 0));
+        let done = run(self);
+        self.c.mxcsr |= MX.get().1;
+        done
     }
 
     fn run_row(&mut self, row: &Row, f: &Form) -> R<()> {
@@ -1307,7 +1219,7 @@ impl Run<'_> {
         let v = self.rm_get(Self::gw(f))?;
         let wide = if f.w { v as i64 } else { v as i32 as i64 };
         let a = self.first(f, self.reg, 0);
-        let low = if f.pp == 2 { a[0] & !LOW32 | (wide as f32).to_bits() as u64 } else { (wide as f64).to_bits() };
+        let low = if f.pp == 2 { a[0] & !LOW32 | raised(super::soft::from_integer(32, wide, mxcsr())) } else { raised(super::soft::from_integer(64, wide, mxcsr())) };
         self.put128(f, self.reg, [low, a[1]]);
         Ok(())
     }
@@ -1315,11 +1227,11 @@ impl Run<'_> {
     /// A float to an integer in a general register, cut off (2Ch) or rounded.
     fn cvt2si(&mut self, f: &Form) -> R<()> {
         let cut = f.op == 0x2c;
-        let v = if f.pp == 2 { fs(self.second32()?) as f64 } else { fd(self.second64()?) };
+        let (bits, x) = if f.pp == 2 { (32, self.second32()?) } else { (64, self.second64()?) };
         if f.w {
-            self.c.reg[self.reg] = self.to_i64(v, cut);
+            self.c.reg[self.reg] = to_int(bits, x, 64, cut);
         } else {
-            self.sr(self.reg, 32, self.to_i32(v, cut));
+            self.sr(self.reg, 32, to_int(bits, x, 32, cut));
         }
         Ok(())
     }
@@ -1327,11 +1239,10 @@ impl Run<'_> {
     /// UCOMISS, UCOMISD and COMISS, COMISD.
     fn comi(&mut self, f: &Form) -> R<()> {
         let x = self.c.xmm[self.reg * 2];
-        if f.pp == 0 {
-            self.comis(fs(x) as f64, fs(self.second32()?) as f64);
-        } else {
-            self.comis(fd(x), fd(self.second64()?));
-        }
+        let (bits, x, y) = if f.pp == 0 { (32, x & LOW32, self.second32()?) } else { (64, x, self.second64()?) };
+        // ZF, PF and CF as they lie in RFLAGS; the other three of the six cleared.
+        let flags = raised(super::soft::comi(bits, f.op == 0x2e, x, y, mxcsr()));
+        self.c.rflags = self.c.rflags & !ARITH | flags;
         Ok(())
     }
 
@@ -1423,7 +1334,7 @@ impl Run<'_> {
                 *word = if f.pp == 0 {
                     i32_single(lo) | i32_single(hi) << 32
                 } else {
-                    self.to_i32(fs(lo) as f64, f.pp == 2) | self.to_i32(fs(hi) as f64, f.pp == 2) << 32
+                    to_int(32, lo, 32, f.pp == 2) | to_int(32, hi, 32, f.pp == 2) << 32
                 };
             }
         }
@@ -1478,7 +1389,7 @@ impl Run<'_> {
                 self.put(f, self.reg, [[i32_double(s[0]), i32_double(s[0] >> 32)], [i32_double(s[1]), i32_double(s[1] >> 32)]]);
             } else {
                 let s = self.whole_second(f)?;
-                let one = |run: &Self, d: u64| run.to_i32(fd(d), f.pp == 1);
+                let one = |_: &Self, d: u64| to_int(64, d, 32, f.pp == 1);
                 self.put128(f, self.reg, [one(self, s[0][0]) | one(self, s[0][1]) << 32, one(self, s[1][0]) | one(self, s[1][1]) << 32]);
             }
             return Ok(());
@@ -1488,7 +1399,7 @@ impl Run<'_> {
             [i32_double(s), i32_double(s >> 32)]
         } else {
             let [s0, s1] = self.second(0)?;
-            [self.to_i32(fd(s0), f.pp == 1) | self.to_i32(fd(s1), f.pp == 1) << 32, 0]
+            [to_int(64, s0, 32, f.pp == 1) | to_int(64, s1, 32, f.pp == 1) << 32, 0]
         };
         self.put128(f, self.reg, v);
         Ok(())
@@ -1496,8 +1407,8 @@ impl Run<'_> {
 
     /// CMPPS and the others: all ones where the predicate holds.
     fn cmp(&mut self, f: &Form) -> R<()> {
-        let single = |pred: u64, a: u64, b: u64| if fcmp(pred, fs(a) as f64, fs(b) as f64) { LOW32 } else { 0 };
-        let double = |pred: u64, a: u64, b: u64| if fcmp(pred, fd(a), fd(b)) { !0 } else { 0 };
+        let single = |pred: u64, a: u64, b: u64| if holds(32, pred, a & LOW32, b & LOW32) { LOW32 } else { 0 };
+        let double = |pred: u64, a: u64, b: u64| if holds(64, pred, a, b) { !0 } else { 0 };
         match f.pp {
             2 => {
                 let (x, y) = (self.first(f, self.reg, 0), self.second32()?);
@@ -1905,24 +1816,13 @@ impl Run<'_> {
         })
     }
 
-    /// A float made a whole number as the byte says: by its low two bits (to the
-    /// nearest even, down, up, toward zero), or as MXCSR says if its bit 2 is set.
-    fn whole_number(&self, v: f64, byte: u64) -> f64 {
-        match if byte & 4 != 0 { (self.c.mxcsr >> 13 & 3) as u64 } else { byte & 3 } {
-            0 => v.round_ties_even(),
-            1 => v.floor(),
-            2 => v.ceil(),
-            _ => v.trunc(),
-        }
-    }
-
     /// ROUNDPS, ROUNDPD, ROUNDSS, ROUNDSD. What is not a number comes out quiet.
     fn round(&mut self, f: &Form) -> R<()> {
         let b = self.whole_second(f)?;
         let low = if f.op == 0x0a { self.second32()? } else { self.second64()? };
         let byte = self.fb()?;
-        let single = |run: &Self, x: u64| if nan32(x) { x & LOW32 | 0x0040_0000 } else { (run.whole_number(fs(x) as f64, byte) as f32).to_bits() as u64 };
-        let double = |run: &Self, x: u64| if nan64(x) { x | 0x0008_0000_0000_0000 } else { run.whole_number(fd(x), byte).to_bits() };
+        let single = |_: &Self, x: u64| raised(super::soft::round(32, x & LOW32, byte as u32, mxcsr()));
+        let double = |_: &Self, x: u64| raised(super::soft::round(64, x, byte as u32, mxcsr()));
         match f.op {
             0x08 | 0x09 => {
                 let mut v = [[0; 2]; 2];
@@ -2296,10 +2196,11 @@ impl Run<'_> {
     // ---- F16C (R113) -------------------------------------------------------------------
 
     /// VCVTPH2PS: the four halves of 64 bits to an XMM register's singles, or the
-    /// eight of 128 bits to a YMM register's (`half::to_single`).
+    /// eight of 128 bits to a YMM register's (`soft::half_to_single`).
     fn ph2ps(&mut self, f: &Form) -> R<()> {
         let source = if f.lanes == 2 { self.second(0)? } else { [self.second64()?, 0] };
-        let singles = |q: u64, k: u32| super::half::to_single((q >> (32 * k)) as u16) as u64 | (super::half::to_single((q >> (32 * k + 16)) as u16) as u64) << 32;
+        let one = |h: u64| raised(super::soft::half_to_single(h as u16, mxcsr())) as u64;
+        let singles = |q: u64, k: u32| one(q >> (32 * k)) | one(q >> (32 * k + 16)) << 32;
         self.put(f, self.reg, [[singles(source[0], 0), singles(source[0], 1)], [singles(source[1], 0), singles(source[1], 1)]]);
         Ok(())
     }
@@ -2307,11 +2208,12 @@ impl Run<'_> {
     /// VCVTPS2PH: the register's singles to halves, in the low part of an XMM
     /// register (the rest of it zero) or in memory of that size. Rounded as the
     /// byte's low two bits say, or as MXCSR does if its bit 2 is set
-    /// (`half::to_half`).
+    /// (`soft::single_to_half`).
     fn ps2ph(&mut self, f: &Form) -> R<()> {
         let byte = self.fb()?;
-        let mode = if byte & 4 != 0 { (self.c.mxcsr >> 13 & 3) as u8 } else { byte as u8 & 3 };
-        let halves = |q: u64| super::half::to_half(q as u32, mode) as u64 | (super::half::to_half((q >> 32) as u32, mode) as u64) << 16;
+        let mode = if byte & 4 != 0 { self.c.mxcsr >> 13 & 3 } else { byte as u32 & 3 };
+        let one = |x: u64| raised(super::soft::single_to_half(x as u32, mode, mxcsr())) as u64;
+        let halves = |q: u64| one(q) | one(q >> 32) << 16;
         let source = self.whole(f, self.reg);
         let out: Lane = [halves(source[0][0]) | halves(source[0][1]) << 32, if f.lanes == 2 { halves(source[1][0]) | halves(source[1][1]) << 32 } else { 0 }];
         if self.md == 3 {

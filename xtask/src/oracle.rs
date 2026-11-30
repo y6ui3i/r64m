@@ -22,8 +22,8 @@
 //! A REP string instruction is one line for each repetition, as the CPU stops after
 //! each.
 //!
-//! With `-x` a line also has MXCSR, without its six status bits (r64m does not keep
-//! them yet), and each XMM register that is not what it was on the line before, as
+//! With `-x` a line also has MXCSR, without its six status bits (with `-y`, with
+//! them: R116), and each XMM register that is not what it was on the line before, as
 //! `X3=high:low`. They start as the kernel starts them: MXCSR 1F80h and every
 //! register zero. With `-y` it has those and, after them, the upper 128 bits of each
 //! YMM register that are not what they were, as `Y3=high:low` (R110).
@@ -200,8 +200,10 @@ mod step {
                 );
                 if floats {
                     ptrace(GETFPREGS, pid, nothing, f.0.as_mut_ptr());
-                    if f.mxcsr() & 0xffc0 != seen.mxcsr() & 0xffc0 {
-                        let _ = write!(out, " MXCSR={:04X}", f.mxcsr() & 0xffc0);
+                    // Without its six flags; with `-y`, whole (R116).
+                    let shown = if upper { 0xffff } else { 0xffc0 };
+                    if f.mxcsr() & shown != seen.mxcsr() & shown {
+                        let _ = write!(out, " MXCSR={:04X}", f.mxcsr() & shown);
                     }
                     seen.0[24..28].copy_from_slice(&f.0[24..28]);
                     for i in 0..16 {
@@ -640,11 +642,7 @@ pub fn strings(args: &[String]) -> bool {
     fail(format_args!("strings {args:?}: the comparison is the CPU's own, and this is not an x86-64 Linux host"))
 }
 
-// ---- F16C's two conversions (R113) ----------------------------------------------------
-
-#[path = "../../src/cpu/half.rs"]
-#[allow(dead_code)]
-mod half;
+// ---- F16C's two conversions (R113; by `soft` since R116) -------------------------------
 
 #[cfg(target_arch = "x86_64")]
 mod half_cpu {
@@ -669,16 +667,23 @@ mod half_cpu {
         _mm_cvtsi128_si32(half) as u16
     }
 
-    /// MXCSR with everything masked and this rounding.
+    /// MXCSR as given, its flags down; and MXCSR as it is.
     #[allow(deprecated)]
-    pub unsafe fn round_by(mode: u32) {
-        unsafe { _mm_setcsr(0x1f80 | mode << 13) }
+    pub unsafe fn set(mxcsr: u32) {
+        unsafe { _mm_setcsr(mxcsr) }
+    }
+
+    #[allow(deprecated)]
+    pub unsafe fn get() -> u32 {
+        unsafe { _mm_getcsr() }
     }
 }
 
-/// `xtask half check`, on an x86-64 host with F16C: `src/cpu/half.rs` against the
-/// CPU's VCVTPH2PS for every half, and against its VCVTPS2PH for every single by
-/// each of the byte's four roundings and by each of MXCSR's four.
+/// `xtask half check`, on an x86-64 host with F16C: `soft`'s two conversions against
+/// the CPU's VCVTPH2PS for every number of 16 bits, and against its VCVTPS2PH for
+/// every single by each of the byte's four roundings and by each of MXCSR's four;
+/// each under MXCSR's two bits for denormals, off and on; the result and the six
+/// flags.
 pub fn half(args: &[String]) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
@@ -689,43 +694,334 @@ pub fn half(args: &[String]) -> bool {
             fail("this CPU has no F16C");
         }
         let mut ok = true;
-        let mut wrong = 0u64;
-        let mut first = None;
-        for h in 0..=u16::MAX {
-            let (cpu, model) = (unsafe { half_cpu::to_single(h) }, half::to_single(h));
-            if cpu != model {
-                wrong += 1;
-                first.get_or_insert((h, cpu, model));
-            }
-        }
-        match first {
-            None => println!("to a single: the CPU's for every one of the 65,536 halves"),
-            Some((h, cpu, model)) => println!("to a single: {wrong} differ; the first: {h:04x}, the CPU's {cpu:08x}, the function's {model:08x}"),
-        }
-        ok &= wrong == 0;
-        // The byte's own four roundings, then MXCSR's four by the byte's value 4.
-        for way in 0..8u32 {
-            let (byte, mode) = if way < 4 { (way as u8, way as u8) } else { (4, way as u8 - 4) };
-            unsafe { half_cpu::round_by(if way < 4 { 0 } else { mode as u32 }) };
+        for denormals in 0..4u32 {
+            let bits = (denormals & 1) << 6 | (denormals >> 1) << 15;
             let (mut wrong, mut first) = (0u64, None);
-            for x in 0..=u32::MAX {
-                let (cpu, model) = (unsafe { half_cpu::to_half(x, byte) }, half::to_half(x, mode));
+            for h in 0..=u16::MAX {
+                let cpu = unsafe {
+                    half_cpu::set(0x1f80 | bits);
+                    let v = half_cpu::to_single(h);
+                    let flags = half_cpu::get() & 63;
+                    half_cpu::set(0x1f80);
+                    (v, flags)
+                };
+                let model = soft::half_to_single(h, 0x1f80 | bits);
                 if cpu != model {
                     wrong += 1;
-                    first.get_or_insert((x, cpu, model));
+                    first.get_or_insert((h, cpu, model));
                 }
             }
-            unsafe { half_cpu::round_by(0) };
-            let how = ["to the nearest", "down", "up", "toward zero"][mode as usize];
-            let by = if way < 4 { "by the byte" } else { "by MXCSR" };
             match first {
-                None => println!("to a half, {how}, {by}: the CPU's for every one of the 4,294,967,296 singles"),
-                Some((x, cpu, model)) => println!("to a half, {how}, {by}: {wrong} differ; the first: {x:08x}, the CPU's {cpu:04x}, the function's {model:04x}"),
+                None => println!("to a single, MXCSR {:04x}: the CPU's for every one of the 65,536", 0x1f80 | bits),
+                Some((h, cpu, model)) => println!("to a single, MXCSR {:04x}: {wrong} differ; the first: {h:04x}, the CPU's {:08x} with flags {:02x}, the function's {:08x} with {:02x}", 0x1f80 | bits, cpu.0, cpu.1, model.0, model.1),
             }
             ok &= wrong == 0;
+            // The byte's own four roundings, then MXCSR's four by the byte's value 4.
+            for way in 0..8u32 {
+                let (byte, mode) = if way < 4 { (way as u8, way) } else { (4, way - 4) };
+                let mxcsr = 0x1f80 | bits | if way < 4 { 0 } else { mode << 13 };
+                let (mut wrong, mut first) = (0u64, None);
+                for x in 0..=u32::MAX {
+                    let cpu = unsafe {
+                        half_cpu::set(mxcsr);
+                        let v = half_cpu::to_half(x, byte);
+                        let flags = half_cpu::get() & 63;
+                        (v, flags)
+                    };
+                    let model = soft::single_to_half(x, mode, mxcsr);
+                    if cpu != model {
+                        wrong += 1;
+                        first.get_or_insert((x, cpu, model));
+                    }
+                }
+                unsafe { half_cpu::set(0x1f80) };
+                let how = ["to the nearest", "down", "up", "toward zero"][mode as usize];
+                let by = if way < 4 { "by the byte" } else { "by MXCSR" };
+                match first {
+                    None => println!("to 16 bits, {how}, {by}, MXCSR {mxcsr:04x}: the CPU's for every one of the 4,294,967,296 singles"),
+                    Some((x, cpu, model)) => println!("to 16 bits, {how}, {by}, MXCSR {mxcsr:04x}: {wrong} differ; the first: {x:08x}, the CPU's {:04x} with flags {:02x}, the function's {:04x} with {:02x}", cpu.0, cpu.1, model.0, model.1),
+                }
+                ok &= wrong == 0;
+            }
         }
         ok
     }
     #[cfg(not(target_arch = "x86_64"))]
     fail(format_args!("half {args:?}: the conversions are the CPU's own, and this is not an x86-64 host"))
+}
+
+// ---- Arithmetic under MXCSR (R116) ----------------------------------------------------
+
+#[path = "../../src/cpu/soft.rs"]
+#[allow(dead_code)]
+mod soft;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod float_cpu {
+    use std::arch::asm;
+    use std::arch::x86_64::*;
+
+    /// Runs `prefix 0F op C1` (XMM0 with XMM1) from `page` with MXCSR as given:
+    /// XMM0's low 64 bits after, and MXCSR after.
+    pub fn run(page: *mut u8, prefix: u8, op: u8, a: u64, b: u64, mxcsr: u32) -> (u64, u32) {
+        let (x, _, _, mxcsr) = any(page, &[prefix, 0x0f, op, 0xc1], a, b, 0, mxcsr);
+        (x, mxcsr)
+    }
+
+    /// Runs an instruction from `page` with XMM0, XMM1, RAX and MXCSR as given:
+    /// XMM0's low 64 bits, RAX, the flags (CF, PF, ZF as RFLAGS has them, by LAHF)
+    /// and MXCSR after. The instruction is given whole, and is followed here by
+    /// what keeps RAX and takes the flags.
+    pub fn any(page: *mut u8, instruction: &[u8], a: u64, b: u64, rax: u64, mxcsr: u32) -> (u64, u64, u64, u32) {
+        // mov rcx, rax; lahf; mov edx, eax; mov rax, rcx; ret
+        let mut code = instruction.to_vec();
+        code.extend([0x48, 0x89, 0xc1, 0x9f, 0x89, 0xc2, 0x48, 0x89, 0xc8, 0xc3]);
+        let (mut slot, plain) = (mxcsr, 0x1f80u32);
+        let (mut rax, mut flags) = (rax, 0u64);
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+            let mut x = _mm_set_epi64x(0, a as i64);
+            asm!(
+                "ldmxcsr [{slot}]",
+                "call {f}",
+                "stmxcsr [{slot}]",
+                "ldmxcsr [{plain}]",
+                f = in(reg) page,
+                slot = in(reg) &mut slot,
+                plain = in(reg) &plain,
+                inout("xmm0") x,
+                in("xmm1") _mm_set_epi64x(0, b as i64),
+                inout("rax") rax,
+                out("rcx") _,
+                out("rdx") flags,
+            );
+            (_mm_cvtsi128_si64(x) as u64, rax, flags >> 8 & 0x45, slot)
+        }
+    }
+
+    #[allow(dead_code)]
+    fn unused(page: *mut u8, prefix: u8, op: u8, a: u64, b: u64, mxcsr: u32) -> (u64, u32) {
+        let code = [prefix, 0x0f, op, 0xc1, 0xc3];
+        let (mut slot, plain) = (mxcsr, 0x1f80u32);
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+            let mut x = _mm_set_epi64x(0, a as i64);
+            asm!(
+                "ldmxcsr [{slot}]",
+                "call {f}",
+                "stmxcsr [{slot}]",
+                "ldmxcsr [{plain}]",
+                f = in(reg) page,
+                slot = in(reg) &mut slot,
+                plain = in(reg) &plain,
+                inout("xmm0") x,
+                in("xmm1") _mm_set_epi64x(0, b as i64),
+            );
+            (_mm_cvtsi128_si64(x) as u64, slot)
+        }
+    }
+}
+
+/// `xtask float check [MILLIONS]`, on an x86-64 Linux host: `src/cpu/soft.rs`
+/// against the CPU's ADDSS, SUBSS, MULSS, DIVSS, SQRTSS and their SD forms, under
+/// every rounding and each of MXCSR's two bits for denormals, on operands of every
+/// kind: the result and the six flags.
+pub fn float(args: &[String]) -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use soft::Op;
+        if args.first().map(String::as_str) != Some("check") {
+            fail("float check [MILLIONS]");
+        }
+        let trials = args.get(1).and_then(|n| n.parse::<u64>().ok()).unwrap_or(100) * 1_000_000;
+        let page = strings_cpu::page();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // An operand of a format with `fraction` bits of fraction in `bits` bits: of
+        // each kind in turn, with any fraction where the kind leaves it free.
+        let operand = |r: u64, s: u64, bits: u32, fraction: u32| -> u64 {
+            let top = (1u64 << (bits - 1 - fraction)) - 1;
+            let mask = (1u64 << fraction) - 1;
+            let sign = (r >> 60 & 1) << (bits - 1);
+            let any = s & mask;
+            sign | match r % 16 {
+                0 => 0,
+                1 => any.max(1),                                    // a denormal
+                2 => 1,                                             // the smallest
+                3 => mask,                                          // the largest denormal
+                4 => 1 << fraction | if s & 1 == 0 { 0 } else { any }, // the smallest normal's exponent
+                5 => (top - 1) << fraction | any,                   // the largest exponent
+                6 => top << fraction,                               // infinity
+                7 => top << fraction | 1 << (fraction - 1) | any,   // quiet
+                8 => top << fraction | (any & (mask >> 1)).max(1),  // signalling
+                9 => (top / 2) << fraction | any,                   // about one
+                10 => ((top / 2).wrapping_add(s >> 40 & 63).wrapping_sub(32)) << fraction | any,
+                11 => (s >> 20 & top).clamp(1, top - 1) << fraction | any & !0xff, // few low bits
+                12 => (2 + (s >> 30) % 60) << fraction | any,       // small exponents: products and quotients go under
+                13 => (top - 2 - (s >> 30) % 60) << fraction | any, // large ones: over
+                _ => s & if bits == 32 { 0xffff_ffff } else { !0 },
+            }
+        };
+        let ops = [(Op::Add, 0x58u8), (Op::Sub, 0x5c), (Op::Mul, 0x59), (Op::Div, 0x5e), (Op::Sqrt, 0x51)];
+        let mut wrong = [[0u64; 5]; 2];
+        let mut first: [[Option<String>; 5]; 2] = Default::default();
+        for trial in 0..trials {
+            let (r, s, t, u) = (next(), next(), next(), next());
+            let double = trial & 1 == 1;
+            let (bits, fraction) = if double { (64, 52) } else { (32, 23) };
+            let (mut a, mut b) = (operand(r, s, bits, fraction), operand(t, u, bits, fraction));
+            // Now and then the two nearly the same, so that they cancel.
+            if r >> 50 & 15 == 0 {
+                b = a ^ (u & 3) ^ ((u >> 2 & 1) << (bits - 1));
+            }
+            if r >> 54 & 31 == 0 {
+                a = b;
+            }
+            let k = (r >> 40) as usize % 5;
+            let (op, byte) = ops[k];
+            let bit = |at: u32, n: u64| (t >> at & n) as u32;
+            let mxcsr = 0x1f80 | bit(56, 3) << 13 | bit(58, 1) << 6 | bit(59, 1) << 15;
+            let (cpu, after) = float_cpu::run(page, if double { 0xf2 } else { 0xf3 }, byte, a, b, mxcsr);
+            let cpu = if double { cpu } else { cpu & 0xffff_ffff };
+            let (model, flags) = if double {
+                soft::double(op, a, b, mxcsr)
+            } else {
+                let (v, flags) = soft::single(op, a as u32, b as u32, mxcsr);
+                (v as u64, flags)
+            };
+            if cpu != model || after & 63 != flags {
+                wrong[double as usize][k] += 1;
+                first[double as usize][k].get_or_insert_with(|| {
+                    format!("{a:x} and {b:x} under MXCSR {mxcsr:04x}: the CPU's {cpu:x} with flags {:02x}; the function's {model:x} with {flags:02x}", after & 63)
+                });
+            }
+        }
+        let mut ok = true;
+        for (d, width) in ["single", "double"].into_iter().enumerate() {
+            for (k, (op, _)) in ops.iter().enumerate() {
+                match &first[d][k] {
+                    None => println!("{op:?}, {width}: the CPU's on every operand tried"),
+                    Some(what) => {
+                        ok = false;
+                        println!("{op:?}, {width}: {} differ; the first: {what}", wrong[d][k]);
+                    }
+                }
+            }
+        }
+        println!("{trials} tried in all");
+        ok &= float_rest(page, trials, &operand, &mut next);
+        ok
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    fail(format_args!("float {args:?}: the arithmetic is the CPU's own, and this is not an x86-64 Linux host"))
+}
+
+/// The rest of `float check`: the smaller and the larger, the comparisons, COMISS and
+/// UCOMISS, the conversions, and ROUND: each by its scalar instruction, the result (in
+/// XMM0, in RAX or in the flags) and MXCSR's six flags against `soft.rs`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn float_rest(page: *mut u8, trials: u64, operand: &dyn Fn(u64, u64, u32, u32) -> u64, next: &mut dyn FnMut() -> u64) -> bool {
+    const NAMES: [&str; 12] = ["min", "max", "cmp", "vcmp", "comi", "ucomi", "from a whole number", "to the other width", "to a whole number, rounded", "to a whole number, cut", "round", "(none)"];
+    let mut wrong = [[0u64; 12]; 2];
+    let mut first: [[Option<String>; 12]; 2] = Default::default();
+    for trial in 0..trials {
+        let (r, s, t, u) = (next(), next(), next(), next());
+        let double = trial & 1 == 1;
+        let (bits, fraction) = if double { (64u32, 52) } else { (32, 23) };
+        let (a, mut b) = (operand(r, s, bits, fraction), operand(t, u, bits, fraction));
+        if r >> 50 & 15 == 0 {
+            b = a ^ (u & 3) ^ ((u >> 2 & 1) << (bits - 1));
+        }
+        let bit = |at: u32, n: u64| (t >> at & n) as u32;
+        let mxcsr = 0x1f80 | bit(56, 3) << 13 | bit(58, 1) << 6 | bit(59, 1) << 15;
+        let scalar = if double { 0xf2u8 } else { 0xf3 };
+        let packed: &[u8] = if double { &[0x66] } else { &[] };
+        let k = (r >> 40) as usize % 11;
+        let byte = (u >> 8) as u8;
+        let wide = u >> 16 & 1 != 0;
+        // The instruction, what the CPU left that the model is to give, and the
+        // model's. A result in XMM0 is its low `bits` bits.
+        let low = |x: u64| if double { x } else { x & 0xffff_ffff };
+        let rex: &[u8] = if wide { &[0x48] } else { &[] };
+        let (code, model, flags, cpu_of): (Vec<u8>, u64, u32, fn((u64, u64, u64, u32)) -> u64) = match k {
+            0 | 1 => {
+                let (v, flags) = soft::min_max(bits, k == 1, a, b, mxcsr);
+                ([&[scalar, 0x0f, if k == 1 { 0x5f } else { 0x5d }, 0xc1][..]].concat(), v, flags, |c| c.0)
+            }
+            2 => {
+                let (holds, flags) = soft::compare(bits, byte as u32 & 7, a, b, mxcsr);
+                (vec![scalar, 0x0f, 0xc2, 0xc1, byte & 7], if holds { !0 } else { 0 }, flags, |c| c.0)
+            }
+            3 => {
+                // vcmpss / vcmpsd xmm0, xmm0, xmm1, byte: C5 FA/FB C2 C1 ib
+                let (holds, flags) = soft::compare(bits, byte as u32 & 31, a, b, mxcsr);
+                (vec![0xc5, if double { 0xfb } else { 0xfa }, 0xc2, 0xc1, byte & 31], if holds { !0 } else { 0 }, flags, |c| c.0)
+            }
+            4 | 5 => {
+                let (eflags, flags) = soft::comi(bits, k == 5, a, b, mxcsr);
+                ([packed, &[0x0f, if k == 5 { 0x2e } else { 0x2f }, 0xc1][..]].concat(), eflags, flags, |c| c.2)
+            }
+            6 => {
+                // cvtsi2ss / cvtsi2sd xmm0, eax or rax; the whole number is the second operand's bits.
+                let v = if wide { u as i64 } else { u as i32 as i64 };
+                let v = if u >> 20 & 3 == 0 { v >> (u >> 24 & 31) } else { v };
+                let (x, flags) = soft::from_integer(bits, if wide { v } else { v as i32 as i64 }, mxcsr);
+                return_rax(&mut b, v as u64);
+                ([&[scalar][..], rex, &[0x0f, 0x2a, 0xc0]].concat(), x, flags, |c| c.0)
+            }
+            7 => {
+                // cvtss2sd / cvtsd2ss xmm0, xmm1: the other width comes out.
+                let (x, flags) = soft::convert(if double { 32 } else { 64 }, b, mxcsr);
+                (vec![scalar, 0x0f, 0x5a, 0xc1], x, flags, |c| c.0)
+            }
+            8 | 9 => {
+                let (v, flags) = soft::integer(bits, b, if wide { 64 } else { 32 }, k == 9, mxcsr);
+                ([&[scalar][..], rex, &[0x0f, if k == 9 { 0x2c } else { 0x2d }, 0xc1]].concat(), v, flags, |c| c.1)
+            }
+            _ => {
+                let (x, flags) = soft::round(bits, b, byte as u32 & 15, mxcsr);
+                (vec![0x66, 0x0f, 0x3a, if double { 0x0b } else { 0x0a }, 0xc1, byte & 15], x, flags, |c| c.0)
+            }
+        };
+        // What goes into RAX: the whole number for a conversion from one.
+        let rax = if k == 6 { b } else { 0x5a5a_5a5a_5a5a_5a5a };
+        let b_in = if k == 6 { 0 } else { b };
+        let left = float_cpu::any(page, &code, a, b_in, rax, mxcsr);
+        let cpu = cpu_of(left);
+        // A result in XMM0 of the format's width; of the other for the conversion
+        // between widths; a comparison's is all ones or none in that width.
+        let (cpu, model) = match k {
+            7 => if double { (cpu & 0xffff_ffff, model) } else { (cpu, model) },
+            4 | 5 | 8 | 9 => (cpu, model),
+            _ => (low(cpu), low(model)),
+        };
+        if cpu != model || left.3 & 63 != flags {
+            let d = double as usize;
+            wrong[d][k] += 1;
+            first[d][k].get_or_insert_with(|| format!("{a:x} and {b:x} under MXCSR {mxcsr:04x}, byte {byte:02x}, wide {wide}: the CPU's {cpu:x} with flags {:02x}; the function's {model:x} with {flags:02x}", left.3 & 63));
+        }
+    }
+    let mut ok = true;
+    for (d, width) in ["single", "double"].into_iter().enumerate() {
+        for k in 0..11 {
+            match &first[d][k] {
+                None => println!("{}, {width}: the CPU's on every operand tried", NAMES[k]),
+                Some(what) => {
+                    ok = false;
+                    println!("{}, {width}: {} differ; the first: {what}", NAMES[k], wrong[d][k]);
+                }
+            }
+        }
+    }
+    ok
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn return_rax(slot: &mut u64, v: u64) {
+    *slot = v;
 }

@@ -105,9 +105,39 @@ fn new_counter() -> Option<u32> {
 /// the way in, they are loaded (the lower halves of the host's v8 to v15, which are
 /// its caller's, kept first), and the way out is told to store them (ADR 0015, point
 /// 1, as built in R020).
-fn load_xmm() -> Vec<u32> {
+///
+/// And MXCSR is looked at there, once for each way in (R116): a block's float
+/// arithmetic is the host's, which rounds to the nearest and takes denormals as they
+/// are. Where MXCSR says otherwise (its rounding, or either of its two bits for
+/// denormals) the block is left at its beginning for the interpreter, which does as
+/// MXCSR says. (MXCSR changes only by instructions the interpreter runs, each of
+/// which ends a way in.) The host's flags of floats are cleared: the way out adds
+/// what the blocks raise in them to MXCSR's.
+fn load_xmm(rip: u64, ordered: bool) -> Vec<u32> {
     const SP: u8 = 31;
     let mut w = vec![a64::mem_imm(Size::X, Op::Load, T0, SP, XMM_LOADED), 0];
+    // MXCSR's bits 6 (denormals as zeros), 13 and 14 (the rounding), 15 (results
+    // flushed to zero): any of them, and the way out is taken, as `bail_out` has it.
+    w.push(a64::mem_imm(Size::W, Op::Load, T0, CPU, offset_of!(Cpu, mxcsr) as u32));
+    w.push(a64::movz(false, T1, 0xe040, 0));
+    w.push(a64::logic(false, Logic::And, T0, T0, T1));
+    let over = w.len();
+    w.push(0);
+    w.push(a64::mem_imm(Size::X, Op::Store, a64::ZR, CPU, offset_of!(Cpu, left_from) as u32));
+    let mut out = [0; 4];
+    let n = a64::mov_imm(T0, rip, &mut out);
+    w.extend(&out[..n]);
+    w.push(a64::mem_imm(Size::X, Op::Store, T0, CPU, offset_of!(Cpu, rip) as u32));
+    w.push(a64::movz(true, REASON, LEFT_FOR_THE_INTERPRETER as u16, 0));
+    if ordered {
+        w.push(a64::mem_imm(Size::X, Op::Load, T1, CPU, offset_of!(Cpu, way_out) as u32));
+        w.push(a64::br(T1));
+    } else {
+        w.push(a64::br(HOST));
+    }
+    w[over] = a64::cbz(false, false, T0, (w.len() - over) as i32);
+    // msr fpsr, xzr
+    w.push(0xd51b_443f);
     for i in 0..4 {
         w.push(a64::stp_d(8 + 2 * i, 9 + 2 * i, SP, KEPT_D8 + 16 * i as u32));
     }
@@ -1388,10 +1418,13 @@ impl Emit<'_> {
                 self.put(a64::ins_low(double, reg, V0));
             }
             // The smaller and the larger: a comparison and a choice, which is x86's
-            // rule in every case (R019).
+            // rule for numbers (R019).
             0x15d | 0x15f => {
                 let b = self.fsrc(ins.rm, low);
                 self.put(a64::fcmp(double, reg, b));
+                // Of what is not a number x86 says it is an invalid operation, a
+                // quiet one too (R116): the interpreter's.
+                self.bail_if_unordered(at, n);
                 self.put(a64::fcsel(double, V0, reg, b, if ins.op == 0x15d { Cond::Mi } else { Cond::Gt }));
                 self.put(a64::ins_low(double, reg, V0));
             }
@@ -1403,6 +1436,11 @@ impl Emit<'_> {
                 self.put(a64::fcmp(double, reg, reg));
                 self.put(a64::fccmp(double, b, b, 0b0111, Cond::Vc));
                 self.put(a64::fccmp(double, reg, b, 0b0111, Cond::Vc));
+                // Where one is not a number the instruction is the interpreter's:
+                // whether that is an invalid operation is x86's to say (any such for
+                // COMIS, a signalling one alone for UCOMIS; R116), and the host's
+                // quiet comparisons here do not say it so.
+                self.bail_if_unordered(at, n);
                 if !self.skip {
                     self.put(a64::fmov_from_fp(double, REC_A, reg));
                     self.put(a64::fmov_from_fp(double, REC_B, b));
@@ -1433,15 +1471,19 @@ impl Emit<'_> {
             }
             // To 32 bits, by way of 64 (the largest of 32 bits is a number a double
             // can be): it must be its own lower half's extension, and a number.
+            // To 32 bits: the host's conversion to 32 bits, which raises what x86
+            // raises (not exact; or invalid, for what does not fit and what is not
+            // a number: R116). What it gives then is not x86's, and it gives the
+            // largest integer for a number just under 2^31 too, which fits: for
+            // the largest, and for what is not a number, the instruction is the
+            // interpreter's.
             0x12c => {
                 let b = self.fsrc(ins.rm, low);
-                self.put(a64::fcvtzs(true, double, T0, b));
-                self.put(a64::sxt(true, T2, T0, 32));
-                self.put(a64::arith(true, true, true, a64::ZR, T2, T0, 0));
-                // Equal still, if it fits and compares equal to itself.
-                self.put(a64::fccmp(double, b, b, 0b0000, Cond::Eq));
-                self.put(a64::movz(false, T2, 0x8000, 16));
-                self.put(a64::csel(false, reg, T0, T2, Cond::Eq));
+                self.put(a64::fcmp(double, b, b));
+                self.put(a64::fcvtzs(false, double, T0, b));
+                self.put(a64::ccmn_imm(false, T0, 1, 0b0001, Cond::Vc));
+                self.bail_if_unordered(at, n);
+                self.put(a64::mov(false, reg, T0));
             }
             // A single to a double (F3h) and a double to a single: the same test as
             // the arithmetic's, since x86 makes what is not a number quiet its own way.
@@ -2564,7 +2606,7 @@ pub fn translate_as(m: &Mem, rip: u64, exact: bool, ordered: bool) -> Option<Bui
     // comes after: its jumps to itself are to where it was to begin, past the loading
     // (a loop of one block has loaded them).
     if sse {
-        let mut first = load_xmm();
+        let mut first = load_xmm(rip, ordered);
         for start in &mut starts {
             start.0 += first.len() as u32;
         }
