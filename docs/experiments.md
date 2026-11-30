@@ -8436,3 +8436,25 @@ fault, found and fixed; now 171 of 171.**
   RCPSS and RSQRTSS otherwise; with `--cpu=v1` (0022, point 5) they stay these,
   since no machine here says what a "v1" would give: to be said where that option
   is written.
+
+## R104: SSSE3, the first instructions added by the table (2026-11-30)
+
+0022's first new instructions: the sixteen of SSSE3 with XMM registers (PSHUFB,
+PHADDW, PHADDD, PHADDSW, PMADDUBSW, PHSUBW, PHSUBD, PHSUBSW, PSIGNB, PSIGNW, PSIGND,
+PMULHRSW, PABSB, PABSW, PABSD behind `66 0F 38`; PALIGNR behind `66 0F 3A`). All
+integers: none touches MXCSR. With them the table gets its second and third maps.
+Their forms with MMX registers (no prefix) are not written, as no MMX form is.
+
+- **Hypothesis**: written from the manual's words, each of the sixteen is hal's on
+  every line of its case (R103's way: forty trials with a register and with
+  memory). Where one is not, the manual was read wrongly, and hal says how.
+- **What is changed from before**: rows in two new maps, their functions, the two
+  bytes `0F 38` and `0F 3A` handed to the table. CPUID is not changed: no program
+  that asks will use them yet. The JIT is not changed: a block ends at them.
+- **Next move for each result**:
+  - A row is hal's → its trace kept
+  - A row differs → the function put right from what hal's lines show, the mistake
+    written down
+  - hal refuses one (a signal in the oracle) → the row is not Ivy Bridge's: taken
+    out, said
+- **Cut-off**: today.
