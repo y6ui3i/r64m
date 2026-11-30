@@ -82,6 +82,12 @@ counted as slow.
 A row of the table is held to the real machine one instruction at a time, and the
 images run about 130 cases. What lies between is to be filled, the rulers first.
 
+This does not stand before the third stage. Speed begins when the cases there
+were before the instructions were added, and NetHack, run as they did with CPUID
+raised (the owner, 2026-11-30). What is below goes on beside it, the counting
+first, since the same counts say where the time goes; and the sequences made at
+random early, since work on the JIT is where faults come in.
+
 The rulers:
 
 - **What was run is counted**: each row of the table and each instruction outside
