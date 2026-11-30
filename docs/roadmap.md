@@ -77,6 +77,41 @@ counted as slow.
   and PCLMULQDQ have Arm's nearly one for one (`AESE`/`AESMC`, `PMULL`); SSE4.2's
   string comparisons have none and may stay the interpreter's.
 
+### More cases, and what they are measured by (planned, not begun)
+
+A row of the table is held to the real machine one instruction at a time, and the
+images run about 130 cases. What lies between is to be filled, the rulers first.
+
+The rulers:
+
+- **What was run is counted**: each row of the table and each instruction outside
+  it, by its form (a register or memory, legacy or VEX, 128 bits or 256) and by
+  who ran it (the interpreter or a block). What no case runs is then a list, and
+  what the interpreter runs often is the JIT's order of work.
+- **A trace's line holds all of the state**: the x87's registers and what was
+  written to memory are not in it today, so a wrong result there shows only if a
+  later instruction brings it into a register.
+- **Expected output is the real machine's**, for every kind of case below: a
+  suite is run on the Ivy Bridge first, and what r64m prints is held to that,
+  not to the suite's own word that it passed.
+
+Then the cases:
+
+1. Sequences of instructions made at random (prefixes, addressing, flags handed
+   from one to the next), stepped on the real machine and by r64m.
+2. Libraries that test their own SIMD code against a plain one (FFmpeg's, x264's
+   and dav1d's `checkasm`; OpenSSL's tests).
+3. glibc's own tests of its string functions, with each variant it can choose
+   forced in turn.
+4. The test suites of languages and databases (Python's, Perl's, PostgreSQL's
+   regression tests), by the weekly job: what fails is sorted into r64m's fault
+   and the environment's (time, `/proc/cpuinfo`, which is the host's), in the
+   ledger.
+
+Not measured by any of these, and needing its own: threads on a host without
+x86's order of memory. A fault there is rare, so the ruler is a count over time,
+and the conditions are made, not waited for.
+
 ## 3. Speed: fewer times the host's own code
 
 Measured against the same work built for arm64 on the same host (R082, R093).
