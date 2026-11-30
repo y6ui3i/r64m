@@ -81,7 +81,12 @@ fn stopped(stop: cpu::Stop, c: &mut cpu::Cpu, mem: &mut mem::Mem, system: &mut s
     let what = match &stop {
         cpu::Stop::Fault(f) => format!("{:?} of {:#x} that is not allowed", f.access, f.addr),
         cpu::Stop::Divide => "a division that cannot be done".to_string(),
-        cpu::Stop::Undefined => "not an instruction".to_string(),
+        cpu::Stop::Undefined => {
+            // The bytes, so that an instruction r64m's CPU has not is known for
+            // what it is (ADR 0022, point 6).
+            let bytes: Vec<String> = (0..8).map_while(|i| mem.read::<1>(c.rip + i).ok()).map(|b| format!("{:02X}", b[0])).collect();
+            format!("not an instruction{}: {}", if cpu::v1() { " of the CPU r64m is asked to be (--cpu=v1)" } else { "" }, bytes.join(" "))
+        }
         cpu::Stop::Protection => "an instruction the CPU refuses".to_string(),
         cpu::Stop::NotWritten(bytes) => format!("an instruction not written yet: {bytes}"),
         cpu::Stop::Again => unreachable!("an instruction to be run again is run again where it stands"),
@@ -134,7 +139,7 @@ fn thread(mut c: cpu::Cpu, mut mem: mem::Mem, mut system: sys::Sys) {
 fn environment() -> Vec<Vec<u8>> {
     use std::os::unix::ffi::OsStrExt;
     std::env::vars_os()
-        .filter(|(k, _)| k != "R64M_CACHE")
+        .filter(|(k, _)| k != "R64M_CACHE" && k != "R64M_CPU")
         .map(|(k, v)| [k.as_bytes(), b"=", v.as_bytes()].concat())
         .collect()
 }
@@ -258,6 +263,19 @@ fn main() {
         own_options.insert(0, format!("--cache={dir}"));
         Some(dir)
     });
+    // The CPU r64m is: an Ivy Bridge, or with `--cpu=v1` what it was until R120
+    // (ADR 0022, point 5). Named by `R64M_CPU` to the first r64m, as the cache is.
+    let cpu = args.iter().take_while(|a| a.starts_with("--")).position(|a| a.starts_with("--cpu=")).map(|i| args.remove(i)["--cpu=".len()..].to_string());
+    let cpu = cpu.or_else(|| {
+        let name = std::env::var("R64M_CPU").ok().filter(|n| !n.is_empty())?;
+        own_options.insert(0, format!("--cpu={name}"));
+        Some(name)
+    });
+    match cpu.as_deref() {
+        None | Some("ivybridge") => {}
+        Some("v1") => cpu::V1.store(true, std::sync::atomic::Ordering::Relaxed),
+        Some(other) => fail(format_args!("--cpu={other}: r64m is `ivybridge` (as it is without the option) or `v1`, whole")),
+    }
     // For measuring: how often an address is arrived at before its block is made.
     let jit_hot = args.iter().take_while(|a| a.starts_with("--")).position(|a| a.starts_with("--jit-hot=")).map(|i| args.remove(i));
     let jit_hot: Option<u8> = jit_hot.and_then(|a| a["--jit-hot=".len()..].parse().ok());
@@ -347,7 +365,7 @@ fn main() {
             mem.size().trailing_zeros(),
             mem.host_page() / 1024
         );
-        println!("usage: r64m [--count] [--interpret | --jit-check] [--jit-now] [--jit-stats] [--jit-memory] [--calls] [--faults] [--quiet] [--profile] [--trace | --trace-xmm | --trace-ymm] program [arguments]");
+        println!("usage: r64m [--cpu=v1] [--count] [--interpret | --jit-check] [--jit-now] [--jit-stats] [--jit-memory] [--calls] [--faults] [--quiet] [--profile] [--trace | --trace-xmm | --trace-ymm] program [arguments]");
         return;
     };
     // The process's name is the program's, as the kernel gives it at `execve`: r64m

@@ -105,6 +105,7 @@ pub fn fx_take(c: &mut Cpu, image: &[u8; 416]) -> bool {
 impl Cpu {
     /// Floating point's state as a new program has it: the x87, MXCSR, the vector
     /// registers, and nothing of it in use.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn floats_as_new(&mut self) {
         self.x87 = x87::X87::new();
         self.mxcsr = 0x1f80;
@@ -148,6 +149,85 @@ pub fn rows() -> String {
 /// What CPUID says the processor has (leaf 1, EDX): FPU TSC CX8 CMOV CLFLUSH MMX
 /// FXSR SSE SSE2. Linux gives a new program the same word (`AT_HWCAP`).
 pub const FEATURES: u64 = 0x0788_8111;
+
+/// The CPU r64m is asked to be is the one it said it was until R120 (`--cpu=v1`):
+/// x86-64-v1 with POPCNT and LAHF, CPUID's answers as they were, and every
+/// instruction added since (R104 to R117) no instruction. Without it r64m is an
+/// Ivy Bridge (ADR 0022, point 5).
+pub static V1: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Is r64m the older CPU?
+#[inline]
+pub fn v1() -> bool {
+    V1.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What Linux gives a new program as `AT_HWCAP2`: on an Ivy Bridge, that FSGSBASE's
+/// instructions may be used (bit 1), as hal's kernel says.
+pub fn hwcap2() -> u64 {
+    if v1() { 0 } else { 2 }
+}
+
+/// CPUID's answer for a leaf and a subleaf: EAX, EBX, ECX, EDX.
+///
+/// The answers are hal's (an i7-3770K; `xtask cpuid` there, R120), each with only
+/// what r64m backs: a bit is set if hal sets it and r64m does what it promises a
+/// program in user mode. The leaves that describe the machine (its caches, its
+/// name) are hal's whole. The ledger's R120 lists every bit hal sets that is clear
+/// here, with why.
+pub fn cpuid_of(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
+    if v1() {
+        return match leaf {
+            // "GenuineIntel"
+            0 => (1, 0x756e_6547, 0x6c65_746e, 0x4965_6e69),
+            // POPCNT; and in EBX the size of what CLFLUSH flushes, 64 bytes.
+            1 => (0x0003_06a9, 0x0000_0800, 0x0080_0000, FEATURES as u32),
+            0x8000_0000 => (0x8000_0001, 0, 0, 0),
+            // long mode, SYSCALL; LAHF
+            0x8000_0001 => (0, 0, 1, 0x2000_0800),
+            _ => (0, 0, 0, 0),
+        };
+    }
+    match (leaf, sub) {
+        (0, _) => (0xd, 0x756e_6547, 0x6c65_746e, 0x4965_6e69),
+        // The family, model and stepping. EBX: 64 bytes flushed by CLFLUSH (the
+        // count of logical processors and the APIC's number are the machine's and
+        // not said: HTT is clear). ECX: SSE3 PCLMULQDQ SSSE3 CX16 SSE4.1 SSE4.2
+        // POPCNT AES XSAVE OSXSAVE AVX F16C RDRAND. EDX: FEATURES. (CLFLUSH, which
+        // does nothing here, is said because a JVM will not start without it: R047.)
+        (1, _) => (0x0003_06a9, 0x0000_0800, 0x7e98_2203, FEATURES as u32),
+        // The caches, as an i7-3770K has them: descriptors, and each level.
+        (2, _) => (0x7603_5a01, 0x00f0_b2ff, 0, 0x00ca_0000),
+        (4, 0) => (0x1c00_4121, 0x01c0_003f, 0x0000_003f, 0),
+        (4, 1) => (0x1c00_4122, 0x01c0_003f, 0x0000_003f, 0),
+        (4, 2) => (0x1c00_4143, 0x01c0_003f, 0x0000_01ff, 0),
+        (4, 3) => (0x1c03_c163, 0x03c0_003f, 0x0000_1fff, 6),
+        // FSGSBASE, and the fast REP MOVSB and STOSB (a word about speed, which
+        // is hal's word; what r64m's cost is measured, not promised).
+        (7, 0) => (0, 0x0000_0201, 0, 0),
+        // The processors' topology is the host's, not an Ivy Bridge's: not said.
+        // (The subleaf comes back in ECX, as the leaf has it.)
+        (0xb, n) => (0, 0, n & 0xff, 0),
+        // XSAVE: the x87, SSE and AVX; 832 bytes for them; XSAVEOPT; the upper
+        // halves' 256 bytes at 576.
+        (0xd, 0) => (7, 0x340, 0x340, 0),
+        (0xd, 1) => (1, 0, 0, 0),
+        (0xd, 2) => (0x100, 0x240, 0, 0),
+        (0x8000_0000, _) => (0x8000_0008, 0, 0, 0),
+        // LAHF; SYSCALL, no-execute pages, RDTSCP, long mode.
+        (0x8000_0001, _) => (0, 0, 1, 0x2810_0800),
+        // "       Intel(R) Core(TM) i7-3770K CPU @ 3.50GHz"
+        (0x8000_0002, _) => (0x2020_2020, 0x4920_2020, 0x6c65_746e, 0x2029_5228),
+        (0x8000_0003, _) => (0x6572_6f43, 0x294d_5428, 0x2d37_6920, 0x3037_3733),
+        (0x8000_0004, _) => (0x5043_204b, 0x2040_2055, 0x3035_2e33, 0x007a_4847),
+        // The second cache again; the counter of time goes at one rate whatever
+        // runs; addresses of 36 bits and of 48.
+        (0x8000_0006, _) => (0, 0, 0x0100_6040, 0),
+        (0x8000_0007, _) => (0, 0, 0, 0x100),
+        (0x8000_0008, _) => (0x3024, 0, 0, 0),
+        _ => (0, 0, 0, 0),
+    }
+}
 
 /// Why an instruction did not go on.
 #[derive(Debug, PartialEq, Eq)]
@@ -1102,28 +1182,20 @@ impl Run<'_> {
         Ok(self.c.rip)
     }
 
-    /// What r64m says it is: the CPU the traces were taken on, with only what r64m does.
+    /// What r64m says it is (`cpuid_of`).
     fn cpuid(&mut self) {
-        use crate::cpu::FEATURES;
-        let (a, b, c, d): (u64, u64, u64, u64) = match self.c.reg[RAX] as u32 {
-            // "GenuineIntel"
-            0 => (1, 0x756e_6547, 0x6c65_746e, 0x4965_6e69),
-            // FPU TSC CX8 CMOV CLFLUSH MMX FXSR SSE SSE2; POPCNT; and in EBX the size of
-            // what CLFLUSH flushes, 64 bytes. (CLFLUSH, which does nothing here, is
-            // said because a JVM will not start without it: R047.) (MMX is said because every
-            // x86-64 CPU has it and glibc will not start without: its registers and
-            // instructions are not written yet, and are owed when a program uses
-            // them. R032.)
-            1 => (0x0003_06a9, 0x0000_0800, 0x0080_0000, FEATURES),
-            0x8000_0000 => (0x8000_0001, 0, 0, 0),
-            // long mode, SYSCALL; LAHF
-            0x8000_0001 => (0, 0, 1, 0x2000_0800),
-            _ => (0, 0, 0, 0),
-        };
-        self.c.reg[RAX] = a;
-        self.c.reg[RBX] = b;
-        self.c.reg[RCX] = c;
-        self.c.reg[RDX] = d;
+        let (a, b, c, d) = crate::cpu::cpuid_of(self.c.reg[RAX] as u32, self.c.reg[RCX] as u32);
+        self.c.reg[RAX] = a as u64;
+        self.c.reg[RBX] = b as u64;
+        self.c.reg[RCX] = c as u64;
+        self.c.reg[RDX] = d as u64;
+    }
+
+    /// An instruction the older CPU has not: no instruction where r64m is asked to
+    /// be it (`--cpu=v1`).
+    #[inline]
+    fn later(&self) -> R<()> {
+        if v1() { Err(Stop::Undefined) } else { Ok(()) }
     }
 
     /// An x87 instruction (D8h to DFh). The unit touches no memory itself: the bytes
@@ -1136,6 +1208,10 @@ impl Run<'_> {
         // Sixteen bytes hold every operand but an environment and a whole unit saved,
         // which are the only ones the larger piece is cleared for.
         let env32 = !self.p66;
+        // FISTTP (DB, DD, DF /1 with memory) is SSE3's.
+        if md != 3 && r == 1 && matches!(op, 0xdb | 0xdd | 0xdf) {
+            self.later()?;
+        }
         let shape = if md == 3 { Some((0, false)) } else { x87::shape(op & 7, r, env32) };
         let Some((n, store)) = shape else {
             return Err(self.not_written());
@@ -1523,6 +1599,7 @@ impl Run<'_> {
                         // in ECX is a general protection fault.
                         match self.fb()? {
                             0xd0 => {
+                                self.later()?;
                                 if self.c.reg[RCX] as u32 != 0 {
                                     return Err(Stop::Protection);
                                 }
@@ -1533,6 +1610,7 @@ impl Run<'_> {
                             // kernel keeps in the register it reads: the number of
                             // the processor the thread is on (R117).
                             0xf9 => {
+                                self.later()?;
                                 let tsc = if COUNT.load(std::sync::atomic::Ordering::Relaxed) { self.c.steps } else { host_ticks() };
                                 self.c.reg[RAX] = tsc & 0xffff_ffff;
                                 self.c.reg[RDX] = tsc >> 32;
@@ -1673,6 +1751,7 @@ impl Run<'_> {
                             if self.reg & 7 != 6 || self.rep != 0 {
                                 return Err(Stop::Undefined);
                             }
+                            self.later()?;
                             let random = host_random();
                             self.sr(self.rm, osz, random & mask(osz));
                             self.c.rflags = self.c.rflags & !ARITH | CF;
@@ -1687,6 +1766,9 @@ impl Run<'_> {
                             return Err(Stop::Undefined);
                         }
                         if osz == 64 {
+                            // (The older CPU of `--cpu=v1` has it too, though its
+                            // CPUID does not say so: r64m had it before R108, and
+                            // HAProxy uses it without asking.)
                             // Sixteen bytes, at a multiple of sixteen or it is a
                             // general protection fault; compared and exchanged as
                             // one act, with LOCK or without (R108).
@@ -1737,6 +1819,36 @@ impl Run<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cpuid_says_nothing_hals_does_not() {
+        // hal's own answers, every leaf and subleaf (`xtask cpuid` there, R120).
+        // r64m sets no bit hal does not, on any line; and the leaves that are not
+        // of features are hal's whole.
+        let hal = include_str!("../tests/vectors/hal.cpuid");
+        let mut lines = 0;
+        for line in hal.lines() {
+            let n: Vec<u32> = line.split(' ').map(|w| u32::from_str_radix(w, 16).unwrap()).collect();
+            let (leaf, sub, theirs) = (n[0], n[1], [n[2], n[3], n[4], n[5]]);
+            let (a, b, c, d) = super::cpuid_of(leaf, sub);
+            for (ours, theirs) in [a, b, c, d].into_iter().zip(theirs) {
+                assert_eq!(ours & !theirs, 0, "leaf {leaf:x}, subleaf {sub:x}: {ours:08x} where hal has {theirs:08x}");
+            }
+            if matches!(leaf, 0 | 2 | 4 | 0xd | 0x8000_0000 | 0x8000_0002..=0x8000_0008) {
+                assert_eq!([a, b, c, d], theirs, "leaf {leaf:x}, subleaf {sub:x}");
+            }
+            lines += 1;
+        }
+        assert_eq!(lines, 36);
+        // What r64m says and hal says of the instructions added since v1.
+        let (_, _, c, _) = super::cpuid_of(1, 0);
+        for bit in [0, 1, 9, 13, 19, 20, 23, 25, 26, 27, 28, 29, 30] {
+            assert!(c >> bit & 1 != 0, "leaf 1, ECX bit {bit}");
+        }
+        // A leaf past the last is nothing.
+        assert_eq!(super::cpuid_of(0xe, 0), (0, 0, 0, 0));
+        assert_eq!(super::cpuid_of(0x8000_0009, 0), (0, 0, 0, 0));
+    }
+
     use super::*;
     use crate::mem::{R as READ, W, X};
 

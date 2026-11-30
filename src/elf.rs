@@ -25,6 +25,7 @@ const AT_SECURE: u64 = 23;
 const AT_FLAGS: u64 = 8;
 const AT_PLATFORM: u64 = 15;
 const AT_HWCAP: u64 = 16;
+const AT_HWCAP2: u64 = 26;
 const AT_CLKTCK: u64 = 17;
 const AT_EXECFN: u64 = 31;
 
@@ -399,7 +400,7 @@ pub fn first_stack(
     // file's name, the platform, the processor's features as CPUID says them, the
     // clock's ticks, no flags.
     if let Some((execfn, platform)) = named {
-        aux.extend([(AT_FLAGS, 0), (AT_HWCAP, crate::cpu::FEATURES), (AT_CLKTCK, 100), (AT_PLATFORM, platform), (AT_EXECFN, execfn)]);
+        aux.extend([(AT_FLAGS, 0), (AT_HWCAP, crate::cpu::FEATURES), (AT_HWCAP2, crate::cpu::hwcap2()), (AT_CLKTCK, 100), (AT_PLATFORM, platform), (AT_EXECFN, execfn)]);
     }
     aux.push((AT_NULL, 0));
     let mut words = Vec::with_capacity(3 + args.len() + env.len() + 2 * aux.len());
