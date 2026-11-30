@@ -180,34 +180,59 @@ fn fcntl(m: &Mem, fd: u64, cmd: u64, arg: u64) -> Result<u64, u64> {
     Ok(if cmd == F_GETFL { open_flags(done, false) } else { done })
 }
 
-/// Whether a path is the list of this process's own mappings in `/proc`: by `self`,
+/// A file of the process's own in `/proc` that is to be the guest's, not r64m's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Own {
+    /// The list of its mappings (R097).
+    Maps,
+    /// The auxiliary vector it was started with.
+    Auxv,
+}
+
+/// Which of the process's own files in `/proc` a path is, if it is one: by `self`,
 /// `thread-self` or the process's number, the process's or one of its threads'.
-fn is_own_maps(path: &[u8]) -> bool {
-    let Some(rest) = path.strip_prefix(b"/proc/").and_then(|rest| std::str::from_utf8(rest).ok()) else { return false };
+fn own_file(path: &[u8]) -> Option<Own> {
+    let rest = path.strip_prefix(b"/proc/").and_then(|rest| std::str::from_utf8(rest).ok())?;
     let mut parts = rest.split('/');
     let who = parts.next().unwrap_or("");
     if !(who == "self" || who == "thread-self" || who.parse::<u32>().is_ok_and(|n| n == std::process::id())) {
-        return false;
+        return None;
     }
     let rest: Vec<&str> = parts.collect();
-    rest == ["maps"] || (rest.len() == 3 && rest[0] == "task" && !rest[1].is_empty() && rest[1].bytes().all(|b| b.is_ascii_digit()) && rest[2] == "maps")
+    let name = match rest.as_slice() {
+        [name] => name,
+        ["task", tid, name] if !tid.is_empty() && tid.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => return None,
+    };
+    match *name {
+        "maps" => Some(Own::Maps),
+        "auxv" => Some(Own::Auxv),
+        _ => None,
+    }
 }
 
-/// `open` and `openat`. The list of the process's own mappings is the guest's, not
-/// r64m's (R097): written into a file of memory, and that opened.
+/// `open` and `openat`. The list of the process's own mappings (R097) and its
+/// auxiliary vector are the guest's, not r64m's: written into a file of memory, and
+/// that opened.
 fn open(m: &mut Mem, s: &Sys, dir: u64, path: u64, flags: u64, mode: u64) -> Result<u64, u64> {
     const CLOEXEC: u64 = 0o2000000;
-    if !is_own_maps(&string(m, path, 4096)?) {
+    let Some(own) = own_file(&string(m, path, 4096)?) else {
         return raw(libc::SYS_openat, [dir, p(m, path)?, open_flags(flags, true), mode, 0, 0]);
-    }
-    m.sync();
-    let heap = {
-        let p = s.proc();
-        (p.brk_start, p.brk)
     };
-    let host = std::fs::read_to_string("/proc/self/maps").map_err(|e| e.raw_os_error().map_or(EFAULT, |n| n as u64))?;
-    let text = super::maps_text(m.regions(), &host, m.base() as u64, m.size(), heap, m.size() - super::PAGE - 1);
-    let fd = unsafe { libc::memfd_create(c"maps".as_ptr(), if flags & CLOEXEC != 0 { libc::MFD_CLOEXEC } else { 0 }) };
+    let text = match own {
+        Own::Maps => {
+            m.sync();
+            let heap = {
+                let p = s.proc();
+                (p.brk_start, p.brk)
+            };
+            let host = std::fs::read_to_string("/proc/self/maps").map_err(|e| e.raw_os_error().map_or(EFAULT, |n| n as u64))?;
+            super::maps_text(m.regions(), &host, m.base() as u64, m.size(), heap, m.size() - super::PAGE - 1).into_bytes()
+        }
+        Own::Auxv => s.proc().auxv.clone(),
+    };
+    let name = if own == Own::Maps { c"maps" } else { c"auxv" };
+    let fd = unsafe { libc::memfd_create(name.as_ptr(), if flags & CLOEXEC != 0 { libc::MFD_CLOEXEC } else { 0 }) };
     if fd < 0 {
         return Err(errno());
     }
