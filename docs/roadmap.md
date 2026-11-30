@@ -37,6 +37,23 @@ What makes it safe to retire an x86 machine.
   that one that stops running is seen at once.
 - Every release measured on Graviton beside QEMU and the host's own code (R093), so
   that a slower release is seen before it is released.
+- **Where images are really run** (planned, not tried yet). Everything so far is
+  `docker run` on one host. An orchestrator adds what that does not show: limits
+  on memory and processors that a program reads to size itself (a JVM's heap),
+  the signal that stops a task and the time it is given, and an image of several
+  architectures, of which an Arm node takes Arm's unless x86-64's is asked for
+  by name.
+  - ECS on EC2 and EKS, on Graviton nodes: r64m is registered with the node's
+    kernel as QEMU is (`binfmt_misc`: at the instance's start, or by a privileged
+    DaemonSet). One image under ECS on EC2 first.
+  - Fargate gives no node to register with. What could run there is another
+    thing: an Arm image that holds r64m and an x86-64 file system, with r64m as
+    its first program. That is not "unchanged images", and is only noted.
+- **The Arm it needs, said**: r64m's own code uses instructions that the first
+  Armv8 has not (the atomics of Armv8.1 for CMPXCHG16B, the ordered loads of
+  Armv8.3 on hosts without x86's order of memory). Apple's processors and
+  Graviton 2 and later have them. What r64m does on a host without them is not
+  tried; the least Arm it runs on is to be found and written in the README.
 
 ## 2. Breadth: everything an Ivy Bridge has, at once
 
