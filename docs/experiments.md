@@ -9386,3 +9386,8 @@ line.**
   an address (r64m: a general protection fault, by the manual). Both end in a
   signal: with the faults.
 - CPUID does not say any of the three yet.
+- A mistake, found the same day while R118's suite ran: the commit of this result
+  did not build for Linux (`getentropy` is not in the `libc` crate for musl), and
+  that was not seen because only the tests of this machine had been run, not
+  `cargo xtask ci`, which builds for the container. On Linux the random bytes are
+  `getrandom`'s now, and `cargo xtask ci` passes.

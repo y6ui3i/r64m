@@ -391,7 +391,14 @@ pub static COUNT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// Eight random bytes of the host's.
 fn host_random() -> u64 {
     let mut bytes = [0u8; 8];
-    unsafe { libc::getentropy(bytes.as_mut_ptr() as *mut libc::c_void, 8) };
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::getrandom(bytes.as_mut_ptr() as *mut libc::c_void, 8, 0)
+    };
+    #[cfg(not(target_os = "linux"))]
+    unsafe {
+        libc::getentropy(bytes.as_mut_ptr() as *mut libc::c_void, 8)
+    };
     u64::from_le_bytes(bytes)
 }
 
