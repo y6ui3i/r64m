@@ -9887,3 +9887,60 @@ rows are in.
   stage begins, and the next card is Graviton with QEMU and box64 on the works
   there are, then the JIT's own cost (`compile` is 2.6 times native here).
 - **Cut-off**: today.
+
+**Result (2026-12-01): one of the seven, and it is large. SHA-256 by OpenSSL is 150 times slower by the Ivy Bridge than by v1, and it is a work of `bench` now.**
+
+The seven, once each on the Mac (the guest's own clock around the work, seconds;
+the instructions run outside blocks, of all):
+
+| | work | native | Ivy Bridge | `--cpu=v1` | outside blocks, Ivy | outside blocks, v1 |
+|---|---|---|---|---|---|---|
+| A | SHA-256 of 64 MB | 0.047 | 82.6 | 0.317 | 817 million of 2,293 (36%) | 2 million of 3,036 |
+| B | strings searched, split, joined | 0.157 | 0.237 | 0.199 | 0.6% | 0.5% |
+| C | bytes copied, replaced | 0.040 | 0.063 | 0.060 | 9.2% | 9.0% |
+| D | JSON written and read | 0.091 | 0.282 | 0.294 | 1.0% | 0.1% |
+| E | numbers formatted, rounded | 0.117 | 0.439 | 0.450 | 0.2% | 0.1% |
+| F | zlib's compression, CRC-32 | 0.013 | 0.450 | 0.452 | 4.5% | 1.8% |
+| G | strings sorted | 0.069 | 0.103 | 0.094 | 0.5% | 0.2% |
+
+- B and G looked 19% and 9% slower by the Ivy Bridge at that one run. Five runs
+  each say they are not: B 0.179 to 0.225 and 0.178 to 0.213, G 0.090 to 0.099
+  and 0.090 to 0.105. The new rows the interpreter ran in them are the four of
+  `start` (R121) and a few dozen more. So the hypothesis for B, C, G holds, and
+  E's ROUNDSD and F's PCLMULQDQ are not there to be seen.
+- **A**, as the hypothesis said, and more than was thought. As a work of `bench`
+  (`sha256`: `python3 -c` of the same, 3 rounds, medians): 51.2 s by the Ivy
+  Bridge, 0.351 s by v1 (146 times), 1.08 s by OrbStack's QEMU, 0.046 s
+  natively. By v1 r64m is 3 times as fast as that QEMU; by the Ivy Bridge it is
+  49 times slower than it. (Native is not the same work: the arm64 OpenSSL has
+  the Arm's own SHA-256 instructions, which an Ivy Bridge has no kin of.)
+- What the interpreter ran in A (`--jit-why`, of 4 MB: 57 million of 237 outside
+  blocks): SHRD by a constant (`0f ac`) 25.2 million, which is no new
+  instruction but one never put into blocks, OpenSSL's AVX rounds using it for
+  their rotations; then, all behind VEX at 128 bits: PXOR 6.3 million, PADDD
+  4.2, the shifts of group 72h (PSRLD 3.9, PSLLD 1.6) and 73h (PSRLQ 3.1),
+  PSHUFB 1.8, PSHUFD 1.6, PALIGNR 1.6, MOVDQA's store 1.0, MOVDQU's load 0.3.
+  Eleven rows and SHRD are all of it.
+- What it costs is not only the interpreter's own time: each of those
+  instructions ends a block and the next begins where no block does (37.4
+  million blocks entered for 180 million instructions in them, 37.3 million
+  ways out arriving "where no block begins"). 51 s over 817 million
+  instructions is about 60 ns each, far more than the interpreter takes for one
+  instruction of a trace. How those 60 ns divide (leaving, the flags settled,
+  the look for a block, the interpreter itself) was not measured.
+- F is 34 times native by both CPUs, with 2% to 5% outside blocks: not the
+  raised CPU's, and not looked into (the arm64 zlib may have the Arm's CRC-32
+  and r64m's x86 one a table; said, not shown).
+- A mistake of the way, caught: the first `sha256` round said QEMU took 54.4 s,
+  the same as r64m. r64m was still registered with `binfmt_misc` (the command
+  that takes it off was piped to `head -1`, which ended it before it did), so
+  the side called `qemu` was r64m. Taken off for certain, shown by `xtask
+  status`, and that side run again: 1.08 s. R121's QEMU times were taken with
+  r64m off (its status was printed then).
+
+**Next**: SHRD and the eleven VEX rows into blocks, with `sha256` as the measure
+and v1's 0.35 s as what there is to reach; and, as a thing of its own, what an
+instruction left to the interpreter costs when it is in a loop (60 ns), since
+every row not yet translated pays it. Until then a program that takes OpenSSL's
+or another library's AVX paths is far slower by r64m's default CPU than by
+`--cpu=v1`: said in the README with this pull request.

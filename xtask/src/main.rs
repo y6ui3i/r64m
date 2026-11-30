@@ -457,7 +457,7 @@ struct Work {
     command: &'static [&'static str],
 }
 
-const WORKS: [Work; 4] = [
+const WORKS: [Work; 5] = [
     // One compilation alone: GCC's cc1 -O2 on a file of NetHack's (R070).
     Work { name: "compile", image: BENCH_IMAGE, rounds: 8, command: &["/usr/libexec/gcc/x86_64-alpine-linux-musl/14.2.0/cc1", "-quiet", "-O2", "-std=gnu17", "-w", "/bench/apply.i", "-o", "/tmp/out.s"] },
     // A small program compiled and linked: many short processes (the driver, cc1, as, ld).
@@ -466,6 +466,9 @@ const WORKS: [Work; 4] = [
     Work { name: "build", image: BENCH_IMAGE, rounds: 3, command: &["/bin/sh", "-c", "rm -rf /tmp/nh && cp -a /src/NetHack-3.6.7 /tmp/nh && cd /tmp/nh && make all > /dev/null 2>&1"] },
     // Python started and ended at once (R080).
     Work { name: "start", image: PYTHON, rounds: 10, command: &["/usr/local/bin/python3", "-c", "pass"] },
+    // SHA-256 of 64 MB by OpenSSL, which chooses its rounds by CPUID: the one work the
+    // CPU r64m says it is changes (R122).
+    Work { name: "sha256", image: PYTHON, rounds: 3, command: &["/usr/local/bin/python3", "-c", "import hashlib; hashlib.sha256(b'x' * (64 << 20)).hexdigest()"] },
 ];
 
 /// The load the kernel says, the mean of the last minute: a measure taken while
