@@ -37,7 +37,29 @@ What makes it safe to retire an x86 machine.
 - Every release measured on Graviton beside QEMU and the host's own code (R093), so
   that a slower release is seen before it is released.
 
-## 2. Speed: fewer times the host's own code
+## 2. Breadth: everything an Ivy Bridge has, at once
+
+([0022](adr/0022-every-instruction-of-ivy-bridge.md).) Added a few at a
+time, new instructions touch the same places again and again (the decoder, the state,
+the signal frame, CPUID), and each step is a processor no real machine is. So: all
+of it first, in the interpreter, each instruction held to the real machine (an Ivy
+Bridge); CPUID raised once, when all of it is there; then the JIT, for what is
+counted as slow.
+
+- The decoder and the instruction table take VEX from the start; what there is
+  (SSE, SSE2) moves into the table first.
+- x86-64-v2: SSE3, SSSE3, SSE4.1, SSE4.2, POPCNT, CMPXCHG16B, LAHF/SAHF (RHEL 9's
+  generation).
+- AES-NI and PCLMULQDQ.
+- AVX, the first generation (VEX, the YMM state, XSAVE, the signal frame), and F16C.
+- CPUID says Ivy Bridge (`--cpu=v1` says the old one, for measuring and as a way
+  back). The images of [images.md](images.md) run again, and
+  `mongo:7`'s `mongod`, which stopped for want of AVX (R097), is tried again.
+- `--jit-why` counts what the interpreter is left with; those go into blocks. AES
+  and PCLMULQDQ have Arm's nearly one for one (`AESE`/`AESMC`, `PMULL`); SSE4.2's
+  string comparisons have none and may stay the interpreter's.
+
+## 3. Speed: fewer times the host's own code
 
 Measured against the same work built for arm64 on the same host (R082, R093).
 
@@ -48,23 +70,13 @@ Measured against the same work built for arm64 on the same host (R082, R093).
 - Threads on hosts without x86's order of memory (Graviton): fewer ordered loads and
   stores where none is needed.
 - The first run of a program cheaper (R089 to R092).
-
-## 3. Breadth: x86-64-v2, then the extensions that pay
-
-Each instruction verified on the real machine (an Ivy Bridge, which has all of v2),
-and CPUID raised only after.
-
-- x86-64-v2: SSE3, SSSE3, SSE4.1, SSE4.2, POPCNT, CMPXCHG16B, LAHF/SAHF (RHEL 9's
-  generation). Chosen by what real images run (`--jit-why` counts what is left to
-  the interpreter).
-- AES-NI and PCLMULQDQ, which Arm has nearly one for one (`AESE`/`AESMC`, `PMULL`):
-  TLS is where they show.
-- Where Arm has no counterpart (SSE4.2's string comparisons), the interpreter.
+- The numbers against QEMU taken again once CPUID is raised (stage 2): libraries
+  then choose other instructions, and what is slow changes.
 
 ## Later
 
-- x86-64-v3 (AVX, AVX2, BMI, FMA): it needs a real machine of Haswell's generation or
-  later to be held to.
+- x86-64-v3 (AVX2, BMI, FMA, MOVBE, LZCNT): it needs a real machine of Haswell's
+  generation or later to be held to.
 - Long-running servers, and a boundary of security: wished for, not begun
   ([0008](adr/0008-a-programs-memory-is-the-hosts.md) says r64m is not one today).
 - The cache's size kept within a limit; translations shared through memory in a
