@@ -253,6 +253,18 @@ impl Code {
         self.put(2, false, "0f", 0x6f, &mem(x, at), None);
     }
 
+    /// MOVQ to MMX register `m` from the data at `at`.
+    fn load_mm(&mut self, m: u8, at: usize) {
+        self.bytes.extend([0x0f, 0x6f]);
+        self.bytes.extend(mem(m, at));
+    }
+
+    /// MOVQ to RAX from MMX register `m`: a trace's line has no MMX registers, so a
+    /// result in one is shown there.
+    fn show_mm(&mut self, m: u8) {
+        self.bytes.extend([0x48, 0x0f, 0x7e, 0xc0 | m << 3]);
+    }
+
     /// MOV to general register `r` (RAX 0, RCX 1) from the data at `at`.
     fn load_general(&mut self, r: u8, at: usize) {
         self.bytes.extend([0x48, 0x8b]);
@@ -443,6 +455,93 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
                     }
                     c.row(wide, &if form == 0 { regs(0, 1).to_vec() } else { mem(0, b) }, byte);
                 }
+            }
+            // With MMX registers (R118): as the rows of XMM registers above, a
+            // result in an MMX register shown in RAX.
+            "PQ" => {
+                c.load_mm(0, a);
+                c.load_mm(1, b);
+                c.row(false, &regs(0, 1), byte);
+                c.show_mm(0);
+                c.load_mm(0, a);
+                c.row(false, &mem(0, b), byte);
+                c.show_mm(0);
+            }
+            "QP" => {
+                c.load_mm(0, a);
+                c.load_mm(1, b);
+                c.row(false, &regs(0, 1), byte);
+                c.show_mm(1);
+                c.row(false, &mem(0, b), byte);
+                c.load_general(1, b);
+            }
+            "MP" => {
+                c.load_mm(0, a);
+                c.row(false, &mem(0, b), byte);
+                c.load_general(1, b);
+            }
+            "PE" | "PEw" => {
+                c.load_mm(0, a);
+                c.load_general(0, g);
+                c.row(wide, &regs(0, 0), byte);
+                c.show_mm(0);
+                c.load_mm(0, a);
+                c.row(wide, &mem(0, g), byte);
+                c.show_mm(0);
+            }
+            "EP" => {
+                c.load_mm(0, a);
+                c.load_general(0, g);
+                c.row(wide, &regs(0, 0), byte);
+                c.row(wide, &mem(0, b), byte);
+                c.load_general(1, b);
+            }
+            "GN" => {
+                c.load_mm(1, b);
+                c.load_general(0, g);
+                c.row(wide, &regs(0, 1), byte);
+            }
+            "PN" => {
+                // MASKMOVQ: lea rdi, [rsi + b]; the mask is what was there.
+                c.bytes.extend([0x48, 0x8d]);
+                c.bytes.extend(mem(7, b));
+                c.load_mm(0, a);
+                c.load_mm(1, b);
+                c.row(false, &regs(0, 1), byte);
+                c.load_general(1, b);
+            }
+            "N" => {
+                let kinds: &[u8] = if row.op == 0x73 { &[2, 6] } else { &[2, 4, 6] };
+                let count = if trial % 2 == 0 { byte.map(|n| n % 70) } else { byte };
+                for &kind in kinds {
+                    c.load_mm(1, b);
+                    c.row(false, &regs(kind, 1), count);
+                    c.show_mm(1);
+                }
+            }
+            "PW" | "PWd" => {
+                c.load(1, b);
+                c.row(false, &regs(0, 1), byte);
+                c.show_mm(0);
+                c.row(false, &mem(3, b), byte);
+                c.show_mm(3);
+            }
+            "VQ" => {
+                c.load(0, a);
+                c.load_mm(1, b);
+                c.row(false, &regs(0, 1), byte);
+                c.load(0, a);
+                c.row(false, &mem(0, b), byte);
+            }
+            "VN" => {
+                c.load(0, a);
+                c.load_mm(1, b);
+                c.row(false, &regs(0, 1), byte);
+            }
+            "PU" => {
+                c.load(1, b);
+                c.row(false, &regs(0, 1), byte);
+                c.show_mm(0);
             }
             "Own" => return None,
             other => panic!("{}: no case is written for the operands {other}", row.name),
@@ -1077,9 +1176,111 @@ fn fsgsbase() -> Vec<u8> {
     file(data, code)
 }
 
+/// MMX registers and the x87 whose registers they are (R118): what FXSAVE says of
+/// the x87 (its control and status words, its tags, each register's fraction and
+/// exponent) after an MMX instruction of each kind and after EMMS, and what XSAVE
+/// says is in use.
+fn mmx(emms_first: bool) -> Vec<u8> {
+    // An area at 0 (1024 bytes of 5Ah), operands from 1024.
+    let mut data = vec![0x5au8; 1024];
+    let mut random = Random(0x3333);
+    for _ in 0..16 {
+        data.extend(random.next().to_le_bytes());
+    }
+    let op = 1024;
+    let mut code = begun();
+    // XSAVE of everything, and its header's first word to RAX.
+    let in_use = |code: &mut Vec<u8>| {
+        code.extend([0xb8, 7, 0, 0, 0, 0x31, 0xd2, 0x0f, 0xae]);
+        code.extend(mem(4, 0));
+        general(code, 0, 512);
+    };
+    // FXSAVE, and the x87's part read back.
+    let seen = |code: &mut Vec<u8>| {
+        code.extend([0x0f, 0xae]);
+        code.extend(mem(0, 0));
+        // mov eax, [rsi]: the control and status words; movzx ecx, byte [rsi + 4]:
+        // the tags.
+        code.push(0x8b);
+        code.extend(mem(0, 0));
+        code.extend([0x0f, 0xb6]);
+        code.extend(mem(1, 4));
+        for i in 0..8 {
+            // mov rdx, [the register's fraction]; movzx ebx, word [its exponent]
+            general(code, 2, 32 + 16 * i);
+            code.extend([0x0f, 0xb7]);
+            code.extend(mem(3, 40 + 16 * i));
+        }
+    };
+    let mm = |code: &mut Vec<u8>, bytes: &[u8]| code.extend(bytes);
+    // A new program: nothing in use. Then EMMS and a load of an MMX register, either
+    // first: each alone is to say the x87 is in use.
+    in_use(&mut code);
+    for step in 0..2 {
+        if (step == 0) == emms_first {
+            mm(&mut code, &[0x0f, 0x77]);
+        } else {
+            code.extend([0x0f, 0x6f]); // movq mm3, [op]
+            code.extend(mem(3, op));
+        }
+        in_use(&mut code);
+        seen(&mut code);
+    }
+    // The x87 with two numbers on its stack; then instructions of MMX registers: one
+    // that writes a register, one that only reads one, a store, and EMMS.
+    for kind in 0..6 {
+        mm(&mut code, &[0xdb, 0xe3, 0xd9, 0xe8, 0xd9, 0xeb]); // fninit; fld1; fldpi
+        seen(&mut code);
+        match kind {
+            0 => {
+                code.extend([0x0f, 0x6e]); // movd mm0, [op + 8]
+                code.extend(mem(0, op + 8));
+            }
+            1 => mm(&mut code, &[0x0f, 0xd7, 0xc5]), // pmovmskb eax, mm5
+            2 => {
+                code.extend([0x0f, 0x7f]); // movq [op + 64], mm6
+                code.extend(mem(6, op + 64));
+            }
+            3 => mm(&mut code, &[0x0f, 0xfc, 0xca]), // paddb mm1, mm2
+            4 => mm(&mut code, &[0xf3, 0x0f, 0xd6, 0xc7]), // movq2dq xmm0, mm7
+            _ => mm(&mut code, &[0xf2, 0x0f, 0xd6, 0xe1]), // movdq2q mm4, xmm1
+        }
+        seen(&mut code);
+        mm(&mut code, &[0x0f, 0x77]);
+        seen(&mut code);
+    }
+    // The conversions from an MMX register or memory: with the x87's stack as above.
+    for kind in 0..6 {
+        mm(&mut code, &[0xdb, 0xe3, 0xd9, 0xe8, 0xd9, 0xeb]);
+        match kind {
+            0 => {
+                code.extend([0x0f, 0x2a]); // cvtpi2ps xmm0, [op]
+                code.extend(mem(0, op));
+            }
+            1 => {
+                code.extend([0x66, 0x0f, 0x2a]); // cvtpi2pd xmm0, [op]
+                code.extend(mem(0, op));
+            }
+            2 => mm(&mut code, &[0x0f, 0x2a, 0xc1]), // cvtpi2ps xmm0, mm1
+            3 => mm(&mut code, &[0x66, 0x0f, 0x2a, 0xc1]), // cvtpi2pd xmm0, mm1
+            4 => {
+                code.extend([0x0f, 0x2d]); // cvtps2pi mm2, [op + 16]
+                code.extend(mem(2, op + 16));
+            }
+            _ => mm(&mut code, &[0x66, 0x0f, 0x2c, 0xd0]), // cvttpd2pi mm2, xmm0
+        }
+        seen(&mut code);
+    }
+    in_use(&mut code);
+    code.extend(ENDED);
+    file(data, code)
+}
+
 /// The cases that are not made from rows.
 pub fn others() -> Vec<Other> {
     vec![
+        Other { name: "v_mmx", what: "emms, and the x87 after instructions of MMX registers", program: mmx(true) },
+        Other { name: "v_mmx_first", what: "the same, an MMX register loaded before the first emms", program: mmx(false) },
         Other { name: "v_fsgsbase", what: "rdfsbase, rdgsbase, wrfsbase, wrgsbase", program: fsgsbase() },
         Other { name: "v_xsave", what: "xgetbv, xsave, xsaveopt, xrstor", program: xsave() },
         Other { name: "v_vzero", what: "vzeroupper, vzeroall", program: vzero() },

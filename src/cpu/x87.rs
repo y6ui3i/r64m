@@ -364,8 +364,10 @@ impl X87 {
         X87 { reg: [Value::F(0.0); 8], empty: 0xff, top: 0, cond: 0, cw: 0x037f }
     }
 
+    /// FNINIT: the control and status words and the tags as new. What the registers
+    /// hold stays, as on the CPU (seen through FXSAVE on hal, R118).
     fn reset(&mut self) {
-        *self = X87::new();
+        *self = X87 { reg: self.reg, ..X87::new() };
     }
 
     fn phys(&self, i: u8) -> usize {
@@ -939,6 +941,33 @@ impl X87 {
 
     /// The control word, the status word, a bit for each register in use, and the eight
     /// registers from ST(0) as 80-bit values.
+    // ---- MMX: the registers by their own numbers (R118) --------------------------------
+
+    /// What every MMX instruction but EMMS does to the unit: the stack begins at
+    /// register 0, and every register is in use.
+    pub fn mmx_touched(&mut self) {
+        self.top = 0;
+        self.empty = 0;
+    }
+
+    /// MMX register `i`: the low 64 bits of the x87 register of that number.
+    pub fn mmx(&self, i: usize) -> u64 {
+        match self.reg[i] {
+            Value::F(v) => f64_to_f80(v).0,
+            Value::X(m, _) => m,
+        }
+    }
+
+    /// Written: the 64 bits, under an exponent and sign of all ones.
+    pub fn set_mmx(&mut self, i: usize, v: u64) {
+        self.reg[i] = Value::X(v, 0xffff);
+    }
+
+    /// EMMS: every register empty.
+    pub fn emms(&mut self) {
+        self.empty = 0xff;
+    }
+
     pub fn fx_get(&self) -> (u16, u16, u8, [(u64, u16); 8]) {
         (self.cw, self.status(), !self.empty, std::array::from_fn(|i| self.raw80(i as u8)))
     }
