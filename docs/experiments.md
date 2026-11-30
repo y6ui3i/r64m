@@ -8356,3 +8356,39 @@ both write the traces kept. New traces are taken with it from here on.**
   the registers.
 - Not done here: the line does not grow (YMM, the whole of MXCSR), and no trace is
   kept in this repository yet. Both come with the first new cases.
+
+## R103: every row of the table held to hal, the rows there are first (2026-11-30)
+
+0022, point 4: "the table is the list of what must be tested". Before a new
+instruction is added, the way a row is held to the real machine is built and put to
+the 175 rows there are. They were held to hal so far by nine traces written by hand
+and by whatever the images run.
+
+- **What is built**: each row says its operands (a register or memory of which
+  width, a general register, a byte after). `r64m --rows` lists the rows. A
+  generator (Rust, in `tests/`, shared with `xtask`) makes for each row a small
+  static program: operands loaded from data (the words that break things among
+  random ones, a fixed seed), the instruction with a register and with memory, and
+  what it stored read back, so that everything it did is in a register. `cargo
+  xtask vectors HOST` takes each program's trace on hal with the oracle (R102) and
+  keeps it in `tests/vectors/`; the test `vectors` runs r64m on the same program
+  and compares, and fails for a row that has no trace.
+- **Hypothesis**: most rows are hal's on every line. Some are not, in ways known
+  and owed (0015's "Not yet": arithmetic does not round as MXCSR says; the six
+  status bits, which the trace's line leaves out) and in ways not known. The forms
+  R101 left (MOVLPD and MOVHPD with a register) are not instructions on hal.
+- **What is changed from before**: the cases are made from the table, one for
+  every row, where before they were written by hand for what was thought of.
+  MXCSR is left as the kernel starts it (round to nearest, everything masked):
+  the rounding modes and the status bits come with the work on MXCSR, their own
+  step.
+- **Next move for each result**:
+  - A row is hal's → its trace is kept, the test holds it
+  - A row differs in a result → r64m's function is wrong: fixed here if it is a
+    matter of that function; if it is a matter of something larger (a kind of
+    number treated wrongly everywhere), written down with the rows it touches,
+    the trace kept, and the row named in the test as waiting, with what for
+  - hal refuses a form the table has → the row or the form is taken out
+  - The traces are too large to keep (more than a few megabytes in all) → fewer
+    operands a row, said
+- **Cut-off**: today for the rows there are; new instructions are the next step.
