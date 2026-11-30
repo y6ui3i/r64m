@@ -16,6 +16,7 @@ use crate::mem::{Access, Fault, Mem};
 
 mod approx;
 mod sse;
+mod strings;
 mod x87;
 
 pub const CF: u64 = 0x0001;

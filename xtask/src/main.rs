@@ -788,6 +788,7 @@ fn main() {
         "oracle" => oracle::oracle(args),
         "vectors" => oracle::vectors(args),
         "approx" => oracle::approx(&args),
+        "strings" => oracle::strings(&args),
         "step" => oracle::step(&args),
         "waits" => {
             print!("{}", who_waits());

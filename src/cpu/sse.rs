@@ -12,7 +12,7 @@
 //!
 //! All of it is as g64m has it, which is as the real CPU's traces have it.
 
-use super::{sx, Run, Stop, ARITH, CF, PF, R, RDI, ZF};
+use super::{sx, Run, Stop, ARITH, CF, PF, R, RAX, RCX, RDI, RDX, ZF};
 
 const LOW32: u64 = 0xffff_ffff;
 
@@ -500,6 +500,13 @@ pub(super) enum Ops {
     U,
     /// An XMM register; a general register or 16 bits of memory (PINSRW).
     VEw,
+    /// The two strings of SSE4.2's comparisons: an XMM register; an XMM register or
+    /// 128 bits of memory; and, not written in the instruction, RAX and RDX for
+    /// their lengths, RCX or XMM0 for the answer.
+    Str,
+    /// A general register of 32 or 64 bits; a general register or memory of 8, 16,
+    /// 32 or 64 bits (CRC32).
+    GE,
     /// Not of one form: read by the instruction's own function (group 15).
     Own,
 }
@@ -700,6 +707,9 @@ pub(super) static MAP_0F38: &[Row] = &[
     row(1, 0x3c, "pmaxsb", Ops::VW, |r, f| r.sse41(f)), row(1, 0x3d, "pmaxsd", Ops::VW, |r, f| r.sse41(f)),
     row(1, 0x3e, "pmaxuw", Ops::VW, |r, f| r.sse41(f)), row(1, 0x3f, "pmaxud", Ops::VW, |r, f| r.sse41(f)),
     row(1, 0x40, "pmulld", Ops::VW, |r, f| r.sse41(f)), row(1, 0x41, "phminposuw", Ops::VW, |r, f| r.sse41(f)),
+    // SSE4.2's sum of bytes (R107). (Without F2h these two opcodes are MOVBE, which
+    // an Ivy Bridge has not.)
+    row(3, 0xf0, "crc32 of a byte", Ops::GE, |r, f| r.crc32(f)), row(3, 0xf1, "crc32", Ops::GE, |r, f| r.crc32(f)),
     // SSE4.2's packed integer (R106).
     row(1, 0x37, "pcmpgtq", Ops::VW, |r, f| r.sse41(f)),
 ];
@@ -719,6 +729,9 @@ pub(super) static MAP_0F3A: &[Row] = &[
     byte(1, 0x22, "pinsrd, pinsrq", Ops::VE, |r, f| r.pinsr(f)),
     byte(1, 0x40, "dpps", Ops::VW, |r, f| r.dot(f)), byte(1, 0x41, "dppd", Ops::VW, |r, f| r.dot(f)),
     byte(1, 0x42, "mpsadbw", Ops::VW, |r, f| r.mpsadbw(f)),
+    // SSE4.2's comparisons of strings (R107).
+    byte(1, 0x60, "pcmpestrm", Ops::Str, |r, f| r.pcmpstr(f)), byte(1, 0x61, "pcmpestri", Ops::Str, |r, f| r.pcmpstr(f)),
+    byte(1, 0x62, "pcmpistrm", Ops::Str, |r, f| r.pcmpstr(f)), byte(1, 0x63, "pcmpistri", Ops::Str, |r, f| r.pcmpstr(f)),
 ];
 
 /// The maps, each with the bytes it is behind as `r64m --rows` writes them.
@@ -1744,6 +1757,48 @@ impl Run<'_> {
             v[k] = if f.op == 0x40 { dpps(a, b[k], byte) } else { dppd(a, b[k], byte) };
         }
         self.put(f, self.reg, v);
+        Ok(())
+    }
+
+    /// PCMPESTRM, PCMPESTRI, PCMPISTRM, PCMPISTRI: the comparison is
+    /// `strings::compare`; the two with E are given the strings' lengths in RAX and
+    /// RDX, the two with I find them by a zero; the answer is an index in RCX (its
+    /// upper half cleared) or a mask in XMM0.
+    fn pcmpstr(&mut self, f: &Form) -> R<()> {
+        let whole = |x: Lane| (x[1] as u128) << 64 | x[0] as u128;
+        let (first, second) = (whole(self.lane(self.reg, 0)), whole(self.second(0)?));
+        let byte = self.fb()? as u8;
+        let lengths = (f.op < 0x62).then_some((self.c.reg[RAX], self.c.reg[RDX], f.w));
+        let compared = super::strings::compare(first, second, lengths, byte);
+        self.c.rflags = self.c.rflags & !ARITH | compared.flags;
+        if f.op & 1 != 0 {
+            self.c.reg[RCX] = compared.index(byte) as u64;
+        } else {
+            let mask = compared.mask(byte);
+            self.put128(f, 0, [mask as u64, (mask >> 64) as u64]);
+        }
+        Ok(())
+    }
+
+    /// CRC32: the sum (CRC-32C, the polynomial 11EDC6F41h) in the register's low
+    /// half, gone on over the bytes of the second operand, the lowest first. The
+    /// register's upper half is cleared.
+    fn crc32(&mut self, f: &Form) -> R<()> {
+        let w = match f.op {
+            0xf0 => 8,
+            _ if f.w => 64,
+            _ if self.p66 => 16,
+            _ => 32,
+        };
+        let v = self.rm_get(w)?;
+        let mut sum = self.c.reg[self.reg] as u32;
+        for i in 0..w / 8 {
+            sum ^= (v >> (8 * i)) as u8 as u32;
+            for _ in 0..8 {
+                sum = sum >> 1 ^ (0x82f6_3b78 & 0u32.wrapping_sub(sum & 1));
+            }
+        }
+        self.c.reg[self.reg] = sum as u64;
         Ok(())
     }
 

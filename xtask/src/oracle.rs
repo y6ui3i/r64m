@@ -439,3 +439,158 @@ pub fn approx(args: &[String]) -> bool {
     #[cfg(not(target_arch = "x86_64"))]
     fail(format_args!("approx {args:?}: the tables are the CPU's own, and this is not an x86-64 host"))
 }
+
+// ---- The four string comparisons of SSE4.2 (R107) -------------------------------------
+
+#[path = "../../src/cpu/strings.rs"]
+#[allow(dead_code)]
+mod strings;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod strings_cpu {
+    use std::arch::asm;
+    use std::arch::x86_64::*;
+    use std::ffi::{c_int, c_long, c_void};
+
+    unsafe extern "C" {
+        fn mmap(at: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: c_long) -> *mut c_void;
+    }
+
+    /// A page that can be written and run, for the instruction to be tried.
+    pub fn page() -> *mut u8 {
+        // PROT_READ | PROT_WRITE | PROT_EXEC; MAP_PRIVATE | MAP_ANONYMOUS.
+        let p = unsafe { mmap(std::ptr::null_mut(), 4096, 7, 0x22, -1, 0) };
+        assert!(p as isize != -1, "no page for the instruction");
+        p as *mut u8
+    }
+
+    /// What the CPU left: RCX, XMM0, and the flags CF, ZF, SF, OF, PF, AF as bits 0,
+    /// 6, 7, 11, 2, 4 of a word, where RFLAGS has them.
+    pub struct Left {
+        pub rcx: u64,
+        pub xmm0: u128,
+        pub flags: u64,
+    }
+
+    /// Runs `66 [48] 0F 3A op CA byte`: the instruction with XMM1 its first operand
+    /// and XMM2 its second, written into `page` and called.
+    pub fn run(page: *mut u8, op: u8, wide: bool, byte: u8, first: u128, second: u128, rax: u64, rdx: u64) -> Left {
+        let mut code = vec![0x66];
+        if wide {
+            code.push(0x48);
+        }
+        // Then LAHF and SETO AL, so that the flags come back in AX; and RET.
+        code.extend([0x0f, 0x3a, op, 0xca, byte, 0x9f, 0x0f, 0x90, 0xc0, 0xc3]);
+        let (mut rcx, mut flags) = (0x5a5a_5a5a_5a5a_5a5au64, rax);
+        let mut xmm0: __m128i;
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+            let (a, b) = (std::mem::transmute::<u128, __m128i>(first), std::mem::transmute::<u128, __m128i>(second));
+            asm!(
+                "call {f}",
+                f = in(reg) page,
+                inout("rax") flags,
+                inout("rdx") rdx => _,
+                inout("rcx") rcx,
+                inout("xmm0") _mm_set1_epi8(0x5a) => xmm0,
+                in("xmm1") a,
+                in("xmm2") b,
+            );
+            // AH has SF, ZF, AF, PF, CF where RFLAGS's low byte has them; AL is OF.
+            let left = Left { rcx, xmm0: std::mem::transmute::<__m128i, u128>(xmm0), flags: (flags >> 8 & 0xd5) | (flags & 1) << 11 };
+            left
+        }
+    }
+}
+
+/// `xtask strings check [MILLIONS]`, on an x86-64 Linux host: `src/cpu/strings.rs`
+/// against the CPU's PCMPESTRM, PCMPESTRI, PCMPISTRM and PCMPISTRI, every byte, with
+/// and without REX.W, on operands made to collide.
+pub fn strings(args: &[String]) -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        if args.first().map(String::as_str) != Some("check") {
+            fail("strings check [MILLIONS]");
+        }
+        let trials = args.get(1).and_then(|n| n.parse::<u64>().ok()).unwrap_or(20) * 1_000_000;
+        let page = strings_cpu::page();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // A string: bytes of a few values, so that elements are equal and ranges are
+        // met; zeros now and then; or any bytes.
+        const FEW: [u8; 8] = [0x61, 0x62, 0x63, 0x7f, 0x80, 0xff, 0x01, 0x00];
+        let mut wrong = [0u64; 4];
+        let mut first_wrong: [Option<String>; 4] = [None, None, None, None];
+        let mut upper = [[0u64; 2]; 2];
+        for trial in 0..trials {
+            let kind = next();
+            let string = |next: &mut dyn FnMut() -> u64| -> u128 {
+                let mut bytes = [0u8; 16];
+                let how = next() % 4;
+                for b in bytes.iter_mut() {
+                    let r = next();
+                    *b = match how {
+                        0 => r as u8,
+                        // No zero but, at most, one near the end.
+                        1 => FEW[(r % 7) as usize],
+                        _ => FEW[(r % 8) as usize],
+                    };
+                }
+                if how == 1 && next() % 2 == 0 {
+                    bytes[(8 + next() % 8) as usize] = 0;
+                }
+                u128::from_le_bytes(bytes)
+            };
+            let (first, second) = (string(&mut next), string(&mut next));
+            // A length: about the edges, or anything.
+            let length = |next: &mut dyn FnMut() -> u64| -> u64 {
+                let r = next();
+                match r % 8 {
+                    0 => r >> 8,
+                    1 => [0x8000_0000u64, 0x7fff_ffff, 0xffff_ffff, 0x8000_0000_0000_0000, 0x1_0000_0000, 0xffff_ffff_0000_0005, 0x1_0000_0010, 0][(r >> 8) as usize % 8],
+                    _ => (((r >> 8) % 37) as i64 - 18) as u64,
+                }
+            };
+            let (rax, rdx) = (length(&mut next), length(&mut next));
+            let (op, wide, byte) = (0x60 + (kind % 4) as u8, kind >> 2 & 1 != 0, (kind >> 8) as u8);
+            let cpu = strings_cpu::run(page, op, wide, byte, first, second, rax, rdx);
+            let model = strings::compare(first, second, (op < 0x62).then_some((rax, rdx, wide)), byte);
+            let same = cpu.flags == model.flags
+                && if op & 1 != 0 { cpu.rcx as u32 == model.index(byte) && cpu.xmm0 == u128::from_le_bytes([0x5a; 16]) } else { cpu.xmm0 == model.mask(byte) && cpu.rcx == 0x5a5a_5a5a_5a5a_5a5a };
+            if op & 1 != 0 {
+                // What became of RCX's upper half: counted, zero or not.
+                upper[wide as usize][(cpu.rcx >> 32 != 0) as usize] += 1;
+            }
+            if !same {
+                let k = (op - 0x60) as usize;
+                wrong[k] += 1;
+                first_wrong[k].get_or_insert_with(|| {
+                    format!(
+                        "trial {trial}: byte {byte:02x}, REX.W {wide}, first {first:032x}, second {second:032x}, RAX {rax:x}, RDX {rdx:x}: the CPU's RCX {:x} XMM0 {:032x} flags {:03x}; the function's index {:x} mask {:032x} flags {:03x}",
+                        cpu.rcx,
+                        cpu.xmm0,
+                        cpu.flags,
+                        model.index(byte),
+                        model.mask(byte),
+                        model.flags
+                    )
+                });
+            }
+        }
+        for (k, name) in ["pcmpestrm", "pcmpestri", "pcmpistrm", "pcmpistri"].into_iter().enumerate() {
+            match &first_wrong[k] {
+                None => println!("{name}: the CPU's on every operand tried"),
+                Some(first) => println!("{name}: {} differ; the first: {first}", wrong[k]),
+            }
+        }
+        println!("{trials} tried in all. RCX's upper half after an index: without REX.W zero {} times, not zero {}; with REX.W zero {}, not zero {}", upper[0][0], upper[0][1], upper[1][0], upper[1][1]);
+        wrong == [0; 4]
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    fail(format_args!("strings {args:?}: the comparison is the CPU's own, and this is not an x86-64 Linux host"))
+}
