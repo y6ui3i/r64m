@@ -1,5 +1,6 @@
 # What `guest/src/bin/signals.rs`, built for x86-64 Linux, printed on the real machine
-# (hal, run as it is: the program is statically linked; 2026-11-25), and the code it
+# (hal, run as it is: the program is statically linked; 2026-11-25, and the tenth
+# case 2026-11-30), and the code it
 # ended with after "? ".
 1 timer: 5 ticks, floats the same
 2 fault: signal 11 at 0x20, a register from the frame 0x1234
@@ -12,4 +13,5 @@
 8 itself inside itself, deferred: 10 20 11
 8 itself inside itself, at once: 10 11 20
 9 once only: the child ended by signal 10
+10 upper halves: the context's flags 0x7; in the frame 0x46505853, 836 bytes, parts 0x7, 832 bytes, in use 0x7, YMM0's 0x303, then 0x46505845; after the handler [101, 202, 303, 404, 505, 606, 1111222233334444, 808]
 ? 0

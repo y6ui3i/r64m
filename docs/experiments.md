@@ -9202,3 +9202,54 @@ retold; not run.
   not zero, or whose first word names a part XCR0 has not, and looks at no byte
   after: the 24 bytes hal looks at. And it loads MXCSR whether the area's bit is
   set or not, as r64m does.
+
+## R115: the upper halves in a signal's frame (2026-11-30)
+
+A handler is entered with the registers as the interrupted code had them, and may
+use any of them; the kernel keeps them in the frame and puts them back at
+`rt_sigreturn`. r64m's frame holds FXSAVE's 512 bytes: the x87 and the XMM
+registers. The upper halves are not kept, so a handler that uses AVX (or that calls
+a `memcpy` that does) leaves the interrupted code with other upper halves than it
+had.
+
+- **What the kernel's frame is, to be seen on hal** (a case of the guest's
+  `signals`, which is run on the real machine as it is): the context's flags; in
+  the bytes of FXSAVE's area that no instruction writes (from 464), a mark, the
+  whole size, which parts there are, and the size of the XSAVE area; after the 512
+  bytes the XSAVE header and the upper halves; after those a second mark.
+- **Hypothesis**: hal's frame is that (the marks 46505853h and 46505845h, the
+  sizes 836 and 832, the parts 7); the handler sees the interrupted upper halves
+  in it; what the handler does to the registers is undone at its return; and
+  what it writes into the frame's upper halves is what the interrupted code has
+  after.
+- **What is changed from before**: the tenth case of `signals`; then the frame in
+  r64m.
+- **Next move for each result**:
+  - hal's line is as supposed → r64m's frame made that, the case holds it
+  - hal's line is other → r64m's frame made what hal's is
+- **Cut-off**: today.
+
+**Result (2026-11-30, hal and the Mac's Linux): hal's frame is as supposed; r64m's is
+now that, and a handler no longer leaves its upper halves to the code it
+interrupted.**
+
+- hal, the tenth case of `signals` (twice the same): the context's flags 7; in the
+  frame the mark 46505853h, 836 bytes, parts 7, 832 bytes, in use 7, YMM0's upper
+  half as it was filled, then the mark 46505845h; after the handler YMM0 as it
+  was filled (the handler's VZEROALL undone) and YMM1 with the upper half the
+  handler wrote into the frame.
+- r64m as it was (the same program, in an arm64 Linux container): the flags 0, no
+  mark, and after the handler `[101, 202, 0, 0, 505, 606, 0, 0]`: both upper
+  halves zero, the handler's VZEROALL left to the interrupted code. A fault that
+  was there, shown.
+- r64m with the frame made the kernel's (`sys/signal.rs`: the flags, the two
+  marks and the sizes, the header with what is in use and the x87 and SSE always
+  said to be, the upper halves; at `rt_sigreturn` the upper halves taken from a
+  frame that has both marks, or made zero where its header says they are not in
+  use): hal's line, by the interpreter, the JIT and the checked JIT.
+- Everything on the Mac (`cargo xtask ci`): 714 pass, 0 fail. (The guest's
+  `signals` is not run on macOS: it was run by hand in the container, the three
+  ways; the CI runs it on Linux.)
+- Not tried: a frame whose marks a handler has taken away (the kernel then
+  restores FXSAVE's part alone, and so does r64m, by reading); a handler that
+  clears the upper halves' bit in the header.

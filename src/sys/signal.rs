@@ -243,6 +243,12 @@ fn deliver_with(c: &mut Cpu, m: &mut Mem, s: &mut Sys, during: Option<u64>) -> b
     true
 }
 
+/// The size of the XSAVE area of a machine with AVX and no more, and the two marks
+/// the kernel puts in a frame that holds one ("FPXS", "FPXE").
+const XSTATE: u64 = 832;
+const MARK_BEFORE: u32 = 0x4650_5853;
+const MARK_AFTER: u32 = 0x4650_5845;
+
 /// The frame, and the handler's first instruction. `trap` is what a fault adds to
 /// the saved registers: its kind, its error code and the address.
 #[allow(clippy::too_many_arguments)]
@@ -256,17 +262,35 @@ fn enter(c: &mut Cpu, m: &mut Mem, s: &mut Sys, signal: u64, info: &[u8; 128], a
         // Past what the function interrupted may keep under its stack pointer.
         c.reg[RSP].wrapping_sub(128)
     };
-    // Floating point's state, 512 bytes on a line of 64.
-    sp = sp.wrapping_sub(512) & !63;
+    // Floating point's state on a line of 64, as the kernel of a machine with AVX
+    // lays it out (hal's frame, R115): FXSAVE's 512 bytes; a header of 64 whose
+    // first word says which parts are in use (the x87 and SSE always said to be);
+    // the sixteen upper halves; and a mark after them. In the bytes of FXSAVE's
+    // area that no instruction writes, from 464: a mark, the size of all of this,
+    // the parts there are, and the size without the last mark.
+    sp = sp.wrapping_sub(XSTATE + 4) & !63;
     let fp = sp;
-    let mut image = [0u8; 512];
+    let mut image = [0u8; XSTATE as usize + 4];
     image[..416].copy_from_slice(&cpu::fx_image(c));
+    image[464..468].copy_from_slice(&MARK_BEFORE.to_le_bytes());
+    image[468..472].copy_from_slice(&(XSTATE as u32 + 4).to_le_bytes());
+    image[472..480].copy_from_slice(&7u64.to_le_bytes());
+    image[480..484].copy_from_slice(&(XSTATE as u32).to_le_bytes());
+    let in_use = (c.in_use | (c.in_use & 4) >> 1 | 3) as u64;
+    image[512..520].copy_from_slice(&in_use.to_le_bytes());
+    for (i, word) in c.ymm.iter().enumerate() {
+        image[576 + 8 * i..584 + 8 * i].copy_from_slice(&word.to_le_bytes());
+    }
+    image[XSTATE as usize..].copy_from_slice(&MARK_AFTER.to_le_bytes());
     // The return address, the context (304 bytes), what the signal was (128).
     sp = (sp.wrapping_sub(8 + 304 + 128) & !15).wrapping_sub(8);
     let (context, about) = (sp + 8, sp + 8 + 304);
     let mut frame = [0u64; 39];
     frame[0] = restorer;
-    // The context: flags, link, the alternate stack (where, its state, its size).
+    // The context: flags (floating point's area is the long one; SS is kept in the
+    // frame and looked at on the way back), link, the alternate stack (where, its
+    // state, its size).
+    frame[1] = 7;
     frame[3] = alt_sp;
     frame[4] = if alt_size == 0 { 2 } else { on_alt as u64 };
     frame[5] = alt_size;
@@ -324,6 +348,18 @@ pub fn sigreturn(c: &mut Cpu, m: &mut Mem, s: &mut Sys) -> Result<(), u64> {
     if fp != 0 {
         m.read_bytes(fp, &mut image).map_err(|_| EFAULT)?;
         cpu::fx_take(c, &image);
+        c.in_use |= 3;
+        // The upper halves, if the frame is the long one (the mark in FXSAVE's area
+        // and the mark after): those of the frame where the header says they are
+        // in use, else as a new program has them.
+        let mut long = [0u8; XSTATE as usize + 4];
+        if m.read_bytes(fp, &mut long).is_ok() && long[464..468] == MARK_BEFORE.to_le_bytes() && long[XSTATE as usize..] == MARK_AFTER.to_le_bytes() {
+            let kept = long[512] & 4 != 0;
+            for (i, word) in c.ymm.iter_mut().enumerate() {
+                *word = if kept { u64::from_le_bytes(long[576 + 8 * i..584 + 8 * i].try_into().unwrap()) } else { 0 };
+            }
+            c.in_use = c.in_use & !4 | long[512] & 4;
+        }
     }
     let order = [8, 9, 10, 11, 12, 13, 14, 15, 7, 6, 5, 3, 2, 0, 1, 4];
     for (i, reg) in order.into_iter().enumerate() {
