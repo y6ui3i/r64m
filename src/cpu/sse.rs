@@ -766,6 +766,8 @@ pub(super) static MAP_0F38: &[Row] = &[
     row(1, 0x2d, "vmaskmovpd from memory", Ops::VM, |r, f| r.vmaskmov(f)).only(X | Y | N),
     row(1, 0x2e, "vmaskmovps to memory", Ops::MV, |r, f| r.vmaskmov(f)).only(X | Y | N),
     row(1, 0x2f, "vmaskmovpd to memory", Ops::MV, |r, f| r.vmaskmov(f)).only(X | Y | N),
+    // F16C (R113).
+    row(1, 0x13, "vcvtph2ps", Ops::VWd, |r, f| r.ph2ps(f)).only(X | Y),
     // AES-NI (R109).
     row(1, 0xdb, "aesimc", Ops::VW, |r, f| r.aes(f)).vex(X), row(1, 0xdc, "aesenc", Ops::VW, |r, f| r.aes(f)).vex(X | N),
     row(1, 0xdd, "aesenclast", Ops::VW, |r, f| r.aes(f)).vex(X | N), row(1, 0xde, "aesdec", Ops::VW, |r, f| r.aes(f)).vex(X | N),
@@ -798,6 +800,8 @@ pub(super) static MAP_0F3A: &[Row] = &[
     byte(1, 0x4a, "vblendvps", Ops::VW4, |r, f| r.blendv4(f)).only(X | Y | N),
     byte(1, 0x4b, "vblendvpd", Ops::VW4, |r, f| r.blendv4(f)).only(X | Y | N),
     byte(1, 0x4c, "vpblendvb", Ops::VW4, |r, f| r.blendv4(f)).only(X | N),
+    // F16C (R113).
+    byte(1, 0x1d, "vcvtps2ph", Ops::WVd, |r, f| r.ps2ph(f)).only(X | Y),
     // PCLMULQDQ and AES-NI's last (R109).
     byte(1, 0x44, "pclmulqdq", Ops::VW, |r, f| r.pclmulqdq(f)).vex(X | N), byte(1, 0xdf, "aeskeygenassist", Ops::VW, |r, f| r.aeskeygenassist(f)).vex(X),
     // SSE4.2's comparisons of strings (R107).
@@ -2163,6 +2167,38 @@ impl Run<'_> {
             v[k] = lane_from(&picked, w);
         }
         self.put(f, self.reg, v);
+        Ok(())
+    }
+
+    // ---- F16C (R113) -------------------------------------------------------------------
+
+    /// VCVTPH2PS: the four halves of 64 bits to an XMM register's singles, or the
+    /// eight of 128 bits to a YMM register's (`half::to_single`).
+    fn ph2ps(&mut self, f: &Form) -> R<()> {
+        let source = if f.lanes == 2 { self.second(0)? } else { [self.second64()?, 0] };
+        let singles = |q: u64, k: u32| super::half::to_single((q >> (32 * k)) as u16) as u64 | (super::half::to_single((q >> (32 * k + 16)) as u16) as u64) << 32;
+        self.put(f, self.reg, [[singles(source[0], 0), singles(source[0], 1)], [singles(source[1], 0), singles(source[1], 1)]]);
+        Ok(())
+    }
+
+    /// VCVTPS2PH: the register's singles to halves, in the low part of an XMM
+    /// register (the rest of it zero) or in memory of that size. Rounded as the
+    /// byte's low two bits say, or as MXCSR does if its bit 2 is set
+    /// (`half::to_half`).
+    fn ps2ph(&mut self, f: &Form) -> R<()> {
+        let byte = self.fb()?;
+        let mode = if byte & 4 != 0 { (self.c.mxcsr >> 13 & 3) as u8 } else { byte as u8 & 3 };
+        let halves = |q: u64| super::half::to_half(q as u32, mode) as u64 | (super::half::to_half((q >> 32) as u32, mode) as u64) << 16;
+        let source = self.whole(f, self.reg);
+        let out: Lane = [halves(source[0][0]) | halves(source[0][1]) << 32, if f.lanes == 2 { halves(source[1][0]) | halves(source[1][1]) << 32 } else { 0 }];
+        if self.md == 3 {
+            self.put128(f, self.rm, out);
+            return Ok(());
+        }
+        self.wr(self.ea, 64, out[0])?;
+        if f.lanes == 2 {
+            self.wr(self.ea.wrapping_add(8), 64, out[1])?;
+        }
         Ok(())
     }
 
