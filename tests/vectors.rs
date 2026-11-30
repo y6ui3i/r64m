@@ -3,7 +3,7 @@
 //! `r64m --rows` lists the rows. For each, `vectors/gen.rs` makes a program that runs
 //! the row's instruction over many operands; `tests/vectors/NAME.trace.gz` is that
 //! program's trace taken on an x86-64 machine by the oracle (`cargo xtask vectors
-//! HOST`). A row is right when `r64m --trace-xmm` prints that trace, byte for byte.
+//! HOST`). A row is right when `r64m --trace-ymm` prints that trace, byte for byte.
 //! A row with no trace fails: the table is the list of what is to be tested.
 
 #[path = "vectors/gen.rs"]
@@ -46,7 +46,7 @@ fn held(name: &str, what: &str, program: Vec<u8>) -> Result<(), Failed> {
         return Err(format!("no trace from the real machine for {what} ({name}): `cargo xtask vectors HOST` takes it").into());
     }
     let expected = output(Command::new("gzip").arg("-dc").arg(&kept))?;
-    let out = Command::new(env!("CARGO_BIN_EXE_r64m")).arg("--trace-xmm").arg(&built).output().map_err(|e| format!("r64m: {e}"))?;
+    let out = Command::new(env!("CARGO_BIN_EXE_r64m")).arg("--trace-ymm").arg(&built).output().map_err(|e| format!("r64m: {e}"))?;
     if out.stdout == expected && out.status.code() == Some(0) {
         return Ok(());
     }

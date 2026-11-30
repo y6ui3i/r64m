@@ -25,7 +25,8 @@
 //! With `-x` a line also has MXCSR, without its six status bits (r64m does not keep
 //! them yet), and each XMM register that is not what it was on the line before, as
 //! `X3=high:low`. They start as the kernel starts them: MXCSR 1F80h and every
-//! register zero.
+//! register zero. With `-y` it has those and, after them, the upper 128 bits of each
+//! YMM register that are not what they were, as `Y3=high:low` (R110).
 //!
 //! This is g64m's `tools/oracle/step64.c` written again (ADR 0012), and prints what
 //! that prints, byte for byte (R102). No crate from outside: the C library's calls
@@ -72,6 +73,12 @@ mod step {
     const GETREGS: c_int = 12;
     const SETREGS: c_int = 13;
     const GETFPREGS: c_int = 14;
+    const GETREGSET: c_int = 0x4204;
+    /// The kind of register set that is the XSAVE area.
+    const XSTATE: c_long = 0x202;
+    /// Where in that area the upper halves of the sixteen YMM registers are (an Ivy
+    /// Bridge's layout: the 512 bytes of FXSAVE, a header of 64, then these).
+    const YMM_AT: usize = 576;
     const SETOPTIONS: c_int = 0x4200;
     const O_EXITKILL: c_long = 0x10_0000;
     /// The trap flag, in RFLAGS.
@@ -112,13 +119,25 @@ mod step {
         }
     }
 
-    pub fn run(program: &str, floats: bool) -> i32 {
+    /// The XSAVE area, as the kernel gives it.
+    #[repr(C, align(64))]
+    struct Area([u8; 4096]);
+
+    #[repr(C)]
+    struct Piece {
+        base: *mut u8,
+        len: usize,
+    }
+
+    pub fn run(program: &str, floats: bool, upper: bool) -> i32 {
         let path = CString::new(program).unwrap();
         let mut status: c_int = 0;
         let mut r = [0u64; 27];
         let mut f = Floats([0; 512]);
         // What was printed of MXCSR and of each XMM register last.
         let mut seen = Floats([0; 512]);
+        let mut area = Area([0; 4096]);
+        let mut seen_upper = [0u8; 256];
         seen.0[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
         let nothing = std::ptr::null_mut::<c_void>();
         unsafe {
@@ -194,6 +213,23 @@ mod step {
                         }
                     }
                 }
+                if upper {
+                    let mut piece = Piece { base: area.0.as_mut_ptr(), len: area.0.len() };
+                    if ptrace(GETREGSET, pid, XSTATE, &mut piece as *mut Piece) != 0 || piece.len < YMM_AT + 256 {
+                        let _ = out.flush();
+                        eprintln!("xtask step: this machine gives no YMM registers");
+                        kill(pid, SIGKILL);
+                        return 2;
+                    }
+                    for i in 0..16 {
+                        let y = &area.0[YMM_AT + 16 * i..YMM_AT + 16 * i + 16];
+                        if y != &seen_upper[16 * i..16 * i + 16] {
+                            let word = |k: usize| u64::from_le_bytes(y[8 * k..8 * k + 8].try_into().unwrap());
+                            let _ = write!(out, " Y{i}={:016X}:{:016X}", word(1), word(0));
+                            seen_upper[16 * i..16 * i + 16].copy_from_slice(y);
+                        }
+                    }
+                }
                 let _ = out.write_all(b"\n");
             }
             let _ = out.flush();
@@ -202,12 +238,13 @@ mod step {
     }
 }
 
-/// `xtask step [-x] PROGRAM`: the program's trace on this machine's own CPU.
+/// `xtask step [-x | -y] PROGRAM`: the program's trace on this machine's own CPU.
 pub fn step(args: &[String]) -> ! {
-    let floats = args.first().is_some_and(|a| a == "-x");
-    let [program] = &args[floats as usize..] else { fail("step [-x] PROGRAM") };
+    let upper = args.first().is_some_and(|a| a == "-y");
+    let floats = upper || args.first().is_some_and(|a| a == "-x");
+    let [program] = &args[floats as usize..] else { fail("step [-x | -y] PROGRAM") };
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    std::process::exit(step::run(program, floats));
+    std::process::exit(step::run(program, floats, upper));
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     fail(format_args!("step {program}: the oracle is the CPU itself, and this is not an x86-64 Linux host"))
 }
@@ -319,7 +356,7 @@ mod generator;
 
 /// `cargo xtask vectors HOST [NAME ...]`: a case for each row of r64m's instruction
 /// table (`tests/vectors/gen.rs` makes them from what `r64m --rows` lists), its trace
-/// taken on HOST by `xtask step -x`, twice, and kept as
+/// taken on HOST by `xtask step -y`, twice, and kept as
 /// `tests/vectors/NAME.trace.gz`. The test `vectors` holds r64m to them.
 pub fn vectors(mut args: Vec<String>) -> bool {
     if args.is_empty() {
@@ -361,7 +398,7 @@ pub fn vectors(mut args: Vec<String>) -> bool {
     let taken = Command::new("ssh")
         .arg(&host)
         .arg(format!(
-            "cd {THERE} && chmod +x t/* && while read n; do ./xtask step -x t/$n > $n.1 2> $n.err && ./xtask step -x t/$n > $n.2 2>> $n.err && cmp -s $n.1 $n.2 && test ! -s $n.err && gzip -9nc $n.1 > out/$n.trace.gz || echo \"FAIL  $n: $(cat $n.err)\"; rm -f $n.1 $n.2; done < names"
+            "cd {THERE} && chmod +x t/* && while read n; do ./xtask step -y t/$n > $n.1 2> $n.err && ./xtask step -y t/$n > $n.2 2>> $n.err && cmp -s $n.1 $n.2 && test ! -s $n.err && gzip -9nc $n.1 > out/$n.trace.gz || echo \"FAIL  $n: $(cat $n.err)\"; rm -f $n.1 $n.2; done < names"
         ))
         .output()
         .unwrap_or_else(|e| fail(format_args!("ssh: {e}")));

@@ -21,6 +21,8 @@ pub struct Row {
     pub ops: String,
     /// A byte follows the operands.
     pub byte: bool,
+    /// The encodings the row has (`LEGACY` and the rest in `src/cpu/sse.rs`, added).
+    pub enc: u8,
     pub name: String,
 }
 
@@ -35,7 +37,7 @@ impl Row {
 pub fn rows(text: &str) -> Vec<Row> {
     text.lines()
         .map(|line| {
-            let mut f = line.splitn(6, ' ');
+            let mut f = line.splitn(7, ' ');
             let mut next = || f.next().unwrap_or_else(|| panic!("a row's line is short: {line}"));
             Row {
                 map: next().to_string(),
@@ -43,6 +45,7 @@ pub fn rows(text: &str) -> Vec<Row> {
                 op: u8::from_str_radix(next(), 16).unwrap(),
                 ops: next().to_string(),
                 byte: next() == "1",
+                enc: next().parse().unwrap(),
                 name: next().to_string(),
             }
         })
@@ -136,6 +139,30 @@ impl Code {
     fn row(&mut self, wide: bool, modrm: &[u8], byte: Option<u8>) {
         let row = self.row.clone();
         self.put(row.pp, wide, &row.map, row.op, modrm, if row.byte { byte } else { None });
+    }
+
+    /// The row's instruction behind a VEX prefix: of three bytes if `three`, else of
+    /// two; `long` for 256 bits; `v` the register in vvvv, if the row names one.
+    fn row_vex(&mut self, three: bool, long: bool, v: Option<u8>, modrm: &[u8], byte: Option<u8>) {
+        let row = self.row.clone();
+        // The register is written upside down; none is 1111b, which is register 0
+        // upside down.
+        let last = (!v.unwrap_or(0) & 15) << 3 | (long as u8) << 2 | row.pp;
+        if three || row.map != "0f" {
+            // R, X and B not set (written upside down: ones), and the map's number.
+            self.bytes.extend([0xc4, 0xe0 | (row.map.len() / 2) as u8, last]);
+        } else {
+            self.bytes.extend([0xc5, 0x80 | last]);
+        }
+        self.bytes.push(row.op);
+        self.bytes.extend(modrm);
+        self.bytes.extend(if row.byte { byte } else { None });
+    }
+
+    /// VMOVDQU to YMM register `y` from the 32 bytes of data at `at`.
+    fn load_long(&mut self, y: u8, at: usize) {
+        self.bytes.extend([0xc5, 0xfe, 0x6f]);
+        self.bytes.extend(mem(y, at));
     }
 
     /// MOVDQU to XMM register `x` from the data at `at`.
@@ -317,6 +344,52 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
             }
             "Own" => return None,
             other => panic!("{}: no case is written for the operands {other}", row.name),
+        }
+    }
+    // The VEX forms, if the row has any: every other trial's slot is a multiple of
+    // 32 bytes, and from there the first operand's 32 bytes, the first source's (for
+    // a row that names one in vvvv) and the second operand's follow. Every register
+    // the instruction touches has its upper half not zero before.
+    const X: u8 = 2;
+    const Y: u8 = 4;
+    const N: u8 = 8;
+    const LIG: u8 = 16;
+    if row.enc & X != 0 {
+        for trial in (0..TRIALS - 2).step_by(2) {
+            let (a, first, b) = (trial * SLOT, trial * SLOT + 32, trial * SLOT + 64);
+            let byte = Some(random.next() as u8);
+            let v = (row.enc & N != 0).then_some(3);
+            let three = trial % 4 == 2;
+            for long in [false, true] {
+                // The longer form where the row has it; and for a scalar row, which
+                // does not look at the length, with the length's bit set too.
+                if long && row.enc & (Y | LIG) == 0 {
+                    continue;
+                }
+                match row.ops.as_str() {
+                    "VW" | "VWs" | "VWd" | "VWw" => {
+                        c.load_long(0, a);
+                        c.load_long(1, b);
+                        c.load_long(3, first);
+                        c.row_vex(three, long, v, &regs(0, 1), byte);
+                        c.load_long(0, a);
+                        c.row_vex(three, long, v, &mem(0, b), byte);
+                    }
+                    "WV" => {
+                        c.load_long(0, a);
+                        c.load_long(1, b);
+                        c.row_vex(three, long, v, &regs(0, 1), byte);
+                        c.row_vex(three, long, v, &mem(0, b), byte);
+                        c.load_long(2, b);
+                    }
+                    other => panic!("{}: no VEX case is written for the operands {other}", row.name),
+                }
+            }
+            // And the legacy form on registers whose upper halves are not zero: it
+            // leaves them.
+            c.load_long(0, a);
+            c.load_long(1, b);
+            c.row(false, &regs(0, 1), byte);
         }
     }
     // mov eax, 60; xor edi, edi; syscall
