@@ -8725,3 +8725,39 @@ arithmetic and its six status bits, with more not-numbers in the float rows'
 cases (R105); the faults, and traces that end in one; MMX's own instructions.
 Still to come: AES-NI and PCLMULQDQ; AVX (the VEX prefix, YMM, XSAVE, the signal's
 frame); F16C; then CPUID and `--cpu`, the images, and `--jit-why`.
+
+## R109: AES-NI and PCLMULQDQ (2026-11-30)
+
+Seven instructions: AESENC, AESENCLAST, AESDEC, AESDECLAST and AESIMC behind
+`66 0F 38` (DC, DD, DE, DF, DB), AESKEYGENASSIST behind `66 0F 3A DF`, and
+PCLMULQDQ behind `66 0F 3A 44`. All of them are tables and exclusive-ors of bytes:
+nothing of MXCSR, no operand that is special.
+
+- **Hypothesis**: written from the standard's words (FIPS 197: the S-box worked
+  out from the field's inverse, the rows shifted, the columns mixed) and the
+  manual's, each is hal's on every line of its case. Random operands try them
+  well: no operand takes another way through them than any other.
+- **What is changed from before**: seven rows; the S-box and its inverse made when
+  r64m is built, not written out.
+- **Next move for each result**:
+  - A row is hal's → its trace kept
+  - A row differs → the function put right from hal's lines (the likeliest: which
+    way the rows are shifted, the order of AESDEC's steps, which bytes
+    AESKEYGENASSIST turns)
+- **Cut-off**: today.
+
+**Result (2026-11-30, hal and the Mac): the seven are hal's on every line, as first
+written.**
+
+- `src/cpu/aes.rs`: the S-box and its inverse made when r64m is built (the field's
+  inverse, then the standard's change of bits; a test holds the first row and two
+  more bytes to FIPS 197's figure), the rows shifted, the columns mixed, the
+  product without carries. Seven rows; `r64m --rows` lists 262.
+- `cargo xtask vectors hal`: 261 traces; the test is 261 of 261.
+- Since they passed at once, three faults put in by hand, one at a time: AESDEC's
+  rows shifted the wrong way (AESDEC and AESDECLAST failed, 80 and 78 lines),
+  AESKEYGENASSIST's word turned the other way (80), PCLMULQDQ with carries (70).
+- Everything (`cargo xtask ci`, the Mac): 689 pass, 0 fail.
+- Not done: CPUID does not say AES or PCLMULQDQ; the JIT has neither (Arm has
+  `AESE`, `AESMC` and `PMULL` for them, which is where TLS would show: 0022's
+  point 2 decides by count when the time comes).

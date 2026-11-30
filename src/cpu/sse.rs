@@ -710,6 +710,10 @@ pub(super) static MAP_0F38: &[Row] = &[
     // SSE4.2's sum of bytes (R107). (Without F2h these two opcodes are MOVBE, which
     // an Ivy Bridge has not.)
     row(3, 0xf0, "crc32 of a byte", Ops::GE, |r, f| r.crc32(f)), row(3, 0xf1, "crc32", Ops::GE, |r, f| r.crc32(f)),
+    // AES-NI (R109).
+    row(1, 0xdb, "aesimc", Ops::VW, |r, f| r.aes(f)), row(1, 0xdc, "aesenc", Ops::VW, |r, f| r.aes(f)),
+    row(1, 0xdd, "aesenclast", Ops::VW, |r, f| r.aes(f)), row(1, 0xde, "aesdec", Ops::VW, |r, f| r.aes(f)),
+    row(1, 0xdf, "aesdeclast", Ops::VW, |r, f| r.aes(f)),
     // SSE4.2's packed integer (R106).
     row(1, 0x37, "pcmpgtq", Ops::VW, |r, f| r.sse41(f)),
 ];
@@ -729,6 +733,8 @@ pub(super) static MAP_0F3A: &[Row] = &[
     byte(1, 0x22, "pinsrd, pinsrq", Ops::VE, |r, f| r.pinsr(f)),
     byte(1, 0x40, "dpps", Ops::VW, |r, f| r.dot(f)), byte(1, 0x41, "dppd", Ops::VW, |r, f| r.dot(f)),
     byte(1, 0x42, "mpsadbw", Ops::VW, |r, f| r.mpsadbw(f)),
+    // PCLMULQDQ and AES-NI's last (R109).
+    byte(1, 0x44, "pclmulqdq", Ops::VW, |r, f| r.pclmulqdq(f)), byte(1, 0xdf, "aeskeygenassist", Ops::VW, |r, f| r.aeskeygenassist(f)),
     // SSE4.2's comparisons of strings (R107).
     byte(1, 0x60, "pcmpestrm", Ops::Str, |r, f| r.pcmpstr(f)), byte(1, 0x61, "pcmpestri", Ops::Str, |r, f| r.pcmpstr(f)),
     byte(1, 0x62, "pcmpistrm", Ops::Str, |r, f| r.pcmpstr(f)), byte(1, 0x63, "pcmpistri", Ops::Str, |r, f| r.pcmpstr(f)),
@@ -1799,6 +1805,46 @@ impl Run<'_> {
             }
         }
         self.c.reg[self.reg] = sum as u64;
+        Ok(())
+    }
+
+    /// AESENC, AESENCLAST, AESDEC, AESDECLAST: a round on the first source with the
+    /// second as its key. AESIMC: the second source's columns mixed back.
+    fn aes(&mut self, f: &Form) -> R<()> {
+        use super::aes;
+        let op = f.op;
+        self.lanewise(f, |a, b| {
+            let (state, key) = (bytes_of(a), bytes_of(b));
+            lane_of(match op {
+                0xdb => aes::mix_back(key),
+                0xdc => aes::encrypt(state, key, false),
+                0xdd => aes::encrypt(state, key, true),
+                0xde => aes::decrypt(state, key, false),
+                _ => aes::decrypt(state, key, true),
+            })
+        })
+    }
+
+    /// AESKEYGENASSIST: from the second source and the byte alone.
+    fn aeskeygenassist(&mut self, f: &Form) -> R<()> {
+        let source = self.second(0)?;
+        let constant = self.fb()? as u8;
+        self.put128(f, self.reg, lane_of(super::aes::key_assist(bytes_of(source), constant)));
+        Ok(())
+    }
+
+    /// PCLMULQDQ: one half of the first source (the high one if the byte's bit 0 is
+    /// set) times one half of the second (bit 4), without carries.
+    fn pclmulqdq(&mut self, f: &Form) -> R<()> {
+        let b = self.whole_second(f)?;
+        let byte = self.fb()?;
+        let mut v = [[0; 2]; 2];
+        for k in 0..f.lanes {
+            let a = self.first(f, self.reg, k);
+            let product = super::aes::carryless(a[(byte & 1) as usize], b[k][(byte >> 4 & 1) as usize]);
+            v[k] = [product as u64, (product >> 64) as u64];
+        }
+        self.put(f, self.reg, v);
         Ok(())
     }
 
