@@ -7641,3 +7641,30 @@ R097, the last two (2026-11-29):
 Five faults of r64m's from eight images, none of them in the translation of
 instructions: all in what the program is told about itself and its memory. None of
 the three that write their own code failed as the JVM does (R085).
+
+## R102: the oracle in Rust (2026-11-30)
+
+The second step of 0022. The traces there are (g64m's `tests/expected64`, 53 of
+them) were taken by g64m's `tools/oracle/step64.c`: a program stepped by ptrace on
+an x86-64 Linux host, one line of registers and flags a step. 0012 said that when a
+trace has to be taken again or a new one taken the oracle is written again in Rust.
+New instructions need new traces, so now.
+
+- **Hypothesis**: an oracle in Rust (a command of `xtask`, built for x86-64 Linux,
+  no crate from outside: the C library's calls declared by hand) writes, for every
+  one of the 53 cases on hal, the bytes the C oracle writes there today. And both
+  write the bytes kept in g64m, unless the machine or its kernel is not the one
+  they were taken on: so the C oracle is run on hal first, as it is, to know which
+  of the old traces hal still gives.
+- **What is changed from before**: the language and where it lives. Nothing of
+  what it prints: the line grows YMM and the whole of MXCSR only with the cases
+  that need them (0022, point 4), in a later step.
+- **Next move for each result**:
+  - Rust's = C's on hal for all 53, and = g64m's kept traces → a pull request; new
+    cases are taken with it from here on
+  - C's on hal differs from a kept trace → said which and in what field (another
+    CPU's undefined flag, a kernel's different start): the Rust oracle is held to
+    the C oracle on hal, and what to do about the kept trace is the owner's
+  - Rust's differs from C's → the Rust oracle is wrong: fixed
+  - Two runs of one case differ → that case is no trace; said
+- **Cut-off**: today.
