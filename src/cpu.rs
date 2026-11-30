@@ -1434,6 +1434,11 @@ impl Run<'_> {
                 let w2 = if op2 & 1 == 0 { 8 } else { osz };
                 match op2 {
                     _ if sse::is(op2) => self.sse(op2)?,
+                    // The two maps of three bytes.
+                    0x38 | 0x3a => {
+                        let op3 = self.fb()? as u8;
+                        self.sse_behind(op2, op3)?
+                    }
                     0x05 => {
                         self.c.reg[RCX] = self.ip;
                         self.c.reg[11] = self.c.rflags;

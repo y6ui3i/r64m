@@ -184,7 +184,10 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
     c.bytes.extend((DATA as u32).to_le_bytes());
     for trial in 0..TRIALS {
         let (a, b, g) = (trial * SLOT, trial * SLOT + 16, trial * SLOT + 32);
-        let byte = Some(random.next() as u8);
+        // The byte after the operands: any, and every third time a small one, where a
+        // count of bytes or a predicate has its edges.
+        let any = random.next();
+        let byte = Some(if trial % 3 == 2 { (any % 40) as u8 } else { any as u8 });
         // With REX.W and without, where the instruction has a general operand.
         let wide = trial % 2 == 1;
         match row.ops.as_str() {
