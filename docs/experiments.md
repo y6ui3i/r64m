@@ -8574,3 +8574,22 @@ CRC32, CMPXCHG16B and the four string comparisons are the next steps.)
   - The native run finds no order among those tried → more orders tried; if none,
     said, and the row named in the test as waiting
 - **Cut-off**: today.
+
+**Result (2026-11-30, hal and the Mac): the eleven are hal's as first written, and
+the six that add take their not-numbers in the manual's order.**
+
+- Eleven rows (ten in the first map, PCMPGTQ in the second); `r64m --rows` lists
+  249. `cargo xtask vectors hal`: 245 traces; the test is 245 of 245.
+- The order of the six that add, on hal natively (a scratch program, not kept):
+  four million operands thick with not-numbers of different bits for each of
+  HADDPS, HSUBPS, ADDSUBPS and their PD forms, each element of the result apart,
+  against the order as written (the lower neighbour, or the first source, first)
+  and against the other way round. As written is the CPU's for every element of
+  every one; the other way round is not for any. No unit test is added: there is
+  nothing here that the manual does not say.
+- That run holds the scratch program's own few lines of each sum to the CPU, not
+  r64m's function; the two say the same by reading, and r64m's is held by the
+  cases.
+- Everything (`cargo xtask ci`, the Mac): 671 pass, 0 fail.
+- Seen and owed: FISTTP (SSE3, the x87's) is not written. CPUID does not say SSE3
+  or SSE4.2; the JIT has none of these.

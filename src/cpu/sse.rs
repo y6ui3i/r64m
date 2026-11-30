@@ -540,6 +540,13 @@ const fn own(pp: u8, op: u8, name: &'static str, run: Do) -> Row {
 /// The map behind 0Fh.
 #[rustfmt::skip]
 pub(super) static MAP_0F: &[Row] = &[
+    // SSE3 (R106).
+    row(2, 0x12, "movsldup", Ops::VW, |r, f| r.movdup(f)), row(3, 0x12, "movddup", Ops::VWd, |r, f| r.movdup(f)),
+    row(2, 0x16, "movshdup", Ops::VW, |r, f| r.movdup(f)),
+    row(1, 0x7c, "haddpd", Ops::VW, |r, f| r.sse3(f)), row(3, 0x7c, "haddps", Ops::VW, |r, f| r.sse3(f)),
+    row(1, 0x7d, "hsubpd", Ops::VW, |r, f| r.sse3(f)), row(3, 0x7d, "hsubps", Ops::VW, |r, f| r.sse3(f)),
+    row(1, 0xd0, "addsubpd", Ops::VW, |r, f| r.sse3(f)), row(3, 0xd0, "addsubps", Ops::VW, |r, f| r.sse3(f)),
+    row(3, 0xf0, "lddqu", Ops::VM, |r, f| r.movntdqa(f)),
     row(0, 0x10, "movups", Ops::VW, |r, f| r.mov_in(f)), row(1, 0x10, "movupd", Ops::VW, |r, f| r.mov_in(f)),
     row(2, 0x10, "movss", Ops::VWs, |r, f| r.mov_in(f)), row(3, 0x10, "movsd", Ops::VWd, |r, f| r.mov_in(f)),
     row(0, 0x11, "movups", Ops::WV, |r, f| r.mov_out(f)), row(1, 0x11, "movupd", Ops::WV, |r, f| r.mov_out(f)),
@@ -693,6 +700,8 @@ pub(super) static MAP_0F38: &[Row] = &[
     row(1, 0x3c, "pmaxsb", Ops::VW, |r, f| r.sse41(f)), row(1, 0x3d, "pmaxsd", Ops::VW, |r, f| r.sse41(f)),
     row(1, 0x3e, "pmaxuw", Ops::VW, |r, f| r.sse41(f)), row(1, 0x3f, "pmaxud", Ops::VW, |r, f| r.sse41(f)),
     row(1, 0x40, "pmulld", Ops::VW, |r, f| r.sse41(f)), row(1, 0x41, "phminposuw", Ops::VW, |r, f| r.sse41(f)),
+    // SSE4.2's packed integer (R106).
+    row(1, 0x37, "pcmpgtq", Ops::VW, |r, f| r.sse41(f)),
 ];
 
 /// The map behind 0F 3Ah: every instruction of it has a byte after its operands.
@@ -757,6 +766,29 @@ fn dpps(a: Lane, b: Lane, byte: u64) -> Lane {
 fn dppd(a: Lane, b: Lane, byte: u64) -> Lane {
     let p: Vec<u64> = (0..2).map(|i| if byte >> (4 + i) & 1 != 0 { far64(0x59, a[i], b[i]) } else { 0 }).collect();
     [if byte & 1 != 0 { far64(0x58, p[0], p[1]) } else { 0 }, if byte & 2 != 0 { far64(0x58, p[1], p[0]) } else { 0 }]
+}
+
+/// SSE3's arithmetic on a lane. ADDSUB: the even elements subtracted, the odd ones
+/// added. HADD and HSUB: neighbours added or subtracted, the lower the first operand
+/// (which shows in which of two not-numbers comes out), the first source's pairs
+/// into the result's low half and the second's into its high half.
+fn sse3_lane(op: u8, double: bool, a: Lane, b: Lane) -> Lane {
+    const ADD: u8 = 0x58;
+    const SUB: u8 = 0x5c;
+    let across = if op == 0x7c { ADD } else { SUB };
+    if double {
+        return match op {
+            0xd0 => [far64(SUB, a[0], b[0]), far64(ADD, a[1], b[1])],
+            _ => [far64(across, a[0], a[1]), far64(across, b[0], b[1])],
+        };
+    }
+    let (x, y) = (elements(a, 32), elements(b, 32));
+    let single = |op: u8, p: i64, q: i64| far32(op, p as u64, q as u64) as i64;
+    let out = match op {
+        0xd0 => [single(SUB, x[0], y[0]), single(ADD, x[1], y[1]), single(SUB, x[2], y[2]), single(ADD, x[3], y[3])],
+        _ => [single(across, x[0], x[1]), single(across, x[2], x[3]), single(across, y[0], y[1]), single(across, y[2], y[3])],
+    };
+    lane_from(&out, 32)
 }
 
 /// A lane as its sixteen bytes, and back.
@@ -1504,7 +1536,32 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// MOVNTDQA: from memory only.
+    /// MOVSLDUP and MOVSHDUP: the second source's even singles, or its odd ones,
+    /// each twice. MOVDDUP: its low double twice.
+    fn movdup(&mut self, f: &Form) -> R<()> {
+        if f.pp == 3 {
+            let low = self.second64()?;
+            self.put128(f, self.reg, [low, low]);
+            return Ok(());
+        }
+        let mut v = self.whole_second(f)?;
+        for lane in v.iter_mut().take(f.lanes) {
+            for word in lane.iter_mut() {
+                let single = if f.op == 0x12 { *word & LOW32 } else { *word >> 32 };
+                *word = single | single << 32;
+            }
+        }
+        self.put(f, self.reg, v);
+        Ok(())
+    }
+
+    /// ADDSUBPS and ADDSUBPD, HADDPS, HADDPD, HSUBPS, HSUBPD (`sse3_lane`).
+    fn sse3(&mut self, f: &Form) -> R<()> {
+        let (op, double) = (f.op, f.pp == 1);
+        self.lanewise(f, |a, b| sse3_lane(op, double, a, b))
+    }
+
+    /// MOVNTDQA and LDDQU: from memory only.
     fn movntdqa(&mut self, f: &Form) -> R<()> {
         if self.md == 3 {
             return Err(Stop::Undefined);
@@ -1520,6 +1577,8 @@ impl Run<'_> {
         self.lanewise(f, |a, b| match op {
             // PMULDQ: the low doubles of each quad, with their signs, multiplied.
             0x28 => [(sxl(a[0], 32) * sxl(b[0], 32)) as u64, (sxl(a[1], 32) * sxl(b[1], 32)) as u64],
+            // PCMPGTQ: with their signs.
+            0x37 => [if (a[0] as i64) > b[0] as i64 { !0 } else { 0 }, if (a[1] as i64) > b[1] as i64 { !0 } else { 0 }],
             // PCMPEQQ.
             0x29 => [if a[0] == b[0] { !0 } else { 0 }, if a[1] == b[1] { !0 } else { 0 }],
             // PACKUSDW: doubles with their signs to words without, kept in range.
