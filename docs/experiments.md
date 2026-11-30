@@ -9253,3 +9253,33 @@ interrupted.**
 - Not tried: a frame whose marks a handler has taken away (the kernel then
   restores FXSAVE's part alone, and so does r64m, by reading); a handler that
   clears the upper halves' bit in the header.
+
+## R116: MXCSR: rounding, the denormals' two bits, and the six flags, in arithmetic first (2026-11-30)
+
+Owed since 0015 ("Not yet"): the interpreter's arithmetic rounds to the nearest
+whatever MXCSR says, takes a denormal as it is whatever MXCSR says, and raises none
+of the six sticky flags. A program that rounds another way, or asks afterwards
+whether a result was exact (glibc's `fma` without the FMA instructions does, by the
+flag), is told wrongly. In three steps: (a) addition, subtraction, multiplication,
+division and the square root, of singles and doubles; (b) the rest (comparisons,
+the smaller and the larger, conversions, ROUND, the dot products); (c) blocks.
+
+**(a)**
+
+- **What is built**: the five as a function of their operands and MXCSR, giving
+  the result and the flags (`src/cpu/soft.rs`): the arithmetic done on whole
+  numbers, rounded once, so that it is the same on any host. And `xtask float
+  check` on hal: the CPU's ADDSS, SUBSS, MULSS, DIVSS, SQRTSS and their SD
+  forms, each with MXCSR set to every rounding, with and without each of the
+  denormals' two bits, on operands of every kind (zeros, denormals, the smallest
+  and largest numbers, infinities, quiet and signalling not-numbers, numbers
+  that cancel, any bits), the result and the six flags against the function.
+- **Hypothesis**: written from IEEE 754 and the manual, the function is the
+  CPU's but in what the manual leaves thin: which flags come up together (a
+  denormal operand beside a not-number, beside a division by zero), whether
+  flushing to zero takes an exact tiny result, when exactly underflow is flagged.
+- **Next move for each result**: the function put right from each operand that
+  differs, until none does over a thousand million tried; then the interpreter
+  uses it, the trace's line shows MXCSR whole, and the float rows' cases are
+  taken again (with more not-numbers, and MXCSR set otherwise in some trials).
+- **Cut-off**: today.
