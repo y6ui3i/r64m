@@ -8593,3 +8593,33 @@ the six that add take their not-numbers in the manual's order.**
 - Everything (`cargo xtask ci`, the Mac): 671 pass, 0 fail.
 - Seen and owed: FISTTP (SSE3, the x87's) is not written. CPUID does not say SSE3
   or SSE4.2; the JIT has none of these.
+
+## R107: SSE4.2's string comparisons, and CRC32 (2026-11-30)
+
+PCMPESTRM, PCMPESTRI, PCMPISTRM, PCMPISTRI (`66 0F 3A 60` to `63`) and CRC32
+(`F2 0F 38 F0` and `F1`). The four comparisons are one function of two strings of
+sixteen bytes or eight words, two lengths (given in RAX and RDX, or found by a
+zero), and a byte of seven bits that choose among four ways of comparing, two
+readings of the elements, four polarities and two forms of the answer: too many
+ways for forty trials to say anything.
+
+- **What is built**: the comparison as a function of its operands alone
+  (`src/cpu/strings.rs`), which `xtask` has too, as it has R103's two tables; and
+  `xtask strings check` on hal, which runs the CPU's four instructions (written
+  into a page and called, every byte, with and without REX.W) on operands made to
+  collide (a small alphabet, zeros, lengths about the edges and far past them)
+  and holds the function to what comes back: RCX or XMM0, and the six flags.
+- **Hypothesis**: written from the manual, the function is the CPU's but for
+  what the manual leaves unsaid: a length given as the most negative number; what
+  becomes of RCX's upper half; lengths with REX.W.
+- **What is changed from before**: R103's way (a function held to the CPU for
+  its operands, there all of them, here as many as are tried) for an instruction
+  the cases cannot cover; the cases are still made, for what only a trace shows
+  (the instruction's length, the registers it leaves alone).
+- **Next move for each result**:
+  - The function is the CPU's on every operand tried → rows, cases, the test
+  - It differs → the function put right from what the CPU gave, each such thing
+    written down as what the manual did not say or what was read wrongly
+  - CRC32: a row of general registers; its case is hal's or its function is put
+    right
+- **Cut-off**: today.
