@@ -8908,3 +8908,24 @@ not.**
   VEXTRACTF128, VPERMILPS/PD, VPERM2F128, VMASKMOVPS/PD, VTESTPS/PD, the three
   VBLENDV with their fourth register, VZEROUPPER, VZEROALL); XGETBV, XSAVE,
   XRSTOR; the signal's frame. CPUID does not say AVX.
+
+## R112: AVX's own instructions (2026-11-30)
+
+The instructions that came with AVX and have no legacy form: VPERMILPS and VPERMILPD
+(by a register and by a byte), VTESTPS, VTESTPD, VBROADCASTSS, VBROADCASTSD,
+VBROADCASTF128, VMASKMOVPS and VMASKMOVPD (both ways), VPERM2F128, VINSERTF128,
+VEXTRACTF128, VBLENDVPS, VBLENDVPD and VPBLENDVB (a fourth register in the byte),
+VZEROUPPER, VZEROALL: 23 rows, the first that are VEX alone.
+
+- **Hypothesis**: written from the manual, each is hal's on every line. Asked of
+  hal besides, since an Ivy Bridge is the first generation: the broadcasts from a
+  register (AVX2's form) are no instructions there.
+- **What is changed from before**: rows with no legacy encoding; in the generator,
+  cases for such rows, a form of operands with a fourth register, and a case not
+  made from a row for the two that zero.
+- **Next move for each result**:
+  - A row is hal's → kept
+  - A row differs → put right from hal's lines
+  - hal refuses a form the row has → the form taken off; hal runs a form the row
+    has not → looked at: whether an Ivy Bridge has it
+- **Cut-off**: today.
