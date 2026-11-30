@@ -9944,3 +9944,36 @@ instruction left to the interpreter costs when it is in a loop (60 ns), since
 every row not yet translated pays it. Until then a program that takes OpenSSL's
 or another library's AVX paths is far slower by r64m's default CPU than by
 `--cpu=v1`: said in the README with this pull request.
+
+## R123: SHRD and the rows of OpenSSL's AVX SHA-256 into blocks (2026-12-01)
+
+R122: `sha256` takes 51 s by the Ivy Bridge and 0.35 s by `--cpu=v1`, and what the
+interpreter is left with is SHRD by a constant and eleven rows behind VEX at 128
+bits.
+
+- **Hypothesis**: with those in blocks, `sha256` by the Ivy Bridge is within
+  twice v1's time (the AVX rounds are no more instructions than the plain ones:
+  2,293 million for 3,036), and under 1% of its instructions are outside blocks.
+- **What is changed from before**: the translator reads an instruction behind
+  VEX (two bytes or three, 128 bits, W clear, no prefix before it) where the
+  row is one whose legacy form it already translates and that is of whole
+  numbers: MOVDQA and MOVDQU both ways, PAND, PANDN, POR, PXOR, the packed
+  additions, subtractions, comparisons and layings side by side, PMULUDQ,
+  PSHUFD, the shifts by a constant; and two it had not in any form, behind VEX
+  only: PSHUFB and PALIGNR. Three things differ from the legacy forms and are
+  all there is to it: the first source is a register of its own, memory need
+  not be at a multiple of 16 (but for MOVDQA), and the upper half of the
+  register written is made zero. Not under `--cpu=v1`. And SHRD of a register
+  by a constant, at 32 and 64 bits, where its flags are read by nothing (as the
+  rotations are): one instruction of the host's.
+- **How it is held**: the interpreter is held to hal by the vectors; blocks are
+  held to the interpreter by `--jit-check`, on the vectors' own programs for
+  these rows with every block made at once, and on the container suites by the
+  three ways.
+- **Next move for each result**: within twice → the next rows by `--jit-why` on
+  another work of the kind (AES, a TLS handshake), and the README's table
+  measured again. Still far → `--jit-why` and `--jit-stats` again: what is
+  left, or what the blocks cost (the two stores that zero an upper half are
+  the first thing looked at). A program differs under `--jit-check` → that
+  row's translation is wrong; put right, and said.
+- **Cut-off**: today.
