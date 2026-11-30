@@ -90,6 +90,11 @@ Measured against the same work built for arm64 on the same host (R082, R093).
 - The first run of a program cheaper (R089 to R092).
 - The numbers against QEMU taken again once CPUID is raised (stage 2): libraries
   then choose other instructions, and what is slow changes.
+- box64 measured beside QEMU from then on (planned): the same images on the same
+  Graviton. It is the fast one of its kind, by other means (calls into the host's
+  own libraries, and exactness given up where a program does not miss it), so it
+  says how far r64m is from what can be had, where QEMU says only how far it is
+  from the usual.
 
 ## Later
 
