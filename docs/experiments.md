@@ -8915,7 +8915,8 @@ The instructions that came with AVX and have no legacy form: VPERMILPS and VPERM
 (by a register and by a byte), VTESTPS, VTESTPD, VBROADCASTSS, VBROADCASTSD,
 VBROADCASTF128, VMASKMOVPS and VMASKMOVPD (both ways), VPERM2F128, VINSERTF128,
 VEXTRACTF128, VBLENDVPS, VBLENDVPD and VPBLENDVB (a fourth register in the byte),
-VZEROUPPER, VZEROALL: 23 rows, the first that are VEX alone.
+VZEROUPPER, VZEROALL: 21 instructions in 20 rows (the two that zero are one row),
+the first that are VEX alone.
 
 - **Hypothesis**: written from the manual, each is hal's on every line. Asked of
   hal besides, since an Ivy Bridge is the first generation: the broadcasts from a
@@ -8930,10 +8931,12 @@ VZEROUPPER, VZEROALL: 23 rows, the first that are VEX alone.
     has not → looked at: whether an Ivy Bridge has it
 - **Cut-off**: today.
 
-**Result (2026-11-30, hal and the Mac): the 23 are hal's on every line as first
+**Result (2026-11-30, hal and the Mac): the 21 are hal's on every line as first
 written, and hal refuses what an Ivy Bridge has not.**
 
-- 23 rows that are VEX alone (`Row::only`); `r64m --rows` lists 285. In the
+- 20 rows that are VEX alone (`Row::only`); `r64m --rows` lists 282. (The card and
+  the commit said 23 rows and the first writing of this result 285: miscounted,
+  Claude's.) In the
   generator: cases for such rows, a fourth register in the byte (`VW4`), and
   `v_vzero` for the two that zero (every register filled, upper half and all,
   before each). `cargo xtask vectors hal`: 282 traces; the test is 282 of 282.
