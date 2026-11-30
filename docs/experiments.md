@@ -8725,3 +8725,23 @@ arithmetic and its six status bits, with more not-numbers in the float rows'
 cases (R105); the faults, and traces that end in one; MMX's own instructions.
 Still to come: AES-NI and PCLMULQDQ; AVX (the VEX prefix, YMM, XSAVE, the signal's
 frame); F16C; then CPUID and `--cpu`, the images, and `--jit-why`.
+
+## R109: AES-NI and PCLMULQDQ (2026-11-30)
+
+Seven instructions: AESENC, AESENCLAST, AESDEC, AESDECLAST and AESIMC behind
+`66 0F 38` (DC, DD, DE, DF, DB), AESKEYGENASSIST behind `66 0F 3A DF`, and
+PCLMULQDQ behind `66 0F 3A 44`. All of them are tables and exclusive-ors of bytes:
+nothing of MXCSR, no operand that is special.
+
+- **Hypothesis**: written from the standard's words (FIPS 197: the S-box worked
+  out from the field's inverse, the rows shifted, the columns mixed) and the
+  manual's, each is hal's on every line of its case. Random operands try them
+  well: no operand takes another way through them than any other.
+- **What is changed from before**: seven rows; the S-box and its inverse made when
+  r64m is built, not written out.
+- **Next move for each result**:
+  - A row is hal's → its trace kept
+  - A row differs → the function put right from hal's lines (the likeliest: which
+    way the rows are shifted, the order of AESDEC's steps, which bytes
+    AESKEYGENASSIST turns)
+- **Cut-off**: today.
