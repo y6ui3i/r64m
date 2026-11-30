@@ -8761,3 +8761,41 @@ written.**
 - Not done: CPUID does not say AES or PCLMULQDQ; the JIT has neither (Arm has
   `AESE`, `AESMC` and `PMULL` for them, which is where TLS would show: 0022's
   point 2 decides by count when the time comes).
+
+## R110: the VEX prefix, the YMM registers, and the trace's line (2026-11-30)
+
+AVX's first step (0022, point 3): what every VEX instruction rests on, and a first
+set of rows given their VEX forms to show that it holds. The rest of the rows,
+AVX's own instructions, XSAVE and the signal's frame are the steps after.
+
+- **What is built**:
+  - The state: each register's upper 128 bits.
+  - The one place that knows the bits above a vector (`put`): the legacy encoding
+    leaves them, VEX zeroes them.
+  - The prefix read (C5h with two bytes, C4h with three) into the form the
+    legacy prefixes fill; refused, as the manual has it, behind 66h, F2h, F3h,
+    LOCK or REX, where VEX.L asks for a length the row has not, and where a
+    register is named in VEX.vvvv that the row does not use.
+  - A row says which VEX forms it has: 128 bits, 256 bits, and whether vvvv names
+    its first source.
+  - The line of a trace with the upper halves: `Y3=high:low` when it is not what
+    it was, from the oracle (`xtask step -y`, by the kernel's XSAVE area) and from
+    `r64m --trace-ymm`.
+  - Cases for the VEX forms: each with a register and with memory, the upper
+    halves of every register it touches not zero before.
+- **The first set**: the moves of whole registers (MOVAPS, MOVUPS, MOVAPD, MOVUPD,
+  MOVDQA, MOVDQU, both ways) and the arithmetic and logic of singles and doubles
+  that is the same in every lane (ADD, SUB, MUL, DIV, MIN, MAX, SQRT, AND, ANDN,
+  OR, XOR; packed and scalar).
+- **Hypothesis**: (a) the traces of the 261 cases there are do not change by a
+  byte when taken with `-y`: no legacy instruction touches an upper half. (b)
+  The first set's VEX forms are hal's on every line: the functions are the
+  legacy ones, unchanged, read through the form.
+- **Next move for each result**:
+  - (a) and (b) hold → the rest of the rows get their forms, a step each for the
+    kinds that are not the same in every lane
+  - (a) fails → what a legacy instruction does to an upper half on hal is not
+    what the manual says: looked at before anything else
+  - (b) fails for a row → that row's function or the form's reading put right
+    from hal's lines
+- **Cut-off**: today.
