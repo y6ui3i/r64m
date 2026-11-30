@@ -14,7 +14,11 @@ Stages, not dates. Each step is an experiment with a card in
 
 ## Where it stands (0.1, alpha)
 
-- x86-64-v1: the integer instructions, the x87, SSE and SSE2. CPUID says no more.
+- What an Ivy Bridge runs in user mode (R101 to R120): x86-64-v2, AES-NI,
+  PCLMULQDQ, AVX's first generation, F16C, MMX, each instruction held to the real
+  machine, and CPUID says so. Of these only SSE and SSE2 are in the JIT's blocks:
+  the rest is the interpreter's, right and slow, until it is counted and made
+  fast (stage 3). `--cpu=v1` is the CPU r64m was.
 - Official images run unchanged under `docker run`: seventeen of them, from BusyBox
   and GCC to a JVM, PostgreSQL, and Ruby, PHP and Erlang with their own compilers on.
   About 130 cases are held to what a real x86-64 machine printed. The list:
@@ -73,6 +77,9 @@ counted as slow.
 - CPUID says Ivy Bridge (`--cpu=v1` says the old one, for measuring and as a way
   back). The images of [images.md](images.md) run again, and
   `mongo:7`'s `mongod`, which stopped for want of AVX (R097), is tried again.
+- Done to here (R120, 2026-11-30): the cases there were pass by the three ways
+  with CPUID raised, and NetHack is built as before. `mongod` starts; `mongosh`
+  does not run, with either CPU (R097's next).
 - `--jit-why` counts what the interpreter is left with; those go into blocks. AES
   and PCLMULQDQ have Arm's nearly one for one (`AESE`/`AESMC`, `PMULL`); SSE4.2's
   string comparisons have none and may stay the interpreter's.
