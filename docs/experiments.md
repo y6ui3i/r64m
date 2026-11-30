@@ -9014,3 +9014,39 @@ XSAVE, XSAVEOPT and XRSTOR; the upper halves in a signal's frame; and what R103 
 R112 owe (MXCSR's rounding in arithmetic and its six status bits, with more
 not-numbers in the float rows' cases; the faults, and traces that end in one;
 MMX's own instructions).
+
+## R114: XGETBV, XSAVE, XSAVEOPT, XRSTOR (2026-11-30)
+
+A program that uses AVX asks first whether the system keeps the upper halves:
+CPUID's OSXSAVE bit, then XGETBV for XCR0's bits 1 and 2. And a library that keeps
+the registers across a call it does not know (glibc's dynamic linker at every first
+call of a function) does it by XSAVE where there is one. None of the four is
+written.
+
+- **What is not in the manual's words alone**, and is asked of hal before
+  anything is written: which components XSAVE says are in use (XSTATE_BV) for a
+  program that has just started, after one XMM register is written, after a YMM
+  register's upper half is, after VZEROUPPER, after an XMM register is zeroed
+  again, after the x87 is used and after FNINIT; which bytes of the area a save
+  of some components leaves alone; whether MXCSR is saved with the upper halves
+  alone asked for; what XRSTOR does to a component asked for whose bit in the
+  area is clear.
+- **What is built first**: a case not made from a row (`v_xsave`) that does each
+  of those and reads the area back, a word at a time, into a register; its trace
+  from hal read before r64m's instructions are written.
+- **Hypothesis**: the area is the manual's (FXSAVE's 512 bytes, a header of 64
+  with XSTATE_BV first, the upper halves at 576), XCR0 is 7, and "in use" is the
+  CPU's own tracking, which for the upper halves is "not all zero" and for the
+  rest is to be seen.
+- **Next move for each result**:
+  - What hal does is a rule that can be said (a component is in use if ...) →
+    r64m does that, the case holds it
+  - What hal does cannot be told from the state alone (it depends on what the
+    kernel or the CPU did before, out of the program's sight) → said; r64m does
+    the nearest rule that a program cannot tell from hal's by what it may rely
+    on, and the lines that differ are taken out of the case, each named
+- **Not here**: XSAVEOPT's leaving out what has not changed since an XRSTOR
+  (allowed, not required, and seen only by a program that changes the area
+  between); the x87's last instruction and operand addresses, which r64m does not
+  keep (as FXSAVE's are not).
+- **Cut-off**: today.
