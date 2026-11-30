@@ -192,16 +192,26 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
         let wide = trial % 2 == 1;
         match row.ops.as_str() {
             // The first operand and the second, which is a register and then memory.
-            "VW" | "VWs" | "VWd" => {
+            "VW" | "VWs" | "VWd" | "VWw" => {
                 c.load(0, a);
                 c.load(1, b);
                 c.row(false, &regs(0, 1), byte);
                 c.load(0, a);
                 c.row(false, &mem(0, b), byte);
             }
-            "VMd" => {
+            "VM" | "VMd" => {
                 c.load(0, a);
                 c.row(false, &mem(0, b), byte);
+            }
+            // The same with XMM0 a third operand: what is in the slot's last
+            // sixteen bytes. The first operand is then XMM2.
+            "VW0" => {
+                c.load(0, g);
+                c.load(2, a);
+                c.load(1, b);
+                c.row(false, &regs(2, 1), byte);
+                c.load(2, a);
+                c.row(false, &mem(2, b), byte);
             }
             // A store: to a register, and to memory that is then read back.
             "WV" | "WVs" | "WVd" => {

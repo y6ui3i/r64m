@@ -8510,3 +8510,44 @@ INSERTPS, PINSRD and PINSRQ, DPPS, DPPD, MPSADBW.
   - A row cannot be put right without MXCSR's work → named in the test as
     waiting, with what for
 - **Cut-off**: today.
+
+**Result (2026-11-30, hal and the Mac): 46 of the 47 were hal's as first written;
+DPPS was not, and what hal showed of it put DPPD right too, which its case had not
+caught. Now 234 of 234.**
+
+- 47 rows in the two maps; `r64m --rows` lists 238. Three forms of operands added
+  to the generator (`VWw`, `VM`, `VW0`). `cargo xtask vectors hal`: 234 traces,
+  none ended by a signal; those there were came out the same.
+- **DPPS, two lines of its case**: two products that are both not numbers, and the
+  sum came out with the other one's bits than hal's. The manual's order of adding
+  ((p0 + p1) + (p2 + p3)) is not the CPU's.
+- Found on hal, natively, by a scratch program (not kept): the CPU's instruction
+  over eight million operands thick with not-numbers of different bits, every
+  byte, against 48 orders of multiplying and adding; one order is the CPU's for
+  each element of the result:
+  - a product is the first source times the second;
+  - the pairs are p1 + p0 and p3 + p2;
+  - the result's two low singles are (the low pair) + (the high pair), its two high
+    singles (the high pair) + (the low pair);
+  - DPPD: the low double p0 + p1, the high double p1 + p0.
+- **A mistake on the way, Claude's**: the first such run tried only bytes that put
+  the sum in the lowest element, and its answer for DPPD's products (second
+  source first) was wrong; why that run said so was not found. The second run,
+  every byte and each element apart, and then 32 operands tried one by one and
+  read by eye, agree with each other and not with it. The 22 of those 32 that
+  tell orders apart are kept as a unit test, with what hal gave
+  (`a_dot_product_of_what_is_not_a_number_is_hals`).
+- **What the cases did not catch**: DPPD as first written (p0 + p1 in both
+  doubles) passed its case: no trial had both products not numbers with the sum
+  asked for in the high double. The cases are forty trials a form; a fault that
+  needs two operands of four to be not numbers at once is found by luck. Said, not
+  mended here: more not-numbers in the float rows' operands is a change to every
+  trace of them and belongs with MXCSR's step, which takes them all again.
+- That the cases see other faults, four put in by hand: PHMINPOSUW taking the
+  highest of equal words (42 lines of its row), ROUND leaving a signalling
+  not-number as it is (ROUNDSS and ROUNDPS, 2 lines each), MPSADBW reading one
+  bit of the byte for two (42), the three BLENDV the wrong way round (81 to 100).
+- Owed, as the card says: ROUND by MXCSR's rounding other than to nearest, and
+  its bit that keeps the precision flag down; neither shows in a line yet.
+- Everything (`cargo xtask ci`, the Mac): 660 pass, 0 fail.
+- Not done: CPUID does not say SSE4.1; the JIT has none of them.
