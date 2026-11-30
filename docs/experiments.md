@@ -9346,6 +9346,14 @@ added on the way out.**
   `p_float` 1.32 and 2.05, `p_dbl_conv` 2.01 and 2.70, `p_dbl_cmp` 2.03 and 2.53;
   `p_loop`, which has no floats, 0.68 and 0.70. By blocks, as programs run:
   `p_dbl_arith` 0.055 G and 0.055 G, `p_float` 0.051 and 0.052: the same.
+- **Both checks run again in full on hal after the last change** (the zero that
+  comes out of the smaller and the larger, which had been followed by sixty
+  million operands only): `xtask float check 1000`, a thousand million operands,
+  the CPU's result and flags on every one in all 32 of its lines (19 minutes);
+  and `xtask half check`, under each of MXCSR's two bits for denormals and both:
+  every one of the 65,536 to a single, and every one of the 4,294,967,296
+  singles to 16 bits by each of the four roundings, given by the byte and given
+  by MXCSR (36 lines, 44 minutes).
 
 ## R117: RDRAND, RDTSCP, and the four of FSGSBASE (2026-11-30)
 
