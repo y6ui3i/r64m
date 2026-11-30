@@ -14,6 +14,7 @@
 use std::cell::Cell;
 use crate::mem::{Access, Fault, Mem};
 
+mod aes;
 mod approx;
 mod sse;
 mod strings;

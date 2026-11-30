@@ -8745,3 +8745,19 @@ nothing of MXCSR, no operand that is special.
     way the rows are shifted, the order of AESDEC's steps, which bytes
     AESKEYGENASSIST turns)
 - **Cut-off**: today.
+
+**Result (2026-11-30, hal and the Mac): the seven are hal's on every line, as first
+written.**
+
+- `src/cpu/aes.rs`: the S-box and its inverse made when r64m is built (the field's
+  inverse, then the standard's change of bits; a test holds the first row and two
+  more bytes to FIPS 197's figure), the rows shifted, the columns mixed, the
+  product without carries. Seven rows; `r64m --rows` lists 262.
+- `cargo xtask vectors hal`: 261 traces; the test is 261 of 261.
+- Since they passed at once, three faults put in by hand, one at a time: AESDEC's
+  rows shifted the wrong way (AESDEC and AESDECLAST failed, 80 and 78 lines),
+  AESKEYGENASSIST's word turned the other way (80), PCLMULQDQ with carries (70).
+- Everything (`cargo xtask ci`, the Mac): 689 pass, 0 fail.
+- Not done: CPUID does not say AES or PCLMULQDQ; the JIT has neither (Arm has
+  `AESE`, `AESMC` and `PMULL` for them, which is where TLS would show: 0022's
+  point 2 decides by count when the time comes).
