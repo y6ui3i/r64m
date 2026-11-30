@@ -9762,3 +9762,40 @@ Not done, said: SYSENTER; `/proc/cpuinfo`, which a program in a container reads
 as the host's (an Arm's) and r64m does not replace; the weekly job by
 `--cpu=v1` (ADR 0022 point 5 proposed it; the suites take the CPU from
 `R64M_CPU` now, and the job is not written).
+
+## R121: where it stands with the CPU raised, on the rulers there are (2026-12-01)
+
+R120 raised CPUID and said "slower programs → measured and said". Nothing has
+been timed since. Before any instruction of R104 to R119 is put into blocks, what
+is to be known is whether the works `cargo xtask bench` has can see the raised CPU
+at all, and which rows the interpreter is left with where they can.
+
+What was thought to be missing and is not: `--jit-why` counts what the interpreter
+ran by instruction and `--jit-count` what blocks ran by kind (R070, R076), and
+`bench` has `qemu` and `native` beside r64m (R093). What is missing is small, and
+is this card's change.
+
+- **Hypothesis**: (a) the three works in the Alpine image (`compile`, `hello`,
+  `build`) take the same time by the Ivy Bridge as by `--cpu=v1`, within the
+  rounds' spread: musl does not choose its functions by CPUID, and GCC's `cc1` does
+  not ask it. (b) `start` (Python, on glibc) is slower by the Ivy Bridge: glibc
+  chooses `strlen`, `memcpy` and their kin by CPUID, the chosen ones are of SSSE3
+  and SSE4.2, and those rows are the interpreter's alone; the share of
+  instructions run outside blocks is higher than under v1, and `--jit-why` names
+  the rows.
+- **What is changed from before**: `bench --against v1` (this tree's r64m with
+  `R64M_CPU=v1`, in turn with it); `--jit-why` tells the instructions behind VEX
+  apart (all of them were one key, `c4` or `c5`); the line of `R64M_ACCOUNT` has
+  the instructions run in blocks as one more number, so that a work of many
+  processes has its share outside blocks. No change to what r64m does for a guest.
+- **Next move for each result**: (b) slower and `--jit-why` names a few rows →
+  those rows go into blocks, in the order of their counts: the next card. (b) not
+  slower, or no row of R104 to R119 among what the interpreter ran → the works
+  there are cannot see the raised CPU, and a work that can (glibc doing work, not
+  starting) is made before anything is translated: the next card is the ruler. (a)
+  differs by more than the spread → what a musl program does with CPUID is found
+  first (`--jit-why` by both CPUs, set beside each other).
+  Either way the times by `qemu` and `native` on this Mac are said beside, as
+  where it stands here; Graviton and box64 are the card after, not this one (they
+  cost, and what to measure there depends on this result).
+- **Cut-off**: today; the works' own rounds, on the Mac, once.
