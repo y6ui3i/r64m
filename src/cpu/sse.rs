@@ -1,8 +1,8 @@
 //! SSE and SSE2: sixteen XMM registers and MXCSR.
 //!
 //! - An XMM register is two 64-bit words, low then high (`xmm[2i]` and `xmm[2i + 1]`).
-//! - There are no MMX registers: a compiler for x86-64 does not use them. The forms of
-//!   these opcodes that name one are not written.
+//! - An MMX register is the low 64 bits of the x87's register of its number
+//!   (`x87.rs`); the rows without a prefix that name one are R118's.
 //! - Floats are `soft`'s: whole-number arithmetic under MXCSR as it is (its rounding,
 //!   its two bits for denormals), raising its six flags (R116). No exception is
 //!   delivered: the masks are taken to be set.
@@ -559,6 +559,34 @@ pub(super) enum Ops {
     /// A general register of 32 or 64 bits; a general register or memory of 8, 16,
     /// 32 or 64 bits (CRC32).
     GE,
+    // With MMX registers (R118):
+    /// An MMX register; an MMX register or 64 bits of memory.
+    PQ,
+    /// An MMX register or 64 bits of memory; an MMX register: a store.
+    QP,
+    /// 64 bits of memory only; an MMX register (MOVNTQ).
+    MP,
+    /// An MMX register; a general register or memory, 32 bits or 64 with REX.W.
+    PE,
+    /// A general register or memory; an MMX register.
+    EP,
+    /// An MMX register; a general register or 16 bits of memory (PINSRW).
+    PEw,
+    /// A general register; an MMX register, never memory.
+    GN,
+    /// An MMX register; another, never memory (MASKMOVQ, which stores at RDI).
+    PN,
+    /// An MMX register named by r/m, with the opcode's kind in ModRM's middle field.
+    N,
+    /// An MMX register; an XMM register or memory (128 bits, or 64).
+    PW,
+    PWd,
+    /// An XMM register; an MMX register or 64 bits of memory.
+    VQ,
+    /// An XMM register; an MMX register (MOVQ2DQ). An MMX register; an XMM one
+    /// (MOVDQ2Q).
+    VN,
+    PU,
     /// Not of one form: read by the instruction's own function (group 15).
     Own,
 }
@@ -621,9 +649,86 @@ const fn own(pp: u8, op: u8, name: &'static str, run: Do) -> Row {
 /// The map behind 0Fh.
 #[rustfmt::skip]
 pub(super) static MAP_0F: &[Row] = &[
-    // AVX's own (R112): VZEROUPPER is the form of 128 bits, VZEROALL of 256. (Without
-    // VEX this opcode is EMMS, of MMX registers.)
-    own(0, 0x77, "vzeroupper, vzeroall", |r, f| r.vzero(f)).only(X | Y),
+    // MMX (R118): the rows without a prefix are of MMX registers.
+    row(0, 0x60, "punpcklbw of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0x61, "punpcklwd of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0x62, "punpckldq of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0x63, "packsswb of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0x64, "pcmpgtb of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0x65, "pcmpgtw of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0x66, "pcmpgtd of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0x67, "packuswb of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0x68, "punpckhbw of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0x69, "punpckhwd of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0x6a, "punpckhdq of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0x6b, "packssdw of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0x74, "pcmpeqb of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0x75, "pcmpeqw of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0x76, "pcmpeqd of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xd1, "psrlw of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xd2, "psrld of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xd3, "psrlq of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xd4, "paddq of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xd5, "pmullw of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xd8, "psubusb of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xd9, "psubusw of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xda, "pminub of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xdb, "pand of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xdc, "paddusb of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xdd, "paddusw of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xde, "pmaxub of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xdf, "pandn of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xe0, "pavgb of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xe1, "psraw of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xe2, "psrad of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xe3, "pavgw of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xe4, "pmulhuw of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xe5, "pmulhw of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xe8, "psubsb of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xe9, "psubsw of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xea, "pminsw of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xeb, "por of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xec, "paddsb of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xed, "paddsw of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xee, "pmaxsw of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xef, "pxor of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xf1, "psllw of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xf2, "pslld of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xf3, "psllq of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xf4, "pmuludq of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xf5, "pmaddwd of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xf6, "psadbw of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xf8, "psubb of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xf9, "psubw of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xfa, "psubd of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xfb, "psubq of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xfc, "paddb of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xfd, "paddw of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0xfe, "paddd of MMX registers", Ops::PQ, |r, f| r.mmx(f)),
+    row(0, 0x6e, "movd, movq to an MMX register", Ops::PE, |r, f| r.mmx(f)),
+    row(0, 0x6f, "movq to an MMX register", Ops::PQ, |r, f| r.mmx(f)),
+    byte(0, 0x70, "pshufw", Ops::PQ, |r, f| r.mmx(f)),
+    byte(0, 0x71, "psrlw, psraw, psllw of an MMX register by a constant", Ops::N, |r, f| r.mmx(f)),
+    byte(0, 0x72, "psrld, psrad, pslld of an MMX register by a constant", Ops::N, |r, f| r.mmx(f)),
+    byte(0, 0x73, "psrlq, psllq of an MMX register by a constant", Ops::N, |r, f| r.mmx(f)),
+    row(0, 0x7e, "movd, movq from an MMX register", Ops::EP, |r, f| r.mmx(f)),
+    row(0, 0x7f, "movq from an MMX register", Ops::QP, |r, f| r.mmx(f)),
+    byte(0, 0xc4, "pinsrw of an MMX register", Ops::PEw, |r, f| r.mmx(f)),
+    byte(0, 0xc5, "pextrw of an MMX register", Ops::GN, |r, f| r.mmx(f)),
+    row(0, 0xd7, "pmovmskb of an MMX register", Ops::GN, |r, f| r.mmx(f)),
+    row(0, 0xe7, "movntq", Ops::MP, |r, f| r.mmx(f)),
+    row(0, 0xf7, "maskmovq", Ops::PN, |r, f| r.mmx(f)),
+    row(0, 0x2a, "cvtpi2ps", Ops::VQ, |r, f| r.mmx_floats(f)),
+    row(1, 0x2a, "cvtpi2pd", Ops::VQ, |r, f| r.mmx_floats(f)),
+    row(0, 0x2c, "cvttps2pi", Ops::PWd, |r, f| r.mmx_floats(f)),
+    row(1, 0x2c, "cvttpd2pi", Ops::PW, |r, f| r.mmx_floats(f)),
+    row(0, 0x2d, "cvtps2pi", Ops::PWd, |r, f| r.mmx_floats(f)),
+    row(1, 0x2d, "cvtpd2pi", Ops::PW, |r, f| r.mmx_floats(f)),
+    row(2, 0xd6, "movq2dq", Ops::VN, |r, f| r.mmx(f)),
+    row(3, 0xd6, "movdq2q", Ops::PU, |r, f| r.mmx(f)),
+    // EMMS; and behind VEX, AVX's own (R112): VZEROUPPER is the form of 128 bits,
+    // VZEROALL of 256.
+    own(0, 0x77, "emms; vzeroupper, vzeroall", |r, f| r.vzero(f)).vex(X | Y),
     // SSE3 (R106).
     row(2, 0x12, "movsldup", Ops::VW, |r, f| r.movdup(f)).vex(X | Y), row(3, 0x12, "movddup", Ops::VWd, |r, f| r.movdup(f)).vex(X | Y),
     row(2, 0x16, "movshdup", Ops::VW, |r, f| r.movdup(f)).vex(X | Y),
@@ -743,23 +848,37 @@ pub fn rows() -> String {
 
 /// Where each (prefix, opcode) is in a map's rows, one more than its place; 0 for
 /// none. Made when r64m is built.
-const fn index(rows: &[Row]) -> [u8; 1024] {
-    let mut at = [0u8; 1024];
+const fn index(rows: &[Row]) -> [u16; 1024] {
+    let mut at = [0u16; 1024];
     let mut i = 0;
     while i < rows.len() {
         let key = (rows[i].pp as usize) << 8 | rows[i].op as usize;
         assert!(at[key] == 0, "two rows for one instruction");
-        assert!(i < 255);
-        at[key] = i as u8 + 1;
+        at[key] = i as u16 + 1;
         i += 1;
     }
     at
 }
 
-/// The map behind 0F 38h. (Its instructions without a prefix are of MMX registers,
-/// and not written: see the head of this file.)
+/// The map behind 0F 38h.
 #[rustfmt::skip]
 pub(super) static MAP_0F38: &[Row] = &[
+    // SSSE3 of MMX registers (R118).
+    row(0, 0x00, "pshufb of MMX registers", Ops::PQ, |r, f| r.mmx38(f)),
+    row(0, 0x01, "phaddw of MMX registers", Ops::PQ, |r, f| r.mmx38(f)),
+    row(0, 0x02, "phaddd of MMX registers", Ops::PQ, |r, f| r.mmx38(f)),
+    row(0, 0x03, "phaddsw of MMX registers", Ops::PQ, |r, f| r.mmx38(f)),
+    row(0, 0x04, "pmaddubsw of MMX registers", Ops::PQ, |r, f| r.mmx38(f)),
+    row(0, 0x05, "phsubw of MMX registers", Ops::PQ, |r, f| r.mmx38(f)),
+    row(0, 0x06, "phsubd of MMX registers", Ops::PQ, |r, f| r.mmx38(f)),
+    row(0, 0x07, "phsubsw of MMX registers", Ops::PQ, |r, f| r.mmx38(f)),
+    row(0, 0x08, "psignb of MMX registers", Ops::PQ, |r, f| r.mmx38(f)),
+    row(0, 0x09, "psignw of MMX registers", Ops::PQ, |r, f| r.mmx38(f)),
+    row(0, 0x0a, "psignd of MMX registers", Ops::PQ, |r, f| r.mmx38(f)),
+    row(0, 0x0b, "pmulhrsw of MMX registers", Ops::PQ, |r, f| r.mmx38(f)),
+    row(0, 0x1c, "pabsb of MMX registers", Ops::PQ, |r, f| r.mmx38(f)),
+    row(0, 0x1d, "pabsw of MMX registers", Ops::PQ, |r, f| r.mmx38(f)),
+    row(0, 0x1e, "pabsd of MMX registers", Ops::PQ, |r, f| r.mmx38(f)),
     row(1, 0x00, "pshufb", Ops::VW, |r, f| r.pshufb(f)).vex(X | N),
     row(1, 0x01, "phaddw", Ops::VW, |r, f| r.across(f)).vex(X | N), row(1, 0x02, "phaddd", Ops::VW, |r, f| r.across(f)).vex(X | N),
     row(1, 0x03, "phaddsw", Ops::VW, |r, f| r.across(f)).vex(X | N), row(1, 0x04, "pmaddubsw", Ops::VW, |r, f| r.pmaddubsw(f)).vex(X | N),
@@ -812,6 +931,8 @@ pub(super) static MAP_0F38: &[Row] = &[
 /// The map behind 0F 3Ah: every instruction of it has a byte after its operands.
 #[rustfmt::skip]
 pub(super) static MAP_0F3A: &[Row] = &[
+    // SSSE3 of MMX registers (R118).
+    byte(0, 0x0f, "palignr of MMX registers", Ops::PQ, |r, f| r.mmx38(f)),
     byte(1, 0x0f, "palignr", Ops::VW, |r, f| r.palignr(f)).vex(X | N),
     // SSE4.1 (R105).
     byte(1, 0x08, "roundps", Ops::VW, |r, f| r.round(f)).vex(X | Y), byte(1, 0x09, "roundpd", Ops::VW, |r, f| r.round(f)).vex(X | Y),
@@ -845,9 +966,9 @@ pub(super) static MAP_0F3A: &[Row] = &[
 /// The maps, each with the bytes it is behind as `r64m --rows` writes them.
 static MAPS: [(&str, &[Row]); 3] = [("0f", MAP_0F), ("0f38", MAP_0F38), ("0f3a", MAP_0F3A)];
 
-static INDEX_0F: [u8; 1024] = index(MAP_0F);
-static INDEX_0F38: [u8; 1024] = index(MAP_0F38);
-static INDEX_0F3A: [u8; 1024] = index(MAP_0F3A);
+static INDEX_0F: [u16; 1024] = index(MAP_0F);
+static INDEX_0F38: [u16; 1024] = index(MAP_0F38);
+static INDEX_0F3A: [u16; 1024] = index(MAP_0F3A);
 
 /// The row of a map (0 behind 0Fh, 1 behind 0F 38h, 2 behind 0F 3Ah) for this prefix
 /// and opcode, if there is one.
@@ -1012,7 +1133,15 @@ impl Run<'_> {
     /// where they are done); the rows of general registers alone were not asked of
     /// the machine and are taken not to.
     fn marks(row: &Row, f: &Form) -> u8 {
-        if matches!(row.ops, Ops::Own | Ops::GE | Ops::MG) { 0 } else if f.lanes == 2 { 6 } else { 2 }
+        match row.ops {
+            Ops::Own | Ops::GE | Ops::MG => 0,
+            // Of MMX registers: the x87's part, whose registers they are (R118); and
+            // SSE's too where an XMM register is the other operand.
+            Ops::PQ | Ops::QP | Ops::MP | Ops::PE | Ops::EP | Ops::PEw | Ops::GN | Ops::PN | Ops::N => 1,
+            Ops::PW | Ops::PWd | Ops::VQ | Ops::VN | Ops::PU => 3,
+            _ if f.lanes == 2 => 6,
+            _ => 2,
+        }
     }
 
     /// Runs a row with MXCSR as it is where the float functions find it, and adds
@@ -2041,11 +2170,258 @@ impl Run<'_> {
         Ok(())
     }
 
+    // ---- MMX (R118) --------------------------------------------------------------------
+
+    /// The MMX register or the 64 bits of memory that r/m names.
+    fn mm_second(&self) -> R<u64> {
+        if self.md == 3 { Ok(self.c.x87.mmx(self.rm & 7)) } else { self.rd(self.ea, 64) }
+    }
+
+    /// Writes MMX register `i`, the x87 made as an MMX instruction leaves it.
+    fn mm_put(&mut self, i: usize, v: u64) {
+        self.c.x87.mmx_touched();
+        self.c.x87.set_mmx(i & 7, v);
+    }
+
+    /// The instructions of MMX registers behind 0Fh.
+    fn mmx(&mut self, f: &Form) -> R<()> {
+        let (reg, rm) = (self.reg & 7, self.rm & 7);
+        let gw = Self::gw(f);
+        match (f.op, f.pp) {
+            // MOVQ to the register, and from it; MOVNTQ, to memory only.
+            (0x6f, _) => {
+                let v = self.mm_second()?;
+                self.mm_put(reg, v);
+            }
+            (0x7f | 0xe7, _) => {
+                let v = self.c.x87.mmx(reg);
+                if self.md == 3 {
+                    if f.op == 0xe7 {
+                        return Err(Stop::Undefined);
+                    }
+                    self.mm_put(rm, v);
+                } else {
+                    self.wr(self.ea, 64, v)?;
+                    self.c.x87.mmx_touched();
+                }
+            }
+            // MOVD and MOVQ with a general register or memory.
+            (0x6e, _) => {
+                let v = self.rm_get(gw)?;
+                self.mm_put(reg, v);
+            }
+            (0x7e, _) => {
+                self.rm_set(gw, self.c.x87.mmx(reg))?;
+                self.c.x87.mmx_touched();
+            }
+            // MOVQ2DQ and MOVDQ2Q, between registers only.
+            (0xd6, 2) => {
+                if self.md != 3 {
+                    return Err(Stop::Undefined);
+                }
+                let v = self.c.x87.mmx(rm);
+                self.c.x87.mmx_touched();
+                self.put128(f, self.reg, [v, 0]);
+            }
+            (0xd6, _) => {
+                if self.md != 3 {
+                    return Err(Stop::Undefined);
+                }
+                let v = self.c.xmm[self.rm * 2];
+                self.mm_put(reg, v);
+            }
+            (0x70, _) => {
+                let s = self.mm_second()?;
+                let byte = self.fb()?;
+                self.mm_put(reg, shuf4(s, byte));
+            }
+            // The shifts by a constant: /2 right, /4 right keeping the sign, /6 left.
+            (0x71..=0x73, _) => {
+                if self.md != 3 {
+                    return Err(Stop::Undefined);
+                }
+                let n = self.fb()?;
+                let kind = match self.reg & 7 {
+                    2 => 0,
+                    4 if f.op != 0x73 => 1,
+                    6 => 2,
+                    _ => return Err(Stop::Undefined),
+                };
+                let v = pshift(kind, 16 << (f.op - 0x71), self.c.x87.mmx(rm), n);
+                self.mm_put(rm, v);
+            }
+            (0xc4, _) => {
+                let v = self.rm_get(16)?;
+                let at = (self.fb()? & 3) * 16;
+                let x = self.c.x87.mmx(reg);
+                self.mm_put(reg, x & !(0xffff << at) | v << at);
+            }
+            (0xc5, _) => {
+                if self.md != 3 {
+                    return Err(Stop::Undefined);
+                }
+                let at = (self.fb()? & 3) * 16;
+                let x = self.c.x87.mmx(rm);
+                self.c.x87.mmx_touched();
+                self.sr(self.reg, 32, x >> at & 0xffff);
+            }
+            (0xd7, _) => {
+                if self.md != 3 {
+                    return Err(Stop::Undefined);
+                }
+                let x = self.c.x87.mmx(rm);
+                self.c.x87.mmx_touched();
+                self.sr(self.reg, 32, (0..8).fold(0, |bits, i| bits | (x >> (i * 8 + 7) & 1) << i));
+            }
+            // MASKMOVQ: the bytes whose byte in the mask has its top bit set, to
+            // memory at RDI.
+            (0xf7, _) => {
+                if self.md != 3 {
+                    return Err(Stop::Undefined);
+                }
+                let am = if self.asz32 { LOW32 } else { !0 };
+                let at = (self.c.reg[RDI] & am).wrapping_add(self.seg_base());
+                let (bytes, mask) = (self.c.x87.mmx(reg), self.c.x87.mmx(rm));
+                for i in 0..8u64 {
+                    if mask >> (i * 8 + 7) & 1 != 0 {
+                        self.wr(at.wrapping_add(i), 8, bytes >> (i * 8) & 0xff)?;
+                    }
+                }
+                self.c.x87.mmx_touched();
+            }
+            // The packed integers of two operands, on 64 bits.
+            (op, _) => {
+                let (a, b) = (self.c.x87.mmx(reg), self.mm_second()?);
+                let by_count = match op {
+                    0xd1 => Some((0, 16)),
+                    0xd2 => Some((0, 32)),
+                    0xd3 => Some((0, 64)),
+                    0xe1 => Some((1, 16)),
+                    0xe2 => Some((1, 32)),
+                    0xf1 => Some((2, 16)),
+                    0xf2 => Some((2, 32)),
+                    0xf3 => Some((2, 64)),
+                    _ => None,
+                };
+                let v = match op {
+                    _ if by_count.is_some() => {
+                        let (kind, w) = by_count.unwrap();
+                        pshift(kind, w, a, b)
+                    }
+                    // The unpacks: the low halves' elements in turn, or the high ones'.
+                    0x60..=0x62 => weave(a, b, 8 << (op - 0x60)).0,
+                    0x68..=0x6a => weave(a, b, 8 << (op - 0x68)).1,
+                    0x63 | 0x67 | 0x6b => {
+                        let w = if op == 0x6b { 32 } else { 16 };
+                        pack(a, w, op == 0x67) | pack(b, w, op == 0x67) << 32
+                    }
+                    _ => pop64(op, a, b).ok_or(Stop::Undefined)?,
+                };
+                self.mm_put(reg, v);
+            }
+        }
+        Ok(())
+    }
+
+    /// The conversions between two whole numbers of 32 bits in an MMX register or
+    /// memory and two floats: CVTPI2PS, CVTPI2PD, and the four the other way. (From
+    /// memory, the two to floats leave the x87 as it is.)
+    fn mmx_floats(&mut self, f: &Form) -> R<()> {
+        let reg = self.reg & 7;
+        match f.op {
+            0x2a => {
+                let whole = self.mm_second()?;
+                if self.md == 3 {
+                    self.c.x87.mmx_touched();
+                }
+                let a = self.lane(self.reg, 0);
+                let v = if f.pp == 0 { [i32_single(whole) | i32_single(whole >> 32) << 32, a[1]] } else { [i32_double(whole), i32_double(whole >> 32)] };
+                self.put128(f, self.reg, v);
+            }
+            _ => {
+                let cut = f.op == 0x2c;
+                let v = if f.pp == 0 {
+                    let s = self.second64()?;
+                    to_int(32, s & LOW32, 32, cut) | to_int(32, s >> 32, 32, cut) << 32
+                } else {
+                    let s = self.second(0)?;
+                    to_int(64, s[0], 32, cut) | to_int(64, s[1], 32, cut) << 32
+                };
+                self.mm_put(reg, v);
+            }
+        }
+        Ok(())
+    }
+
+    /// SSSE3's instructions of MMX registers, and PALIGNR (behind 0F 3A).
+    fn mmx38(&mut self, f: &Form) -> R<()> {
+        let reg = self.reg & 7;
+        let (a, b) = (self.c.x87.mmx(reg), self.mm_second()?);
+        // The elements of 64 bits, each with its sign; and 64 bits of such elements.
+        let of = |x: u64, w: u32| elements([x, 0], w)[..(64 / w) as usize].to_vec();
+        let made = |e: &[i64], w: u32| lane_from(e, w)[0];
+        if f.op == 0x0f {
+            // (Behind 0F 3A: the only row of MMX registers there.)
+            let count = self.fb()? as u32;
+            let both = (a as u128) << 64 | b as u128;
+            self.mm_put(reg, if count >= 16 { 0 } else { (both >> (8 * count)) as u64 });
+            return Ok(());
+        }
+        let v = match f.op {
+            0x00 => u64::from_le_bytes(std::array::from_fn(|i| {
+                let by = b.to_le_bytes()[i];
+                if by & 0x80 != 0 { 0 } else { a.to_le_bytes()[(by & 7) as usize] }
+            })),
+            0x01 | 0x02 | 0x03 | 0x05 | 0x06 | 0x07 => {
+                let (w, sub, kept) = match f.op {
+                    0x01 => (16, false, false),
+                    0x02 => (32, false, false),
+                    0x03 => (16, false, true),
+                    0x05 => (16, true, false),
+                    0x06 => (32, true, false),
+                    _ => (16, true, true),
+                };
+                let mut all = of(a, w);
+                all.extend(of(b, w));
+                let pairs: Vec<i64> = all
+                    .chunks(2)
+                    .map(|p| {
+                        let r = if sub { p[0] - p[1] } else { p[0] + p[1] };
+                        if kept { r.clamp(-0x8000, 0x7fff) } else { r }
+                    })
+                    .collect();
+                made(&pairs, w)
+            }
+            0x04 => {
+                let (x, y) = (a.to_le_bytes(), b.to_le_bytes());
+                let words: Vec<i64> = (0..4).map(|i| (x[2 * i] as i64 * y[2 * i] as i8 as i64 + x[2 * i + 1] as i64 * y[2 * i + 1] as i8 as i64).clamp(-0x8000, 0x7fff)).collect();
+                made(&words, 16)
+            }
+            0x08..=0x0a => {
+                let w = 8 << (f.op - 0x08);
+                made(&of(a, w).into_iter().zip(of(b, w)).map(|(x, y)| x * y.signum()).collect::<Vec<_>>(), w)
+            }
+            0x0b => made(&of(a, 16).into_iter().zip(of(b, 16)).map(|(x, y)| ((x * y >> 14) + 1) >> 1).collect::<Vec<_>>(), 16),
+            _ => {
+                let w = 8 << (f.op - 0x1c);
+                made(&of(b, w).into_iter().map(i64::abs).collect::<Vec<_>>(), w)
+            }
+        };
+        self.mm_put(reg, v);
+        Ok(())
+    }
+
     // ---- AVX's own (R112) --------------------------------------------------------------
 
     /// VZEROUPPER: every register's upper half zeroed. VZEROALL (the form of 256
     /// bits): every register.
     fn vzero(&mut self, f: &Form) -> R<()> {
+        // Without VEX the opcode is EMMS: every x87 register empty.
+        if !f.vex {
+            self.c.x87.emms();
+            self.c.in_use |= 1;
+            return Ok(());
+        }
         self.c.ymm = [0; 32];
         self.c.in_use &= !4;
         if f.lanes == 2 {
@@ -2323,9 +2699,9 @@ mod tests {
             }
         }
         // And nothing where there is no row: MOVAPS behind F3h is no instruction,
-        // and PSHUFB without a prefix is of MMX registers.
+        // and PBLENDVB has no form of MMX registers.
         assert!(find(0, 2, 0x28).is_none());
-        assert!(find(1, 0, 0x00).is_none());
+        assert!(find(1, 0, 0x10).is_none());
     }
 
     #[test]
