@@ -37,6 +37,23 @@ What makes it safe to retire an x86 machine.
   that one that stops running is seen at once.
 - Every release measured on Graviton beside QEMU and the host's own code (R093), so
   that a slower release is seen before it is released.
+- **Where images are really run** (planned, not tried yet). Everything so far is
+  `docker run` on one host. An orchestrator adds what that does not show: limits
+  on memory and processors that a program reads to size itself (a JVM's heap),
+  the signal that stops a task and the time it is given, and an image of several
+  architectures, of which an Arm node takes Arm's unless x86-64's is asked for
+  by name.
+  - ECS on EC2 and EKS, on Graviton nodes: r64m is registered with the node's
+    kernel as QEMU is (`binfmt_misc`: at the instance's start, or by a privileged
+    DaemonSet). One image under ECS on EC2 first.
+  - Fargate gives no node to register with. What could run there is another
+    thing: an Arm image that holds r64m and an x86-64 file system, with r64m as
+    its first program. That is not "unchanged images", and is only noted.
+- **The Arm it needs, said**: r64m's own code uses instructions that the first
+  Armv8 has not (the atomics of Armv8.1 for CMPXCHG16B, the ordered loads of
+  Armv8.3 on hosts without x86's order of memory). Apple's processors and
+  Graviton 2 and later have them. What r64m does on a host without them is not
+  tried; the least Arm it runs on is to be found and written in the README.
 
 ## 2. Breadth: everything an Ivy Bridge has, at once
 
@@ -73,11 +90,32 @@ Measured against the same work built for arm64 on the same host (R082, R093).
 - The first run of a program cheaper (R089 to R092).
 - The numbers against QEMU taken again once CPUID is raised (stage 2): libraries
   then choose other instructions, and what is slow changes.
+- box64 measured beside QEMU from then on (planned): the same images on the same
+  Graviton. It is the fast one of its kind, by other means (calls into the host's
+  own libraries, and exactness given up where a program does not miss it), so it
+  says how far r64m is from what can be had, where QEMU says only how far it is
+  from the usual.
 
 ## Later
 
 - x86-64-v3 (AVX2, BMI, FMA, MOVBE, LZCNT): it needs a real machine of Haswell's
-  generation or later to be held to.
+  generation or later to be held to. Such a machine need not be owned: see below.
+- **A rented machine as the oracle** (planned, not tried yet). Everything r64m is
+  held to today was taken on one machine, an Ivy Bridge on a desk. The oracle is a
+  program that steps another by `ptrace` and writes what the CPU did
+  (`cargo xtask vectors HOST`), and HOST is any x86-64 Linux that SSH reaches: a
+  cloud instance of the generation wanted, for the hours the traces take. Then
+  anyone can take the traces again without owning the processor, and a newer
+  generation is a matter of renting one. Before it counts:
+  - the machine says which CPU it is: its CPUID, leaf by leaf, kept beside the
+    traces taken on it (one kind of instance is not always one processor);
+  - the traces whose answers do not depend on the generation are taken there
+    first and are the ones kept from the Ivy Bridge, byte for byte: that says
+    stepping under a hypervisor is stepping;
+  - what a hypervisor or its kernel changes (the CPUID bits it hides, the faults
+    that depend on what the kernel has switched on) is written down and kept out
+    of the cases, as VMX's two instructions were in R119;
+  - speed is still measured on real machines, not rented ones.
 - Long-running servers, and a boundary of security: wished for, not begun
   ([0008](adr/0008-a-programs-memory-is-the-hosts.md) says r64m is not one today).
 - The cache's size kept within a limit; translations shared through memory in a

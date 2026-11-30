@@ -9670,3 +9670,95 @@ in the interpreter and held to hal (R101 to R119), and CPUID still says x86-64-v
   next lack, not this card's. Slower programs → measured and said, not a
   failure of this card (ADR 0022: made fast after).
 - **Cut-off**: tomorrow.
+
+**Result (2026-11-30): r64m says it is an Ivy Bridge, and the cases there were pass by the three ways.**
+
+hal's answers are in the repository as it gave them (`tests/vectors/hal.cpuid`, 36
+lines, from `xtask cpuid` there), and a unit test holds `cpuid_of` to them: no bit
+on any line that hal has not, and the leaves that are not of features equal to
+hal's.
+
+What r64m says, leaf by leaf (EAX is the leaf; hal's value where r64m's differs):
+
+| leaf | r64m | what is not said, and why |
+|---|---|---|
+| 0 | the last leaf 0Dh, "GenuineIntel" | |
+| 1 EAX | 000306A9: family 6, model 3Ah, stepping 9 | |
+| 1 EBX | 00000800 (hal 00100800) | the count of logical processors (16) and the APIC's number: the machine's, and HTT is not said |
+| 1 ECX | 7E982203 (hal 7F9AE3BF): SSE3 PCLMULQDQ SSSE3 CX16 SSE4.1 SSE4.2 POPCNT AES XSAVE OSXSAVE AVX F16C RDRAND | DTES64, MONITOR, DS-CPL, VMX, EIST, TM2, xTPR, PDCM, PCID, the TSC's deadline: a kernel's, none of them a program's in user mode |
+| 1 EDX | 07888111 (hal BFEBFBFF): FPU TSC CX8 CMOV CLFLUSH MMX FXSR SSE SSE2 | VME DE PSE MSR PAE MCE APIC MTRR PGE MCA PAT PSE36 DS ACPI SS HTT TM PBE: a kernel's or the machine's. SEP (SYSENTER): a program could use it, and r64m has not written it |
+| 2, 4 | hal's: the caches of an i7-3770K | (a C library sizes its copies by them: it does under r64m as it does on hal) |
+| 5, 6, 0Ah | nothing | MONITOR's sizes, power and heat, the performance counters: a kernel's |
+| 7 EBX | 00000201 (hal 00000281): FSGSBASE, the fast REP MOVSB | SMEP: a kernel's |
+| 7 EDX | 0 (hal 9C000400) | the kernel's ways around Spectre and its kin |
+| 0Bh | nothing but the subleaf back in ECX | the processors' topology: the host's, not an Ivy Bridge's |
+| 0Dh | hal's: x87, SSE and AVX, 832 bytes, XSAVEOPT, the upper halves at 576 | |
+| 80000001h | LAHF; SYSCALL, no-execute, RDTSCP, long mode: hal's | |
+| 80000002h to 4 | hal's: "Intel(R) Core(TM) i7-3770K CPU @ 3.50GHz" | |
+| 80000006h to 8 | hal's: the second cache; the counter of time at one rate; addresses of 36 and 48 bits | |
+
+`AT_HWCAP2` is given now, as the kernel gives it: 2 (FSGSBASE may be used), or 0
+under `--cpu=v1`.
+
+Two things said that are a word about speed or about the machine, not a thing
+r64m does: the fast REP MOVSB (hal says it; a C library then copies by REP MOVSB
+above a size; what that costs under r64m is to be measured), and the caches and
+the name. They are hal's because the program is to do under r64m what it does on
+hal.
+
+- (a) The unit test `cpuid_says_nothing_hals_does_not`, as above.
+- (b) The vectors' cases are unchanged: 386 as before.
+- (c) **`cargo xtask container` with CPUID raised: 405 pass, 0 fail**, by the
+  interpreter, the JIT and the checked JIT, at the first run. That the programs
+  saw the new CPU: glibc's loader in `r64m-test-glibc` says `x86-64-v2 (supported,
+  searched)` and `isa_1=0x3`, and under `--cpu=v1` does not.
+  It does not say how much of R104 to R119 the cases ran: which rows a case runs
+  is not counted yet (the roadmap's "what was run is counted"). glibc on this
+  CPU does not prefer AVX for its copies (`AVX_Fast_Unaligned_Load=0`, as on a
+  real Ivy Bridge, where it wants AVX2 for that), so the cases are likely on
+  SSSE3's and SSE4.2's paths and not on AVX's. Said, not shown.
+- `--cpu=v1`: an option and `R64M_CPU` (carried to a program's children as the
+  cache's directory is, and not shown to the guest). Under it CPUID is what it
+  was, and an instruction added since R104 is no instruction: the rows behind
+  0F 38h and 0F 3Ah, SSE3's behind 0Fh, everything behind VEX,
+  FISTTP, XGETBV, XSAVE's three, RDRAND, RDTSCP, FSGSBASE. Three tests: a row of
+  MMX registers has its trace under it; PSHUFB is refused, r64m saying `not an
+  instruction of the CPU r64m is asked to be (--cpu=v1): 66 0F 38 00 ...`; no
+  other name is taken. "v1" here is what r64m was, which is x86-64-v1 with
+  POPCNT and LAHF.
+- When nothing handles it, r64m's line for what is no instruction now has the
+  bytes (ADR 0022, point 6).
+- R119's six cases ran in CI at their pull request, on Linux: six ok. (Its result
+  said they had not yet.)
+- NetHack 3.6.7 built by `make all` in `r64m-bench`, once as an Ivy Bridge and
+  once under `--cpu=v1` (244 s and 256 s on the Mac, one run each, with other
+  work going on: not a measure): `make` ends with 0 both times, and of the 174
+  files made (137 objects, the programs and the scripts) all have the same
+  SHA-256 but `version.o` and `nethack`, which hold the time of the build
+  (R030's too). `nethack --version` starts and says its version by both. This
+  holds the raised CPU to r64m's older one, not to hal: hal's sums are R030's,
+  taken of another build of the compiler's image, and were not taken again.
+  NetHack being played (a terminal, its screen) is not in any test.
+- (e) **The container suites under `--cpu=v1`**: 399 passed and 6 failed at the
+  first run, all six HAProxy's, which runs `LOCK CMPXCHG16B` without asking
+  CPUID: r64m had refused it under v1 as an instruction of x86-64-v2, but r64m
+  had it before R108 (not atomic then), so "what r64m was" has it. Not refused
+  now, though v1's CPUID does not say CX16; HAProxy's six pass by both CPUs. The
+  other 399 were not run again after that change, which touches that
+  instruction alone.
+- (d) **`mongo:7`**: `mongod --version` answers (it stopped at its first AVX
+  instruction before, and under `--cpu=v1` still does: `C5 F9 6E ...`, said with
+  its bytes). `mongod --fork` starts and says "child process started
+  successfully". It was not asked anything: `mongosh`, the shell the image has to
+  ask it with, ends with a segmentation fault under r64m (a write at
+  7FFFFFFFF000h, the end of the stack's mapping, after 16 million instructions,
+  with "a fault of r64m's own" said before it), by `mongosh --nodb --eval
+  "print(6*7)"` alone and under `--cpu=v1` as well: a lack older than this card,
+  and R097's next. Under the raised CPU `mongosh --version` also prints
+  `pthread_getschedparam failed: 1` twice (it does not under v1): not looked into.
+- `cargo xtask ci`: see the pull request.
+
+Not done, said: SYSENTER; `/proc/cpuinfo`, which a program in a container reads
+as the host's (an Arm's) and r64m does not replace; the weekly job by
+`--cpu=v1` (ADR 0022 point 5 proposed it; the suites take the CPU from
+`R64M_CPU` now, and the job is not written).

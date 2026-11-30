@@ -82,6 +82,12 @@ fn held(name: &str, what: &str, program: Vec<u8>) -> Result<(), Failed> {
     Err(format!("{what}: {differ} lines differ; {first}\n  r64m ended with {}: {}", out.status, String::from_utf8_lossy(&out.stderr).trim_end()).into())
 }
 
+/// The rows, for a test that needs one.
+fn rows_again() -> Vec<generator::Row> {
+    let listed = Command::new(env!("CARGO_BIN_EXE_r64m")).arg("--rows").output().expect("r64m --rows");
+    generator::rows(&String::from_utf8_lossy(&listed.stdout))
+}
+
 fn main() {
     let args = Arguments::from_args();
     let listed = Command::new(env!("CARGO_BIN_EXE_r64m")).arg("--rows").output().expect("r64m --rows");
@@ -107,5 +113,39 @@ fn main() {
         let signals = other.name.starts_with("v_refused") && cfg!(not(target_os = "linux"));
         trials.push(Trial::test(format!("{} {}", other.name, other.what), move || held(other.name, other.what, other.program)).with_ignored_flag(signals));
     }
+    // `--cpu=v1` (R120): a row the older CPU has runs as it does without the option
+    // (one of MMX registers: the case of a row of XMM registers has its VEX forms
+    // too, which the older CPU has not),
+    // and a row it has not is no instruction, said with its bytes.
+    trials.push(Trial::test("--cpu=v1: PADDB of MMX registers has the trace it has without", || {
+        let row = rows_again().into_iter().find(|r| r.case() == "v_0f_0_fc").ok_or("no row for PADDB")?;
+        let built = Path::new(env!("CARGO_TARGET_TMPDIR")).join("v1_paddb");
+        std::fs::write(&built, generator::program(&row).ok_or("no program")?).map_err(|e| e.to_string())?;
+        let kept = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/v_0f_0_fc.trace.gz");
+        let expected = output(Command::new("gzip").arg("-dc").arg(&kept))?;
+        let out = Command::new(env!("CARGO_BIN_EXE_r64m")).args(["--cpu=v1", "--trace-ymm"]).arg(&built).output().map_err(|e| e.to_string())?;
+        if out.stdout != expected || !out.status.success() {
+            return Err("the trace under --cpu=v1 is not the real machine's".into());
+        }
+        Ok(())
+    }));
+    trials.push(Trial::test("--cpu=v1: PSHUFB is no instruction", || {
+        let row = rows_again().into_iter().find(|r| r.case() == "v_0f38_1_00").ok_or("no row for PSHUFB")?;
+        let built = Path::new(env!("CARGO_TARGET_TMPDIR")).join("v1_pshufb");
+        std::fs::write(&built, generator::program(&row).ok_or("no program")?).map_err(|e| e.to_string())?;
+        let out = Command::new(env!("CARGO_BIN_EXE_r64m")).args(["--cpu=v1", "--interpret"]).arg(&built).output().map_err(|e| e.to_string())?;
+        let said = String::from_utf8_lossy(&out.stderr);
+        if out.status.success() || !said.contains("not an instruction of the CPU r64m is asked to be (--cpu=v1): 66 0F 38 00") {
+            return Err(format!("{}: {said}", out.status).into());
+        }
+        Ok(())
+    }));
+    trials.push(Trial::test("--cpu=: no other name", || {
+        let out = Command::new(env!("CARGO_BIN_EXE_r64m")).args(["--cpu=haswell", "/bin/true"]).output().map_err(|e| e.to_string())?;
+        if out.status.success() || !String::from_utf8_lossy(&out.stderr).contains("whole") {
+            return Err("another name was taken".into());
+        }
+        Ok(())
+    }));
     libtest_mimic::run(&args, trials).exit();
 }

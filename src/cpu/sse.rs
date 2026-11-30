@@ -337,6 +337,9 @@ impl Run<'_> {
         // without (a base written so has its upper half zero). A base that is not an
         // address a program can have is a general protection fault.
         if !f.vex && f.pp == 2 && self.md == 3 && field < 4 {
+            if super::v1() {
+                return Err(Stop::Undefined);
+            }
             let low = if f.w { !0 } else { LOW32 };
             if field < 2 {
                 self.c.reg[self.rm] = if field == 0 { self.c.fs_base } else { self.c.gs_base } & low;
@@ -372,6 +375,7 @@ impl Run<'_> {
                 self.wr(self.ea, 32, self.c.mxcsr as u64)?;
                 self.c.in_use |= 2;
             }
+            4..=6 if super::v1() => return Err(Stop::Undefined),
             4 => self.xsave(false)?,
             5 => self.xrstor()?,
             6 => self.xsave(true)?,
@@ -1114,6 +1118,11 @@ impl Run<'_> {
         if self.lock {
             return Err(Stop::Undefined);
         }
+        // What the older CPU has is behind 0Fh, but for SSE3's rows there (and
+        // group 15's later fields, refused where they are done).
+        if super::v1() && (map != 0 || matches!((pp, op), (2 | 3, 0x12) | (2, 0x16) | (1 | 3, 0x7c | 0x7d | 0xd0) | (3, 0xf0))) {
+            return Err(Stop::Undefined);
+        }
         self.align = if row.enc & U != 0 { 0 } else { 15 };
         let f = Form { pp, op, lanes: 1, w: self.rex & 8 != 0, v: None, vex: false };
         self.c.in_use |= Self::marks(row, &f);
@@ -1127,7 +1136,7 @@ impl Run<'_> {
         // A map VEX has not on an Ivy Bridge, or an opcode with no row: no
         // instruction. (Every opcode of the three maps, behind each prefix and of
         // each length, was asked of hal: R119. What it runs is in the table.)
-        if !(1..=3).contains(&map) {
+        if !(1..=3).contains(&map) || super::v1() {
             return Err(Stop::Undefined);
         }
         let Some(row) = find(map as usize - 1, pp, op) else {
