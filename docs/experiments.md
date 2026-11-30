@@ -8962,3 +8962,28 @@ written, and hal refuses what an Ivy Bridge has not.**
 - Not done: XGETBV, XSAVE, XSAVEOPT, XRSTOR; the upper halves in a signal's
   frame; F16C; CPUID. With those every instruction of 0022's scope is in the
   interpreter.
+
+## R113: F16C (2026-11-30)
+
+Two instructions: VCVTPH2PS (`VEX.66.0F38 13`: four or eight numbers of 16 bits to
+singles) and VCVTPS2PH (`VEX.66.0F3A 1D`: the other way, rounded as its byte says or
+as MXCSR does).
+
+- **What is built**: the two conversions as functions of their operand alone
+  (`src/cpu/half.rs`), which `xtask` has too, and `xtask half check` on hal: every
+  one of the 65,536 halves to a single, and every one of the 2^32 singles to a
+  half by each of the byte's eight values (four of them by MXCSR's rounding, set
+  to the same four in turn), against the CPU's instructions. R103's way: here the
+  operands can all be tried.
+- **Hypothesis**: written from IEEE 754's words (round, then see whether it
+  fits), the two functions are the CPU's for every operand. Where not: what a
+  not-number's bits become, or a result just past the largest half under each
+  rounding.
+- **Next move for each result**:
+  - Both are the CPU's for all → two rows, their cases, the test
+  - One differs → put right from the first operand that differs, and all tried
+    again
+- **Not tried, said now**: MXCSR's two bits that change what a denormal is
+  (denormals as zeros), which may change what a denormal single becomes; they
+  come with MXCSR's own step.
+- **Cut-off**: today.
