@@ -9636,3 +9636,37 @@ were as it took them: all 386 taken again on hal by it, and none changed by a
 byte. Everything: `cargo xtask ci` 810 pass (the six new cases ignored on this
 machine); the container suites by the interpreter, the JIT and the checked JIT,
 405 pass; the six cases in a Linux container. They have not yet run in CI.
+
+## R120: CPUID says Ivy Bridge (2026-11-30)
+
+ADR 0022's last step of the breadth: everything an Ivy Bridge runs in user mode is
+in the interpreter and held to hal (R101 to R119), and CPUID still says x86-64-v1.
+
+- **What it is to say**: hal's own answers, leaf by leaf and bit by bit, with only
+  what r64m backs: a bit is set if hal sets it and r64m does what it promises a
+  program in user mode. A bit for what only a kernel can use, or for what r64m
+  has not, is clear. Leaves that describe the machine and not its instructions
+  (caches, the brand) are hal's. Each bit left clear that hal sets is listed with
+  why.
+- **How hal's answers are had**: `xtask cpuid`, run there: every leaf and
+  subleaf, as numbers.
+- **`--cpu=v1`** (and `R64M_CPU=v1`, since a container's programs are started by
+  `execve`): what r64m said until now, whole, and nothing else can be named.
+  Under it an instruction v1 has not is the guest's SIGILL, with r64m's own line
+  on standard error naming the bytes when nothing handles it.
+- **Hypothesis**: (a) a case that prints CPUID's leaves under r64m prints what
+  the table of this card's result says; (b) the vectors' cases, which do not ask
+  CPUID, are unchanged; (c) the container suites pass by the three ways with
+  CPUID raised: their C libraries now take the paths of SSE4.2 and AVX through
+  `memcpy` and `strlen`, which is the largest test of R104 to R119 there is; (d)
+  `mongo:7`'s `mongod` (R097) gets past where it stopped; (e) under `--cpu=v1`
+  the suites pass as before, and an AVX instruction is SIGILL.
+- **What is changed from before**: CPUID's leaves, `AT_HWCAP2`, the option.
+- **Next move for each result**: (c) fails in a case → the instruction or the
+  path found (`--jit-check`, a trace against hal of the failing function's
+  inputs if it comes to that), put right, and a row's case grown to hold it; if
+  it is not found by the cut-off, CPUID stays raised on the branch, not merged,
+  and the failing image is said. (d) stops elsewhere → written down as R097's
+  next lack, not this card's. Slower programs → measured and said, not a
+  failure of this card (ADR 0022: made fast after).
+- **Cut-off**: tomorrow.

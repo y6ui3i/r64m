@@ -791,6 +791,7 @@ fn main() {
         "strings" => oracle::strings(&args),
         "half" => oracle::half(&args),
         "float" => oracle::float(&args),
+        "cpuid" => oracle::cpuid(),
         "step" => oracle::step(&args),
         "waits" => {
             print!("{}", who_waits());

@@ -245,6 +245,43 @@ mod step {
     }
 }
 
+/// `xtask cpuid`: what this machine's CPUID says, every leaf and subleaf, a line
+/// each: the leaf, the subleaf, and EAX, EBX, ECX, EDX (R120). Run on the machine
+/// r64m is held to, and on any other that traces are taken on, to know which CPU
+/// it is.
+pub fn cpuid() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::__cpuid_count;
+        let line = |leaf: u32, sub: u32| {
+            let r = unsafe { __cpuid_count(leaf, sub) };
+            println!("{leaf:08x} {sub:02x} {:08x} {:08x} {:08x} {:08x}", r.eax, r.ebx, r.ecx, r.edx);
+            r
+        };
+        for base in [0u32, 0x8000_0000] {
+            let top = unsafe { __cpuid_count(base, 0) }.eax;
+            for leaf in base..=top.min(base + 0x40) {
+                // The leaves with subleaves: caches until a kind of 0; leaf 7's as
+                // many as its first says; the levels of leaf 0Bh until one is
+                // empty; a subleaf of leaf 0Dh for each part of the state.
+                let subs = match leaf {
+                    4 => (0..16).take_while(|&s| unsafe { __cpuid_count(4, s) }.eax & 31 != 0).count() as u32 + 1,
+                    7 => unsafe { __cpuid_count(7, 0) }.eax + 1,
+                    0xb => (0..8).take_while(|&s| unsafe { __cpuid_count(0xb, s) }.ecx >> 8 & 255 != 0).count() as u32 + 1,
+                    0xd => 8,
+                    _ => 1,
+                };
+                for sub in 0..subs {
+                    line(leaf, sub);
+                }
+            }
+        }
+        true
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    fail("cpuid: this is not an x86-64 machine")
+}
+
 /// `xtask step [-x | -y] PROGRAM`: the program's trace on this machine's own CPU.
 pub fn step(args: &[String]) -> ! {
     let upper = args.first().is_some_and(|a| a == "-y");
