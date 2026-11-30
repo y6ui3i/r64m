@@ -9391,3 +9391,26 @@ line.**
   that was not seen because only the tests of this machine had been run, not
   `cargo xtask ci`, which builds for the container. On Linux the random bytes are
   `getrandom`'s now, and `cargo xtask ci` passes.
+
+## R118: MMX (2026-11-30)
+
+CPUID has said MMX since R032, because glibc will not start without the bit, and
+there is nothing behind it: owed since. The eight MMX registers and the
+instructions of them: MMX's own, the ones SSE and SSE2 added (PAVGB, PSHUFW,
+PADDQ, the conversions to and from floats, MOVQ2DQ and MOVDQ2Q, MASKMOVQ, MOVNTQ),
+SSSE3's forms without a prefix, and EMMS.
+
+- **What they are**: an MMX register is the low 64 bits of an x87 register (the
+  one of its number, not the stack's); an instruction that uses one makes the
+  x87's stack begin at 0 and every register in use, and one that writes one sets
+  that register's exponent to all ones; EMMS marks all eight empty.
+- **Hypothesis**: the functions are the packed integers' of the table on 64 bits,
+  and each row is hal's on every line of its case (an MMX register is not in a
+  trace's line: each result is moved to RAX to be seen). What the x87 has after
+  (its tags, its top, the exponents) and which part XSAVE says is in use are seen
+  by FXSAVE and XSAVE in a case of their own.
+- **What is changed from before**: rows without a prefix; forms of operands with
+  MMX registers in the generator; the x87's registers reached from the table.
+- **Next move for each result**: a row is hal's → kept; differs → put right from
+  hal's lines.
+- **Cut-off**: today.
