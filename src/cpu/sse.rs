@@ -241,9 +241,7 @@ macro_rules! fop {
             0x59 => $a * $b,
             0x5c => $a - $b,
             0x5e => $a / $b,
-            0x51 => $b.sqrt(),
-            0x52 => 1.0 / $b.sqrt(),
-            _ => 1.0 / $b,
+            _ => $b.sqrt(),
         }
     };
 }
@@ -258,6 +256,12 @@ macro_rules! fop {
 ///   indefinite": quiet, with the sign set.
 fn far32(op: u8, a: u64, b: u64) -> u64 {
     let (a, b) = (a & LOW32, b & LOW32);
+    // RSQRTSS and RCPSS are not arithmetic: the CPU's own tables (R103).
+    match op {
+        0x52 => return super::approx::rsqrt(b as u32) as u64,
+        0x53 => return super::approx::rcp(b as u32) as u64,
+        _ => {}
+    }
     if op == 0x5d || op == 0x5f {
         if nan32(a) || nan32(b) {
             return b;
@@ -265,7 +269,7 @@ fn far32(op: u8, a: u64, b: u64) -> u64 {
         let (x, y) = (fs(a), fs(b));
         return if (op == 0x5d && x < y) || (op == 0x5f && x > y) { a } else { b };
     }
-    let unary = matches!(op, 0x51..=0x53);
+    let unary = op == 0x51;
     if !unary && nan32(a) {
         return a | 0x0040_0000;
     }
@@ -454,6 +458,47 @@ enum After {
     Own,
 }
 
+/// A row's operands, as its instruction's manual line has them: the destination
+/// first. What the generator of cases reads (`tests/vectors/gen.rs`) to know how an
+/// instruction is to be tried.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Ops {
+    /// An XMM register; an XMM register or 128 bits of memory.
+    VW,
+    /// The same, the second 32 or 64 bits where it is memory.
+    VWs,
+    VWd,
+    /// An XMM register; 64 bits of memory, never a register.
+    VMd,
+    /// An XMM register or memory (128, 32, 64 bits); an XMM register: a store.
+    WV,
+    WVs,
+    WVd,
+    /// Memory only (128, 64 bits); an XMM register.
+    MV,
+    MVd,
+    /// An XMM register; a general register or memory, 32 bits or 64 with REX.W.
+    VE,
+    /// A general register or memory, 32 or 64 bits; an XMM register.
+    EV,
+    /// A general register, 32 or 64 bits; an XMM register or memory of 32 or 64 bits.
+    GWs,
+    GWd,
+    /// A general register; an XMM register, never memory.
+    GU,
+    /// An XMM register; another, never memory (MASKMOVDQU, which stores at RDI).
+    VU,
+    /// Memory of 32 or 64 bits; a general register (MOVNTI).
+    MG,
+    /// An XMM register named by r/m, with the opcode's kind in ModRM's middle
+    /// field (the shifts by a constant).
+    U,
+    /// An XMM register; a general register or 16 bits of memory (PINSRW).
+    VEw,
+    /// Not of one form: read by the instruction's own function (group 15).
+    Own,
+}
+
 /// An encoding a row has. (VEX.128 and VEX.256 are the next two bits, when the VEX
 /// prefix is read.)
 const LEGACY: u8 = 1;
@@ -467,6 +512,7 @@ pub(super) struct Row {
     pp: u8,
     op: u8,
     enc: u8,
+    pub(super) ops: Ops,
     after: After,
     /// (Read by the tests so far: the rows are the list of what is to be tested.)
     #[cfg_attr(not(test), allow(dead_code))]
@@ -474,117 +520,127 @@ pub(super) struct Row {
     run: Do,
 }
 
-const fn row(pp: u8, op: u8, name: &'static str, run: Do) -> Row {
-    Row { pp, op, enc: LEGACY, after: After::Modrm, name, run }
+const fn row(pp: u8, op: u8, name: &'static str, ops: Ops, run: Do) -> Row {
+    Row { pp, op, enc: LEGACY, ops, after: After::Modrm, name, run }
 }
 
-const fn byte(pp: u8, op: u8, name: &'static str, run: Do) -> Row {
-    Row { pp, op, enc: LEGACY, after: After::ModrmByte, name, run }
+const fn byte(pp: u8, op: u8, name: &'static str, ops: Ops, run: Do) -> Row {
+    Row { pp, op, enc: LEGACY, ops, after: After::ModrmByte, name, run }
 }
 
 const fn own(pp: u8, op: u8, name: &'static str, run: Do) -> Row {
-    Row { pp, op, enc: LEGACY, after: After::Own, name, run }
+    Row { pp, op, enc: LEGACY, ops: Ops::Own, after: After::Own, name, run }
 }
 
 /// The map behind 0Fh.
 #[rustfmt::skip]
 pub(super) static MAP_0F: &[Row] = &[
-    row(0, 0x10, "movups", |r, f| r.mov_in(f)), row(1, 0x10, "movupd", |r, f| r.mov_in(f)),
-    row(2, 0x10, "movss", |r, f| r.mov_in(f)), row(3, 0x10, "movsd", |r, f| r.mov_in(f)),
-    row(0, 0x11, "movups", |r, f| r.mov_out(f)), row(1, 0x11, "movupd", |r, f| r.mov_out(f)),
-    row(2, 0x11, "movss", |r, f| r.mov_out(f)), row(3, 0x11, "movsd", |r, f| r.mov_out(f)),
-    row(0, 0x12, "movlps, movhlps", |r, f| r.movl_in(f)), row(1, 0x12, "movlpd", |r, f| r.movl_in(f)),
-    row(0, 0x13, "movlps", |r, f| r.movl_out(f)), row(1, 0x13, "movlpd", |r, f| r.movl_out(f)),
-    row(0, 0x14, "unpcklps", |r, f| r.unpck(f)), row(1, 0x14, "unpcklpd", |r, f| r.unpck(f)),
-    row(0, 0x15, "unpckhps", |r, f| r.unpck(f)), row(1, 0x15, "unpckhpd", |r, f| r.unpck(f)),
-    row(0, 0x16, "movhps, movlhps", |r, f| r.movh_in(f)), row(1, 0x16, "movhpd", |r, f| r.movh_in(f)),
-    row(0, 0x17, "movhps", |r, f| r.movh_out(f)), row(1, 0x17, "movhpd", |r, f| r.movh_out(f)),
-    row(0, 0x28, "movaps", |r, f| r.mov_whole_in(f)), row(1, 0x28, "movapd", |r, f| r.mov_whole_in(f)),
-    row(0, 0x29, "movaps", |r, f| r.mov_whole_out(f)), row(1, 0x29, "movapd", |r, f| r.mov_whole_out(f)),
-    row(2, 0x2a, "cvtsi2ss", |r, f| r.cvtsi2(f)), row(3, 0x2a, "cvtsi2sd", |r, f| r.cvtsi2(f)),
-    row(0, 0x2b, "movntps", |r, f| r.mov_past_cache(f)), row(1, 0x2b, "movntpd", |r, f| r.mov_past_cache(f)),
-    row(2, 0x2c, "cvttss2si", |r, f| r.cvt2si(f)), row(3, 0x2c, "cvttsd2si", |r, f| r.cvt2si(f)),
-    row(2, 0x2d, "cvtss2si", |r, f| r.cvt2si(f)), row(3, 0x2d, "cvtsd2si", |r, f| r.cvt2si(f)),
-    row(0, 0x2e, "ucomiss", |r, f| r.comi(f)), row(1, 0x2e, "ucomisd", |r, f| r.comi(f)),
-    row(0, 0x2f, "comiss", |r, f| r.comi(f)), row(1, 0x2f, "comisd", |r, f| r.comi(f)),
-    row(0, 0x50, "movmskps", |r, f| r.movmsk(f)), row(1, 0x50, "movmskpd", |r, f| r.movmsk(f)),
-    row(0, 0x51, "sqrtps", |r, f| r.arith(f)), row(1, 0x51, "sqrtpd", |r, f| r.arith(f)),
-    row(2, 0x51, "sqrtss", |r, f| r.arith(f)), row(3, 0x51, "sqrtsd", |r, f| r.arith(f)),
-    row(0, 0x52, "rsqrtps", |r, f| r.arith(f)), row(2, 0x52, "rsqrtss", |r, f| r.arith(f)),
-    row(0, 0x53, "rcpps", |r, f| r.arith(f)), row(2, 0x53, "rcpss", |r, f| r.arith(f)),
-    row(0, 0x54, "andps", |r, f| r.logic(f)), row(1, 0x54, "andpd", |r, f| r.logic(f)),
-    row(0, 0x55, "andnps", |r, f| r.logic(f)), row(1, 0x55, "andnpd", |r, f| r.logic(f)),
-    row(0, 0x56, "orps", |r, f| r.logic(f)), row(1, 0x56, "orpd", |r, f| r.logic(f)),
-    row(0, 0x57, "xorps", |r, f| r.logic(f)), row(1, 0x57, "xorpd", |r, f| r.logic(f)),
-    row(0, 0x58, "addps", |r, f| r.arith(f)), row(1, 0x58, "addpd", |r, f| r.arith(f)),
-    row(2, 0x58, "addss", |r, f| r.arith(f)), row(3, 0x58, "addsd", |r, f| r.arith(f)),
-    row(0, 0x59, "mulps", |r, f| r.arith(f)), row(1, 0x59, "mulpd", |r, f| r.arith(f)),
-    row(2, 0x59, "mulss", |r, f| r.arith(f)), row(3, 0x59, "mulsd", |r, f| r.arith(f)),
-    row(0, 0x5a, "cvtps2pd", |r, f| r.cvt_floats(f)), row(1, 0x5a, "cvtpd2ps", |r, f| r.cvt_floats(f)),
-    row(2, 0x5a, "cvtss2sd", |r, f| r.cvt_floats(f)), row(3, 0x5a, "cvtsd2ss", |r, f| r.cvt_floats(f)),
-    row(0, 0x5b, "cvtdq2ps", |r, f| r.cvt_dq_ps(f)), row(1, 0x5b, "cvtps2dq", |r, f| r.cvt_dq_ps(f)),
-    row(2, 0x5b, "cvttps2dq", |r, f| r.cvt_dq_ps(f)),
-    row(0, 0x5c, "subps", |r, f| r.arith(f)), row(1, 0x5c, "subpd", |r, f| r.arith(f)),
-    row(2, 0x5c, "subss", |r, f| r.arith(f)), row(3, 0x5c, "subsd", |r, f| r.arith(f)),
-    row(0, 0x5d, "minps", |r, f| r.arith(f)), row(1, 0x5d, "minpd", |r, f| r.arith(f)),
-    row(2, 0x5d, "minss", |r, f| r.arith(f)), row(3, 0x5d, "minsd", |r, f| r.arith(f)),
-    row(0, 0x5e, "divps", |r, f| r.arith(f)), row(1, 0x5e, "divpd", |r, f| r.arith(f)),
-    row(2, 0x5e, "divss", |r, f| r.arith(f)), row(3, 0x5e, "divsd", |r, f| r.arith(f)),
-    row(0, 0x5f, "maxps", |r, f| r.arith(f)), row(1, 0x5f, "maxpd", |r, f| r.arith(f)),
-    row(2, 0x5f, "maxss", |r, f| r.arith(f)), row(3, 0x5f, "maxsd", |r, f| r.arith(f)),
-    row(1, 0x60, "punpcklbw", |r, f| r.packed(f)), row(1, 0x61, "punpcklwd", |r, f| r.packed(f)),
-    row(1, 0x62, "punpckldq", |r, f| r.packed(f)), row(1, 0x63, "packsswb", |r, f| r.packed(f)),
-    row(1, 0x64, "pcmpgtb", |r, f| r.packed(f)), row(1, 0x65, "pcmpgtw", |r, f| r.packed(f)),
-    row(1, 0x66, "pcmpgtd", |r, f| r.packed(f)), row(1, 0x67, "packuswb", |r, f| r.packed(f)),
-    row(1, 0x68, "punpckhbw", |r, f| r.packed(f)), row(1, 0x69, "punpckhwd", |r, f| r.packed(f)),
-    row(1, 0x6a, "punpckhdq", |r, f| r.packed(f)), row(1, 0x6b, "packssdw", |r, f| r.packed(f)),
-    row(1, 0x6c, "punpcklqdq", |r, f| r.packed(f)), row(1, 0x6d, "punpckhqdq", |r, f| r.packed(f)),
-    row(1, 0x6e, "movd, movq", |r, f| r.mov_from_general(f)),
-    row(1, 0x6f, "movdqa", |r, f| r.mov_whole_in(f)), row(2, 0x6f, "movdqu", |r, f| r.mov_whole_in(f)),
-    byte(1, 0x70, "pshufd", |r, f| r.pshuf(f)), byte(2, 0x70, "pshufhw", |r, f| r.pshuf(f)),
-    byte(3, 0x70, "pshuflw", |r, f| r.pshuf(f)),
-    byte(1, 0x71, "psrlw, psraw, psllw by a constant", |r, f| r.shift_by_constant(f)),
-    byte(1, 0x72, "psrld, psrad, pslld by a constant", |r, f| r.shift_by_constant(f)),
-    byte(1, 0x73, "psrlq, psrldq, psllq, pslldq by a constant", |r, f| r.shift_by_constant(f)),
-    row(1, 0x74, "pcmpeqb", |r, f| r.packed(f)), row(1, 0x75, "pcmpeqw", |r, f| r.packed(f)),
-    row(1, 0x76, "pcmpeqd", |r, f| r.packed(f)),
-    row(1, 0x7e, "movd, movq", |r, f| r.mov_to_general(f)), row(2, 0x7e, "movq", |r, f| r.movq_in(f)),
-    row(1, 0x7f, "movdqa", |r, f| r.mov_whole_out(f)), row(2, 0x7f, "movdqu", |r, f| r.mov_whole_out(f)),
+    row(0, 0x10, "movups", Ops::VW, |r, f| r.mov_in(f)), row(1, 0x10, "movupd", Ops::VW, |r, f| r.mov_in(f)),
+    row(2, 0x10, "movss", Ops::VWs, |r, f| r.mov_in(f)), row(3, 0x10, "movsd", Ops::VWd, |r, f| r.mov_in(f)),
+    row(0, 0x11, "movups", Ops::WV, |r, f| r.mov_out(f)), row(1, 0x11, "movupd", Ops::WV, |r, f| r.mov_out(f)),
+    row(2, 0x11, "movss", Ops::WVs, |r, f| r.mov_out(f)), row(3, 0x11, "movsd", Ops::WVd, |r, f| r.mov_out(f)),
+    row(0, 0x12, "movlps, movhlps", Ops::VWd, |r, f| r.movl_in(f)), row(1, 0x12, "movlpd", Ops::VMd, |r, f| r.movl_in(f)),
+    row(0, 0x13, "movlps", Ops::MVd, |r, f| r.movl_out(f)), row(1, 0x13, "movlpd", Ops::MVd, |r, f| r.movl_out(f)),
+    row(0, 0x14, "unpcklps", Ops::VW, |r, f| r.unpck(f)), row(1, 0x14, "unpcklpd", Ops::VW, |r, f| r.unpck(f)),
+    row(0, 0x15, "unpckhps", Ops::VW, |r, f| r.unpck(f)), row(1, 0x15, "unpckhpd", Ops::VW, |r, f| r.unpck(f)),
+    row(0, 0x16, "movhps, movlhps", Ops::VWd, |r, f| r.movh_in(f)), row(1, 0x16, "movhpd", Ops::VMd, |r, f| r.movh_in(f)),
+    row(0, 0x17, "movhps", Ops::MVd, |r, f| r.movh_out(f)), row(1, 0x17, "movhpd", Ops::MVd, |r, f| r.movh_out(f)),
+    row(0, 0x28, "movaps", Ops::VW, |r, f| r.mov_whole_in(f)), row(1, 0x28, "movapd", Ops::VW, |r, f| r.mov_whole_in(f)),
+    row(0, 0x29, "movaps", Ops::WV, |r, f| r.mov_whole_out(f)), row(1, 0x29, "movapd", Ops::WV, |r, f| r.mov_whole_out(f)),
+    row(2, 0x2a, "cvtsi2ss", Ops::VE, |r, f| r.cvtsi2(f)), row(3, 0x2a, "cvtsi2sd", Ops::VE, |r, f| r.cvtsi2(f)),
+    row(0, 0x2b, "movntps", Ops::MV, |r, f| r.mov_past_cache(f)), row(1, 0x2b, "movntpd", Ops::MV, |r, f| r.mov_past_cache(f)),
+    row(2, 0x2c, "cvttss2si", Ops::GWs, |r, f| r.cvt2si(f)), row(3, 0x2c, "cvttsd2si", Ops::GWd, |r, f| r.cvt2si(f)),
+    row(2, 0x2d, "cvtss2si", Ops::GWs, |r, f| r.cvt2si(f)), row(3, 0x2d, "cvtsd2si", Ops::GWd, |r, f| r.cvt2si(f)),
+    row(0, 0x2e, "ucomiss", Ops::VWs, |r, f| r.comi(f)), row(1, 0x2e, "ucomisd", Ops::VWd, |r, f| r.comi(f)),
+    row(0, 0x2f, "comiss", Ops::VWs, |r, f| r.comi(f)), row(1, 0x2f, "comisd", Ops::VWd, |r, f| r.comi(f)),
+    row(0, 0x50, "movmskps", Ops::GU, |r, f| r.movmsk(f)), row(1, 0x50, "movmskpd", Ops::GU, |r, f| r.movmsk(f)),
+    row(0, 0x51, "sqrtps", Ops::VW, |r, f| r.arith(f)), row(1, 0x51, "sqrtpd", Ops::VW, |r, f| r.arith(f)),
+    row(2, 0x51, "sqrtss", Ops::VWs, |r, f| r.arith(f)), row(3, 0x51, "sqrtsd", Ops::VWd, |r, f| r.arith(f)),
+    row(0, 0x52, "rsqrtps", Ops::VW, |r, f| r.arith(f)), row(2, 0x52, "rsqrtss", Ops::VWs, |r, f| r.arith(f)),
+    row(0, 0x53, "rcpps", Ops::VW, |r, f| r.arith(f)), row(2, 0x53, "rcpss", Ops::VWs, |r, f| r.arith(f)),
+    row(0, 0x54, "andps", Ops::VW, |r, f| r.logic(f)), row(1, 0x54, "andpd", Ops::VW, |r, f| r.logic(f)),
+    row(0, 0x55, "andnps", Ops::VW, |r, f| r.logic(f)), row(1, 0x55, "andnpd", Ops::VW, |r, f| r.logic(f)),
+    row(0, 0x56, "orps", Ops::VW, |r, f| r.logic(f)), row(1, 0x56, "orpd", Ops::VW, |r, f| r.logic(f)),
+    row(0, 0x57, "xorps", Ops::VW, |r, f| r.logic(f)), row(1, 0x57, "xorpd", Ops::VW, |r, f| r.logic(f)),
+    row(0, 0x58, "addps", Ops::VW, |r, f| r.arith(f)), row(1, 0x58, "addpd", Ops::VW, |r, f| r.arith(f)),
+    row(2, 0x58, "addss", Ops::VWs, |r, f| r.arith(f)), row(3, 0x58, "addsd", Ops::VWd, |r, f| r.arith(f)),
+    row(0, 0x59, "mulps", Ops::VW, |r, f| r.arith(f)), row(1, 0x59, "mulpd", Ops::VW, |r, f| r.arith(f)),
+    row(2, 0x59, "mulss", Ops::VWs, |r, f| r.arith(f)), row(3, 0x59, "mulsd", Ops::VWd, |r, f| r.arith(f)),
+    row(0, 0x5a, "cvtps2pd", Ops::VWd, |r, f| r.cvt_floats(f)), row(1, 0x5a, "cvtpd2ps", Ops::VW, |r, f| r.cvt_floats(f)),
+    row(2, 0x5a, "cvtss2sd", Ops::VWs, |r, f| r.cvt_floats(f)), row(3, 0x5a, "cvtsd2ss", Ops::VWd, |r, f| r.cvt_floats(f)),
+    row(0, 0x5b, "cvtdq2ps", Ops::VW, |r, f| r.cvt_dq_ps(f)), row(1, 0x5b, "cvtps2dq", Ops::VW, |r, f| r.cvt_dq_ps(f)),
+    row(2, 0x5b, "cvttps2dq", Ops::VW, |r, f| r.cvt_dq_ps(f)),
+    row(0, 0x5c, "subps", Ops::VW, |r, f| r.arith(f)), row(1, 0x5c, "subpd", Ops::VW, |r, f| r.arith(f)),
+    row(2, 0x5c, "subss", Ops::VWs, |r, f| r.arith(f)), row(3, 0x5c, "subsd", Ops::VWd, |r, f| r.arith(f)),
+    row(0, 0x5d, "minps", Ops::VW, |r, f| r.arith(f)), row(1, 0x5d, "minpd", Ops::VW, |r, f| r.arith(f)),
+    row(2, 0x5d, "minss", Ops::VWs, |r, f| r.arith(f)), row(3, 0x5d, "minsd", Ops::VWd, |r, f| r.arith(f)),
+    row(0, 0x5e, "divps", Ops::VW, |r, f| r.arith(f)), row(1, 0x5e, "divpd", Ops::VW, |r, f| r.arith(f)),
+    row(2, 0x5e, "divss", Ops::VWs, |r, f| r.arith(f)), row(3, 0x5e, "divsd", Ops::VWd, |r, f| r.arith(f)),
+    row(0, 0x5f, "maxps", Ops::VW, |r, f| r.arith(f)), row(1, 0x5f, "maxpd", Ops::VW, |r, f| r.arith(f)),
+    row(2, 0x5f, "maxss", Ops::VWs, |r, f| r.arith(f)), row(3, 0x5f, "maxsd", Ops::VWd, |r, f| r.arith(f)),
+    row(1, 0x60, "punpcklbw", Ops::VW, |r, f| r.packed(f)), row(1, 0x61, "punpcklwd", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0x62, "punpckldq", Ops::VW, |r, f| r.packed(f)), row(1, 0x63, "packsswb", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0x64, "pcmpgtb", Ops::VW, |r, f| r.packed(f)), row(1, 0x65, "pcmpgtw", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0x66, "pcmpgtd", Ops::VW, |r, f| r.packed(f)), row(1, 0x67, "packuswb", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0x68, "punpckhbw", Ops::VW, |r, f| r.packed(f)), row(1, 0x69, "punpckhwd", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0x6a, "punpckhdq", Ops::VW, |r, f| r.packed(f)), row(1, 0x6b, "packssdw", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0x6c, "punpcklqdq", Ops::VW, |r, f| r.packed(f)), row(1, 0x6d, "punpckhqdq", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0x6e, "movd, movq", Ops::VE, |r, f| r.mov_from_general(f)),
+    row(1, 0x6f, "movdqa", Ops::VW, |r, f| r.mov_whole_in(f)), row(2, 0x6f, "movdqu", Ops::VW, |r, f| r.mov_whole_in(f)),
+    byte(1, 0x70, "pshufd", Ops::VW, |r, f| r.pshuf(f)), byte(2, 0x70, "pshufhw", Ops::VW, |r, f| r.pshuf(f)),
+    byte(3, 0x70, "pshuflw", Ops::VW, |r, f| r.pshuf(f)),
+    byte(1, 0x71, "psrlw, psraw, psllw by a constant", Ops::U, |r, f| r.shift_by_constant(f)),
+    byte(1, 0x72, "psrld, psrad, pslld by a constant", Ops::U, |r, f| r.shift_by_constant(f)),
+    byte(1, 0x73, "psrlq, psrldq, psllq, pslldq by a constant", Ops::U, |r, f| r.shift_by_constant(f)),
+    row(1, 0x74, "pcmpeqb", Ops::VW, |r, f| r.packed(f)), row(1, 0x75, "pcmpeqw", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0x76, "pcmpeqd", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0x7e, "movd, movq", Ops::EV, |r, f| r.mov_to_general(f)), row(2, 0x7e, "movq", Ops::VWd, |r, f| r.movq_in(f)),
+    row(1, 0x7f, "movdqa", Ops::WV, |r, f| r.mov_whole_out(f)), row(2, 0x7f, "movdqu", Ops::WV, |r, f| r.mov_whole_out(f)),
     own(0, 0xae, "fxsave, fxrstor, ldmxcsr, stmxcsr, the fences, clflush", |r, f| r.group15(f)),
     own(1, 0xae, "clflush behind 66h", |r, f| r.group15(f)),
     own(2, 0xae, "group 15 behind F3h", |r, f| r.group15(f)),
     own(3, 0xae, "group 15 behind F2h", |r, f| r.group15(f)),
-    byte(0, 0xc2, "cmpps", |r, f| r.cmp(f)), byte(1, 0xc2, "cmppd", |r, f| r.cmp(f)),
-    byte(2, 0xc2, "cmpss", |r, f| r.cmp(f)), byte(3, 0xc2, "cmpsd", |r, f| r.cmp(f)),
-    row(0, 0xc3, "movnti", |r, f| r.movnti(f)),
-    byte(1, 0xc4, "pinsrw", |r, f| r.pinsrw(f)), byte(1, 0xc5, "pextrw", |r, f| r.pextrw(f)),
-    byte(0, 0xc6, "shufps", |r, f| r.shuf(f)), byte(1, 0xc6, "shufpd", |r, f| r.shuf(f)),
-    row(1, 0xd1, "psrlw", |r, f| r.packed(f)), row(1, 0xd2, "psrld", |r, f| r.packed(f)),
-    row(1, 0xd3, "psrlq", |r, f| r.packed(f)), row(1, 0xd4, "paddq", |r, f| r.packed(f)),
-    row(1, 0xd5, "pmullw", |r, f| r.packed(f)), row(1, 0xd6, "movq", |r, f| r.movq_out(f)),
-    row(1, 0xd7, "pmovmskb", |r, f| r.pmovmskb(f)), row(1, 0xd8, "psubusb", |r, f| r.packed(f)),
-    row(1, 0xd9, "psubusw", |r, f| r.packed(f)), row(1, 0xda, "pminub", |r, f| r.packed(f)),
-    row(1, 0xdb, "pand", |r, f| r.packed(f)), row(1, 0xdc, "paddusb", |r, f| r.packed(f)),
-    row(1, 0xdd, "paddusw", |r, f| r.packed(f)), row(1, 0xde, "pmaxub", |r, f| r.packed(f)),
-    row(1, 0xdf, "pandn", |r, f| r.packed(f)), row(1, 0xe0, "pavgb", |r, f| r.packed(f)),
-    row(1, 0xe1, "psraw", |r, f| r.packed(f)), row(1, 0xe2, "psrad", |r, f| r.packed(f)),
-    row(1, 0xe3, "pavgw", |r, f| r.packed(f)), row(1, 0xe4, "pmulhuw", |r, f| r.packed(f)),
-    row(1, 0xe5, "pmulhw", |r, f| r.packed(f)),
-    row(1, 0xe6, "cvttpd2dq", |r, f| r.cvt_dq_pd(f)), row(2, 0xe6, "cvtdq2pd", |r, f| r.cvt_dq_pd(f)),
-    row(3, 0xe6, "cvtpd2dq", |r, f| r.cvt_dq_pd(f)),
-    row(1, 0xe7, "movntdq", |r, f| r.mov_past_cache(f)), row(1, 0xe8, "psubsb", |r, f| r.packed(f)),
-    row(1, 0xe9, "psubsw", |r, f| r.packed(f)), row(1, 0xea, "pminsw", |r, f| r.packed(f)),
-    row(1, 0xeb, "por", |r, f| r.packed(f)), row(1, 0xec, "paddsb", |r, f| r.packed(f)),
-    row(1, 0xed, "paddsw", |r, f| r.packed(f)), row(1, 0xee, "pmaxsw", |r, f| r.packed(f)),
-    row(1, 0xef, "pxor", |r, f| r.packed(f)), row(1, 0xf1, "psllw", |r, f| r.packed(f)),
-    row(1, 0xf2, "pslld", |r, f| r.packed(f)), row(1, 0xf3, "psllq", |r, f| r.packed(f)),
-    row(1, 0xf4, "pmuludq", |r, f| r.packed(f)), row(1, 0xf5, "pmaddwd", |r, f| r.packed(f)),
-    row(1, 0xf6, "psadbw", |r, f| r.packed(f)), row(1, 0xf7, "maskmovdqu", |r, f| r.maskmov(f)),
-    row(1, 0xf8, "psubb", |r, f| r.packed(f)), row(1, 0xf9, "psubw", |r, f| r.packed(f)),
-    row(1, 0xfa, "psubd", |r, f| r.packed(f)), row(1, 0xfb, "psubq", |r, f| r.packed(f)),
-    row(1, 0xfc, "paddb", |r, f| r.packed(f)), row(1, 0xfd, "paddw", |r, f| r.packed(f)),
-    row(1, 0xfe, "paddd", |r, f| r.packed(f)),
+    byte(0, 0xc2, "cmpps", Ops::VW, |r, f| r.cmp(f)), byte(1, 0xc2, "cmppd", Ops::VW, |r, f| r.cmp(f)),
+    byte(2, 0xc2, "cmpss", Ops::VWs, |r, f| r.cmp(f)), byte(3, 0xc2, "cmpsd", Ops::VWd, |r, f| r.cmp(f)),
+    row(0, 0xc3, "movnti", Ops::MG, |r, f| r.movnti(f)),
+    byte(1, 0xc4, "pinsrw", Ops::VEw, |r, f| r.pinsrw(f)), byte(1, 0xc5, "pextrw", Ops::GU, |r, f| r.pextrw(f)),
+    byte(0, 0xc6, "shufps", Ops::VW, |r, f| r.shuf(f)), byte(1, 0xc6, "shufpd", Ops::VW, |r, f| r.shuf(f)),
+    row(1, 0xd1, "psrlw", Ops::VW, |r, f| r.packed(f)), row(1, 0xd2, "psrld", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0xd3, "psrlq", Ops::VW, |r, f| r.packed(f)), row(1, 0xd4, "paddq", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0xd5, "pmullw", Ops::VW, |r, f| r.packed(f)), row(1, 0xd6, "movq", Ops::WVd, |r, f| r.movq_out(f)),
+    row(1, 0xd7, "pmovmskb", Ops::GU, |r, f| r.pmovmskb(f)), row(1, 0xd8, "psubusb", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0xd9, "psubusw", Ops::VW, |r, f| r.packed(f)), row(1, 0xda, "pminub", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0xdb, "pand", Ops::VW, |r, f| r.packed(f)), row(1, 0xdc, "paddusb", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0xdd, "paddusw", Ops::VW, |r, f| r.packed(f)), row(1, 0xde, "pmaxub", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0xdf, "pandn", Ops::VW, |r, f| r.packed(f)), row(1, 0xe0, "pavgb", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0xe1, "psraw", Ops::VW, |r, f| r.packed(f)), row(1, 0xe2, "psrad", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0xe3, "pavgw", Ops::VW, |r, f| r.packed(f)), row(1, 0xe4, "pmulhuw", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0xe5, "pmulhw", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0xe6, "cvttpd2dq", Ops::VW, |r, f| r.cvt_dq_pd(f)), row(2, 0xe6, "cvtdq2pd", Ops::VWd, |r, f| r.cvt_dq_pd(f)),
+    row(3, 0xe6, "cvtpd2dq", Ops::VW, |r, f| r.cvt_dq_pd(f)),
+    row(1, 0xe7, "movntdq", Ops::MV, |r, f| r.mov_past_cache(f)), row(1, 0xe8, "psubsb", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0xe9, "psubsw", Ops::VW, |r, f| r.packed(f)), row(1, 0xea, "pminsw", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0xeb, "por", Ops::VW, |r, f| r.packed(f)), row(1, 0xec, "paddsb", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0xed, "paddsw", Ops::VW, |r, f| r.packed(f)), row(1, 0xee, "pmaxsw", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0xef, "pxor", Ops::VW, |r, f| r.packed(f)), row(1, 0xf1, "psllw", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0xf2, "pslld", Ops::VW, |r, f| r.packed(f)), row(1, 0xf3, "psllq", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0xf4, "pmuludq", Ops::VW, |r, f| r.packed(f)), row(1, 0xf5, "pmaddwd", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0xf6, "psadbw", Ops::VW, |r, f| r.packed(f)), row(1, 0xf7, "maskmovdqu", Ops::VU, |r, f| r.maskmov(f)),
+    row(1, 0xf8, "psubb", Ops::VW, |r, f| r.packed(f)), row(1, 0xf9, "psubw", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0xfa, "psubd", Ops::VW, |r, f| r.packed(f)), row(1, 0xfb, "psubq", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0xfc, "paddb", Ops::VW, |r, f| r.packed(f)), row(1, 0xfd, "paddw", Ops::VW, |r, f| r.packed(f)),
+    row(1, 0xfe, "paddd", Ops::VW, |r, f| r.packed(f)),
 ];
+
+/// The rows, a line each, for `r64m --rows`: the map, the prefix, the opcode, the
+/// operands, whether a byte follows, and the name.
+pub fn rows() -> String {
+    let mut text = String::new();
+    for row in MAP_0F {
+        text += &format!("0f {} {:02x} {:?} {} {}\n", row.pp, row.op, row.ops, (row.after == After::ModrmByte) as u8, row.name);
+    }
+    text
+}
 
 /// Where each (prefix, opcode) is in a map's rows, one more than its place; 0 for
 /// none. Made when r64m is built.

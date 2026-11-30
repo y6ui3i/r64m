@@ -8392,3 +8392,47 @@ and by whatever the images run.
   - The traces are too large to keep (more than a few megabytes in all) → fewer
     operands a row, said
 - **Cut-off**: today for the rows there are; new instructions are the next step.
+
+**Result (2026-11-30, hal for what the real machine does, the Mac for r64m): 167 of
+the 171 rows were hal's on every line as they stood; four were not, one kind of
+fault, found and fixed; now 171 of 171.**
+
+- Built as the card says: `Ops` on every row; `r64m --rows`; `tests/vectors/gen.rs`
+  (forty trials a form: the operands loaded, the instruction with a register and
+  with memory, what it stored read back; REX.W every other trial where there is a
+  general operand; a shift's count small a quarter of the time);
+  `cargo xtask vectors hal` (44 seconds for all); the test `vectors`, which
+  `cargo xtask test` now runs.
+- The traces: 171 files, 696 KB in all, in `tests/vectors/`. Two runs of each were
+  the same on hal, and none ended by a signal.
+- **As they stood, 167 rows are hal's**: every line, with the numbers that are not
+  numbers, the infinities and the denormals among the operands. The four rows of
+  group 15 have no program made (they are not of one form) and are named in the
+  test as held by `x_fxsave`.
+- **The four that were not: RCPPS, RCPSS, RSQRTPS, RSQRTSS.** r64m gave 1/x and
+  1/sqrt(x) rounded; the CPU gives an approximation of 12 bits from a table.
+  Looked at on hal (every fraction of one exponent, natively): RCPSS's result
+  depends on the top 11 bits of the fraction; RSQRTSS's on the exponent's lowest
+  bit and the top 10; both give 12 bits under an exponent worked out from the
+  operand's; a result too small for a normal number is zero, a denormal operand
+  gives infinity, a negative one for RSQRTSS the default not-a-number (a negative
+  denormal: minus infinity).
+- The fix: `src/cpu/approx.rs`, the two functions, and `approx_tables.rs`, the two
+  tables of 2048, **taken from hal's CPU** by `xtask approx tables`. `xtask approx
+  check` on hal holds the two functions to the CPU's instructions for every one of
+  the 2^32 operands: both are the CPU's for all of them (14 seconds). The first
+  time RSQRTSS was not, for 2,130,706,432 of them: the table's two halves taken
+  the wrong way round in the function, Claude's mistake, which the check found.
+- That the test sees a fault: PAVG made to round down by hand, and the two rows
+  (PAVGB, PAVGW) failed, no other. Taken out again.
+- Everything (`cargo xtask ci`, the Mac): 596 pass, none fails: 135 unit tests, 116
+  traces, 39 primitives, the 171 rows, and the container suites by the JIT.
+- Not tried by these cases, and said so: MXCSR other than as the kernel starts it
+  (the rounding modes, the masks, the status bits); memory that is not aligned
+  and the faults; a memory operand at a page's end; the forms R101 left (MOVLPD and
+  MOVHPD with a register, group 15 behind a prefix), for which no program is
+  made. Each is a later step of 0022's point 4.
+- The tables are an Ivy Bridge's. Another generation's or maker's CPU answers
+  RCPSS and RSQRTSS otherwise; with `--cpu=v1` (0022, point 5) they stay these,
+  since no machine here says what a "v1" would give: to be said where that option
+  is written.

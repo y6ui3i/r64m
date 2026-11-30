@@ -20,6 +20,11 @@
 //!                                      Linux host (an ssh name) by `xtask step`, which
 //!                                      is the real CPU stepped, and compared with those
 //!                                      kept (xtask/src/oracle.rs)
+//!   cargo xtask vectors HOST [NAME ...]
+//!                                      a case for each row of the instruction table,
+//!                                      its trace taken on HOST and kept in
+//!                                      tests/vectors (the test `vectors` holds r64m
+//!                                      to them)
 //!
 //! The same commands are what the CI runs (.github/workflows/ci.yml): what passes
 //! here passes there.
@@ -124,7 +129,7 @@ fn for_linux() -> &'static [&'static str] {
 /// CI's first run did), nor the guest's, which `guest` builds first.
 fn test(more: &[String]) -> bool {
     let limit = std::env::var("R64M_TEST_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(420);
-    ran_within(cargo().args(["test", "--release", "--bin", "r64m", "--test", "prim", "--test", "trace"]).args(for_linux()).args(more), limit)
+    ran_within(cargo().args(["test", "--release", "--bin", "r64m", "--test", "prim", "--test", "trace", "--test", "vectors"]).args(for_linux()).args(more), limit)
 }
 
 /// Runs the command, in a group of its own, for `limit` seconds at most. Past them
@@ -757,7 +762,7 @@ fn changed() {
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        fail("test | guest | changed | images | container | ci | install | uninstall | status | waits | bench | oracle (see xtask/src/main.rs)");
+        fail("test | guest | changed | images | container | ci | install | uninstall | status | waits | bench | oracle | vectors (see xtask/src/main.rs)");
     }
     let command = args.remove(0);
     let ok = match command.as_str() {
@@ -781,6 +786,8 @@ fn main() {
         "uninstall" => in_the_kernels_world("unregisters"),
         "status" => in_the_kernels_world("says"),
         "oracle" => oracle::oracle(args),
+        "vectors" => oracle::vectors(args),
+        "approx" => oracle::approx(&args),
         "step" => oracle::step(&args),
         "waits" => {
             print!("{}", who_waits());

@@ -312,3 +312,130 @@ pub fn oracle(mut args: Vec<String>) -> bool {
     }
     ok
 }
+
+#[path = "../../tests/vectors/gen.rs"]
+mod generator;
+
+/// `cargo xtask vectors HOST [NAME ...]`: a case for each row of r64m's instruction
+/// table (`tests/vectors/gen.rs` makes them from what `r64m --rows` lists), its trace
+/// taken on HOST by `xtask step -x`, twice, and kept as
+/// `tests/vectors/NAME.trace.gz`. The test `vectors` holds r64m to them.
+pub fn vectors(mut args: Vec<String>) -> bool {
+    if args.is_empty() {
+        fail("vectors HOST [NAME ...]");
+    }
+    let host = args.remove(0);
+    let listed = output(cargo().args(["run", "--release", "--quiet", "--", "--rows"]));
+    let rows = generator::rows(&String::from_utf8_lossy(&listed));
+    let staged = root().join("target/vectors");
+    let _ = std::fs::remove_dir_all(&staged);
+    std::fs::create_dir_all(staged.join("t")).unwrap_or_else(|e| fail(format_args!("{}: {e}", staged.display())));
+    let mut names = Vec::new();
+    for row in &rows {
+        let name = row.case();
+        if !args.is_empty() && !args.contains(&name) {
+            continue;
+        }
+        let Some(program) = generator::program(row) else { continue };
+        std::fs::write(staged.join("t").join(&name), program).unwrap_or_else(|e| fail(format_args!("{name}: {e}")));
+        names.push(name);
+    }
+    if names.is_empty() {
+        fail("no row of that name");
+    }
+    std::fs::write(staged.join("names"), names.join("\n") + "\n").unwrap_or_else(|e| fail(format_args!("names: {e}")));
+
+    must(cargo().args(["build", "--release", "--manifest-path", "xtask/Cargo.toml", "--target", ORACLE]));
+    let step = root().join("xtask/target").join(ORACLE).join("release/xtask");
+    must(Command::new("ssh").arg(&host).arg(format!("rm -rf {THERE} && mkdir -p {THERE}/out")));
+    must(Command::new("scp").arg("-q").arg("-r").arg(&step).arg(staged.join("t")).arg(staged.join("names")).arg(format!("{host}:{THERE}/")));
+    // Each twice: a trace that is not the same on two runs is no trace to keep.
+    let taken = Command::new("ssh")
+        .arg(&host)
+        .arg(format!(
+            "cd {THERE} && chmod +x t/* && while read n; do ./xtask step -x t/$n > $n.1 2> $n.err && ./xtask step -x t/$n > $n.2 2>> $n.err && cmp -s $n.1 $n.2 && test ! -s $n.err && gzip -9nc $n.1 > out/$n.trace.gz || echo \"FAIL  $n: $(cat $n.err)\"; rm -f $n.1 $n.2; done < names"
+        ))
+        .output()
+        .unwrap_or_else(|e| fail(format_args!("ssh: {e}")));
+    let said = String::from_utf8_lossy(&taken.stdout);
+    print!("{said}");
+    let to = root().join("tests/vectors");
+    must(Command::new("scp").arg("-q").arg("-r").arg(format!("{host}:{THERE}/out/.")).arg(&to));
+    let kept = names.iter().filter(|n| !said.contains(&format!("FAIL  {n}:"))).count();
+    println!("{kept} of {} traces taken on {host} and kept in tests/vectors", names.len());
+    taken.status.success() && kept == names.len()
+}
+
+// ---- RCPSS and RSQRTSS: the CPU's own approximations (R103) ---------------------------
+
+#[cfg(target_arch = "x86_64")]
+mod approx_cpu {
+    use std::arch::x86_64::*;
+
+    pub fn rcp(x: u32) -> u32 {
+        unsafe { _mm_cvtsi128_si32(_mm_castps_si128(_mm_rcp_ss(_mm_castsi128_ps(_mm_cvtsi32_si128(x as i32))))) as u32 }
+    }
+
+    pub fn rsqrt(x: u32) -> u32 {
+        unsafe { _mm_cvtsi128_si32(_mm_castps_si128(_mm_rsqrt_ss(_mm_castsi128_ps(_mm_cvtsi32_si128(x as i32))))) as u32 }
+    }
+}
+
+#[path = "../../src/cpu/approx.rs"]
+#[allow(dead_code)]
+mod approx;
+
+/// `xtask approx tables`, on an x86-64 host: the two tables its CPU answers RCPSS and
+/// RSQRTSS from, as the Rust that `src/cpu/approx.rs` keeps them in. `xtask approx
+/// check`: that file's two functions against the CPU's instructions for every one of
+/// the 2^32 operands.
+pub fn approx(args: &[String]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use approx_cpu::{rcp, rsqrt};
+        match args.first().map(String::as_str) {
+            Some("tables") => {
+                // The 12 bits under a result's exponent, for each of the 2048 operands
+                // that differ in what the result depends on: for RCPSS the fraction's
+                // top 11 bits; for RSQRTSS the exponent's lowest bit and the
+                // fraction's top 10.
+                let table = |name: &str, of: &dyn Fn(u32) -> u32| {
+                    println!("pub const {name}: [u16; 2048] = [");
+                    for row in 0..128u32 {
+                        let line: Vec<String> = (0..16).map(|i| format!("0x{:03x}", of(row * 16 + i) >> 11 & 0xfff)).collect();
+                        println!("    {},", line.join(", "));
+                    }
+                    println!("];");
+                };
+                table("RCP", &|i| rcp(127 << 23 | i << 12));
+                println!();
+                // Index: the exponent's lowest bit first (0 for an even exponent, as
+                // 2.0 has), then the fraction's top ten bits.
+                table("RSQRT", &|i| rsqrt((128 - (i >> 10)) << 23 | (i & 0x3ff) << 13));
+                true
+            }
+            Some("check") => {
+                let mut wrong = [0u64; 2];
+                let mut first = [None, None];
+                for x in 0..=u32::MAX {
+                    for (k, (cpu, model)) in [(rcp(x), approx::rcp(x)), (rsqrt(x), approx::rsqrt(x))].into_iter().enumerate() {
+                        if cpu != model {
+                            wrong[k] += 1;
+                            first[k].get_or_insert((x, cpu, model));
+                        }
+                    }
+                }
+                for (k, name) in ["rcp", "rsqrt"].into_iter().enumerate() {
+                    match first[k] {
+                        None => println!("{name}: the CPU's for every one of the 4,294,967,296 operands"),
+                        Some((x, cpu, model)) => println!("{name}: {} operands differ; the first: {x:08x}, the CPU's {cpu:08x}, the model's {model:08x}", wrong[k]),
+                    }
+                }
+                wrong == [0, 0]
+            }
+            _ => fail("approx tables | approx check"),
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    fail(format_args!("approx {args:?}: the tables are the CPU's own, and this is not an x86-64 host"))
+}
