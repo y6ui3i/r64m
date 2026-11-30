@@ -179,6 +179,9 @@ fn trace_line(out: &mut impl Write, c: &cpu::Cpu) -> std::io::Result<()> {
 struct SeenXmm {
     mxcsr: u32,
     xmm: [u64; 32],
+    /// With `--trace-ymm`: the upper 128 bits of each YMM register as last written,
+    /// `Y3=high:low`, after the XMM registers.
+    ymm: Option<[u64; 32]>,
 }
 
 impl SeenXmm {
@@ -192,6 +195,15 @@ impl SeenXmm {
             if (lo, hi) != (self.xmm[i * 2], self.xmm[i * 2 + 1]) {
                 (self.xmm[i * 2], self.xmm[i * 2 + 1]) = (lo, hi);
                 write!(out, " X{i}={hi:016X}:{lo:016X}")?;
+            }
+        }
+        if let Some(seen) = &mut self.ymm {
+            for i in 0..16 {
+                let (lo, hi) = (c.ymm[i * 2], c.ymm[i * 2 + 1]);
+                if (lo, hi) != (seen[i * 2], seen[i * 2 + 1]) {
+                    (seen[i * 2], seen[i * 2 + 1]) = (lo, hi);
+                    write!(out, " Y{i}={hi:016X}:{lo:016X}")?;
+                }
             }
         }
         Ok(())
@@ -295,7 +307,8 @@ fn main() {
         print!("{}", cpu::rows());
         return;
     }
-    let trace_xmm = args.first().is_some_and(|a| a == "--trace-xmm");
+    let trace_ymm = args.first().is_some_and(|a| a == "--trace-ymm");
+    let trace_xmm = trace_ymm || args.first().is_some_and(|a| a == "--trace-xmm");
     let trace = trace_xmm || args.first().is_some_and(|a| a == "--trace");
     if trace {
         args.remove(0);
@@ -321,7 +334,7 @@ fn main() {
         args.remove(0);
         argv0 = Some(args.remove(0));
     }
-    let mut seen = SeenXmm { mxcsr: 0x1f80, xmm: [0; 32] };
+    let mut seen = SeenXmm { mxcsr: 0x1f80, xmm: [0; 32], ymm: trace_ymm.then_some([0; 32]) };
     let mut mem = mem::Mem::reserve()
         .unwrap_or_else(|e| fail(format_args!("the host gave no address space for the guest: {e}")));
     let Some(path) = args.first() else {
@@ -331,7 +344,7 @@ fn main() {
             mem.size().trailing_zeros(),
             mem.host_page() / 1024
         );
-        println!("usage: r64m [--count] [--interpret | --jit-check] [--jit-now] [--jit-stats] [--jit-memory] [--calls] [--faults] [--quiet] [--profile] [--trace | --trace-xmm] program [arguments]");
+        println!("usage: r64m [--count] [--interpret | --jit-check] [--jit-now] [--jit-stats] [--jit-memory] [--calls] [--faults] [--quiet] [--profile] [--trace | --trace-xmm | --trace-ymm] program [arguments]");
         return;
     };
     // The process's name is the program's, as the kernel gives it at `execve`: r64m

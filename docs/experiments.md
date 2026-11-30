@@ -8799,3 +8799,42 @@ AVX's own instructions, XSAVE and the signal's frame are the steps after.
   - (b) fails for a row → that row's function or the form's reading put right
     from hal's lines
 - **Cut-off**: today.
+
+**Result (2026-11-30, hal and the Mac): both hypotheses hold. No legacy instruction
+touches an upper half; the 52 rows of the first set are hal's in their VEX forms.**
+
+- Built as the card says: `Cpu::ymm` (the upper halves, last in the layout);
+  `put` leaves or zeroes them by the encoding; the prefix read in `exec`; a row's
+  forms (`X`, `Y`, `N` for a first source in vvvv, `LIG` for a scalar that does
+  not look at the length); `xtask step -y` and `r64m --trace-ymm`; VEX cases
+  (nineteen trials a form: 128 bits and 256, by the prefix of two bytes and of
+  three, with a register and with memory, every register's upper half not zero
+  before, and the legacy form once more on such registers).
+- (a) Taken again with `-y`, 209 of the 261 traces are the bytes they were. The
+  other 52 are exactly the rows that got VEX cases. The 39 traces written by hand
+  (g64m's, by `-x`) are also the bytes they were.
+- (b) The 52 rows (the moves of whole registers both ways; ADD, SUB, MUL, DIV,
+  MIN, MAX, SQRT, RSQRT, RCP, AND, ANDN, OR, XOR of singles and doubles, packed
+  and scalar): hal's on every line, the functions unchanged from their legacy
+  selves. The test is 261 of 261.
+- **A mistake of Claude's, which hal put right and made use of**: the register in
+  VEX.vvvv is written upside down, and "none" is 1111b. The generator wrote 0000b
+  for none, and r64m's reading took the same wrong value for none. hal refused
+  the sixteen cases whose rows name no first source (signal 4): so a VEX
+  instruction that names a register it does not use is no instruction on hal,
+  which the manual says and no case had been written to show. Both put right.
+- That the cases see the rule of the upper bits, three faults put in by hand: VEX
+  not zeroing, the legacy encoding zeroing, 256 bits treated as 128: each failed
+  all 52 rows and no other.
+- The traces are 1.3 MB in all.
+- Everything (`cargo xtask ci`, the Mac): 689 pass, 0 fail.
+- Not done, each a step to come: the other rows' VEX forms (the scalar moves, the
+  conversions, the shuffles, the packed integers at 128 bits, the comparisons);
+  AVX's own instructions (VBROADCAST, VPERMILPS, VZEROUPPER and the rest); XGETBV,
+  XSAVE and XRSTOR; the upper halves in a signal's frame and across `fork` and a
+  new thread (a thread's are its maker's by the copy of `Cpu`; the frame has none
+  yet). What the prefix refuses (behind 66h, F2h, F3h, LOCK, REX; a length the
+  row has not) is written from the manual and has no case: those end in a
+  signal. A VEX instruction with no row ends as "not written", as any other.
+- The JIT knows nothing of the upper halves and need not yet: a block ends at a
+  VEX prefix, and what it translates leaves them alone.

@@ -77,6 +77,10 @@ pub struct Cpu {
     /// at by every block as it begins and between the interpreter's instructions
     /// (ADR 0019, point 2).
     pub kick: u32,
+    /// The upper 128 bits of each YMM register, two words each, low then high (the
+    /// lower 128 are the XMM register). Last in the layout: generated code knows
+    /// nothing of them.
+    pub ymm: [u64; 32],
 }
 
 /// Floating point's state as FXSAVE lays it out (its first 416 bytes), and the state
@@ -113,6 +117,7 @@ impl Cpu {
             x87: x87::X87::new(),
             rep_whole: false,
             kick: 0,
+            ymm: [0; 32],
         }
     }
 }
@@ -1172,6 +1177,23 @@ impl Run<'_> {
         self.c.rflags &= !RF;
 
         match op {
+            // The VEX prefix (in 64-bit code C4h and C5h are nothing else): two bytes
+            // or three that say what REX and the legacy prefixes say, a first source
+            // register, and the vector's length. Behind 66h, F2h, F3h, LOCK or REX
+            // it is no instruction.
+            0xc4 | 0xc5 => {
+                if self.p66 || self.rep != 0 || self.lock || self.rex != 0 {
+                    return Err(Stop::Undefined);
+                }
+                let first = self.fb()? as u8;
+                let (map, last) = if op == 0xc5 { (1, first & 0x7f) } else { (first & 0x1f, self.fb()? as u8) };
+                // R, X and B are written upside down; so is the register.
+                let (r, x, b) = (!first >> 7 & 1, if op == 0xc5 { 0 } else { !first >> 6 & 1 }, if op == 0xc5 { 0 } else { !first >> 5 & 1 });
+                let wide = op == 0xc4 && last & 0x80 != 0;
+                self.rex = 0x40 | (wide as u8) << 3 | r << 2 | x << 1 | b;
+                let op = self.fb()? as u8;
+                self.vex(map, last & 3, op, last & 4 != 0, wide, (!last >> 3 & 15) as usize)?
+            }
             0x00..=0x3f if op & 7 < 6 => {
                 let kind = op >> 3;
                 let (a, b);
