@@ -9855,3 +9855,35 @@ interpreter (`--jit-why`), each with its native build beside it. Until there is
 one, putting rows of R104 to R119 into blocks would be work with nothing to
 measure it by. Graviton and box64 wait for that ruler too: on the works above
 they would say again what the README says.
+
+## R122: a ruler the raised CPU moves (2026-12-01)
+
+R121: the four works of `bench` are the same by the Ivy Bridge and by `--cpu=v1`.
+Before a row of R104 to R119 is put into blocks there has to be a work that the
+rows are in.
+
+- **Candidates**: small programs for the Python image (Debian's glibc 2.41, its
+  OpenSSL and zlib; the image is there by its digest for both x86-64 and arm64,
+  so each has its native time beside it), each doing one kind of work for a
+  fraction of a second natively: (A) SHA-256 of 64 MB by `hashlib`, which is
+  OpenSSL's, chosen by CPUID among its assembly; (B) strings searched, split,
+  joined and changed in case; (C) bytes copied and replaced; (D) JSON written
+  and read; (E) numbers formatted and rounded; (F) zlib's compression and
+  CRC-32; (G) strings sorted. Each timed by the guest's own clock around the
+  work alone, by the Ivy Bridge, by v1 and natively, with what the interpreter
+  ran (`--jit-why`, `--jit-stats`).
+- **Hypothesis**: (A) is much slower by the Ivy Bridge than by v1: OpenSSL takes
+  its SSSE3 or AVX rounds, which are the interpreter's, where under v1 it takes
+  plain ones that are in blocks. (B), (C), (G) differ little: on an Ivy Bridge
+  glibc keeps to SSE2 for most of its string functions (R120). (E) has ROUNDSD
+  and (F) may have PCLMULQDQ or CRC32; how much is not guessed.
+- **What is changed from before**: nothing in r64m. Scripts of the probe are
+  outside the repository; what comes of them into it is new works of `bench`.
+- **Next move for each result**: a candidate whose time differs between the CPUs
+  by more than its spread, or whose instructions outside blocks are of the new
+  rows by more than 1% → it becomes a work of `bench`, and its list is the
+  order rows go into blocks (the card after). None does → the raised CPU costs
+  nothing that can be found by looking, the new rows are not where the speed
+  stage begins, and the next card is Graviton with QEMU and box64 on the works
+  there are, then the JIT's own cost (`compile` is 2.6 times native here).
+- **Cut-off**: today.
