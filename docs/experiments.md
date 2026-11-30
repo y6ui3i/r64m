@@ -9346,3 +9346,22 @@ added on the way out.**
   `p_float` 1.32 and 2.05, `p_dbl_conv` 2.01 and 2.70, `p_dbl_cmp` 2.03 and 2.53;
   `p_loop`, which has no floats, 0.68 and 0.70. By blocks, as programs run:
   `p_dbl_arith` 0.055 G and 0.055 G, `p_float` 0.051 and 0.052: the same.
+
+## R117: RDRAND, RDTSCP, and the four of FSGSBASE (2026-11-30)
+
+The small things an Ivy Bridge has that 0022 left to be settled, settled by
+writing them (the owner: 「どうせ最後までやるなら」): RDRAND (`0F C7 /6` with a
+register), RDTSCP (`0F 01 F9`), and RDFSBASE, RDGSBASE, WRFSBASE, WRGSBASE
+(`F3 0F AE /0` to `/3` with a register).
+
+- **Hypothesis**: the four of FSGSBASE are hal's on every line of a case (they are
+  exact: a register to a base and back, 64 bits with REX.W and 32 without). RDRAND
+  and RDTSCP cannot be the real machine's line for line, by what they are: held by
+  what is the same (RDRAND: CF set and the other five flags clear, the register's
+  width; RDTSCP: the time RDTSC gives, and in ECX the processor's number as the
+  kernel keeps it there).
+- **What is changed from before**: three instructions' worth of code; a case not
+  made from a row.
+- **Next move for each result**: hal's lines for FSGSBASE are r64m's → kept; not →
+  put right. Said of the other two what is not held.
+- **Cut-off**: today.
