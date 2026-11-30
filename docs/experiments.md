@@ -8657,3 +8657,31 @@ on every line.**
 - The traces are now 1.0 MB in all.
 - Not done: CPUID does not say SSE4.2; the JIT has none of these. Left of
   x86-64-v2: CMPXCHG16B and FISTTP.
+
+## R108: CMPXCHG16B and FISTTP: the last of x86-64-v2 (2026-11-30)
+
+Both are written already (CMPXCHG16B with CMPXCHG8B; FISTTP with the x87's other
+stores) and neither is held to hal by a case. And read before anything was run:
+CMPXCHG16B reads its sixteen bytes and then writes them, as two acts, so that
+another thread's store can fall between; the instructions of eight bytes and less
+are one act (0019). CPUID says there is no CMPXCHG16B, so nothing has used it; it
+is to be right before CPUID says otherwise.
+
+- **What is built**: the exchange of sixteen bytes as one act (the host's CASPAL);
+  cases that are not made from the table's rows (`tests/vectors/gen.rs`: `others`),
+  for these two; a test with four threads.
+- **Hypothesis**: (a) four threads that each add one to a number of 128 bits by
+  `lock cmpxchg16b`, 50,000 times, lose additions as the instruction stands, and
+  none once it is one act. (b) Both instructions are hal's on every line of their
+  cases: equal and not equal, with LOCK and without, the flags other than ZF left
+  as they were; FISTTP of numbers that fit and do not, of what is not a number,
+  to 16, 32 and 64 bits. (c) An operand of CMPXCHG16B that is not at a multiple
+  of sixteen is a general protection fault on hal, by the manual.
+- **Next move for each result**:
+  - (a) loses before and not after → kept, the test with it
+  - (a) does not lose before → the test does not show the fault: more rounds, or
+    said that it was not shown
+  - (b) differs → put right from hal's lines
+  - (c) hal faults → r64m is to fault the same; hal does not → r64m takes the
+    operand where it is, as now, and the host's exchange is not used there
+- **Cut-off**: today.
