@@ -465,9 +465,14 @@ enum After {
 pub(super) enum Ops {
     /// An XMM register; an XMM register or 128 bits of memory.
     VW,
-    /// The same, the second 32 or 64 bits where it is memory.
+    /// The same, the second 32, 64 or 16 bits where it is memory.
     VWs,
     VWd,
+    VWw,
+    /// The same, with XMM0 a third operand that is not written in the instruction.
+    VW0,
+    /// An XMM register; 128 bits of memory, never a register.
+    VM,
     /// An XMM register; 64 bits of memory, never a register.
     VMd,
     /// An XMM register or memory (128, 32, 64 bits); an XMM register: a store.
@@ -672,12 +677,39 @@ pub(super) static MAP_0F38: &[Row] = &[
     row(1, 0x0a, "psignd", Ops::VW, |r, f| r.psign(f)), row(1, 0x0b, "pmulhrsw", Ops::VW, |r, f| r.pmulhrsw(f)),
     row(1, 0x1c, "pabsb", Ops::VW, |r, f| r.pabs(f)), row(1, 0x1d, "pabsw", Ops::VW, |r, f| r.pabs(f)),
     row(1, 0x1e, "pabsd", Ops::VW, |r, f| r.pabs(f)),
+    // SSE4.1 (R105).
+    row(1, 0x10, "pblendvb", Ops::VW0, |r, f| r.blendv(f)), row(1, 0x14, "blendvps", Ops::VW0, |r, f| r.blendv(f)),
+    row(1, 0x15, "blendvpd", Ops::VW0, |r, f| r.blendv(f)), row(1, 0x17, "ptest", Ops::VW, |r, f| r.ptest(f)),
+    row(1, 0x20, "pmovsxbw", Ops::VWd, |r, f| r.pmovx(f)), row(1, 0x21, "pmovsxbd", Ops::VWs, |r, f| r.pmovx(f)),
+    row(1, 0x22, "pmovsxbq", Ops::VWw, |r, f| r.pmovx(f)), row(1, 0x23, "pmovsxwd", Ops::VWd, |r, f| r.pmovx(f)),
+    row(1, 0x24, "pmovsxwq", Ops::VWs, |r, f| r.pmovx(f)), row(1, 0x25, "pmovsxdq", Ops::VWd, |r, f| r.pmovx(f)),
+    row(1, 0x28, "pmuldq", Ops::VW, |r, f| r.sse41(f)), row(1, 0x29, "pcmpeqq", Ops::VW, |r, f| r.sse41(f)),
+    row(1, 0x2a, "movntdqa", Ops::VM, |r, f| r.movntdqa(f)), row(1, 0x2b, "packusdw", Ops::VW, |r, f| r.sse41(f)),
+    row(1, 0x30, "pmovzxbw", Ops::VWd, |r, f| r.pmovx(f)), row(1, 0x31, "pmovzxbd", Ops::VWs, |r, f| r.pmovx(f)),
+    row(1, 0x32, "pmovzxbq", Ops::VWw, |r, f| r.pmovx(f)), row(1, 0x33, "pmovzxwd", Ops::VWd, |r, f| r.pmovx(f)),
+    row(1, 0x34, "pmovzxwq", Ops::VWs, |r, f| r.pmovx(f)), row(1, 0x35, "pmovzxdq", Ops::VWd, |r, f| r.pmovx(f)),
+    row(1, 0x38, "pminsb", Ops::VW, |r, f| r.sse41(f)), row(1, 0x39, "pminsd", Ops::VW, |r, f| r.sse41(f)),
+    row(1, 0x3a, "pminuw", Ops::VW, |r, f| r.sse41(f)), row(1, 0x3b, "pminud", Ops::VW, |r, f| r.sse41(f)),
+    row(1, 0x3c, "pmaxsb", Ops::VW, |r, f| r.sse41(f)), row(1, 0x3d, "pmaxsd", Ops::VW, |r, f| r.sse41(f)),
+    row(1, 0x3e, "pmaxuw", Ops::VW, |r, f| r.sse41(f)), row(1, 0x3f, "pmaxud", Ops::VW, |r, f| r.sse41(f)),
+    row(1, 0x40, "pmulld", Ops::VW, |r, f| r.sse41(f)), row(1, 0x41, "phminposuw", Ops::VW, |r, f| r.sse41(f)),
 ];
 
 /// The map behind 0F 3Ah: every instruction of it has a byte after its operands.
 #[rustfmt::skip]
 pub(super) static MAP_0F3A: &[Row] = &[
     byte(1, 0x0f, "palignr", Ops::VW, |r, f| r.palignr(f)),
+    // SSE4.1 (R105).
+    byte(1, 0x08, "roundps", Ops::VW, |r, f| r.round(f)), byte(1, 0x09, "roundpd", Ops::VW, |r, f| r.round(f)),
+    byte(1, 0x0a, "roundss", Ops::VWs, |r, f| r.round(f)), byte(1, 0x0b, "roundsd", Ops::VWd, |r, f| r.round(f)),
+    byte(1, 0x0c, "blendps", Ops::VW, |r, f| r.blend(f)), byte(1, 0x0d, "blendpd", Ops::VW, |r, f| r.blend(f)),
+    byte(1, 0x0e, "pblendw", Ops::VW, |r, f| r.blend(f)),
+    byte(1, 0x14, "pextrb", Ops::EV, |r, f| r.pextr(f)), byte(1, 0x15, "pextrw", Ops::EV, |r, f| r.pextr(f)),
+    byte(1, 0x16, "pextrd, pextrq", Ops::EV, |r, f| r.pextr(f)), byte(1, 0x17, "extractps", Ops::EV, |r, f| r.pextr(f)),
+    byte(1, 0x20, "pinsrb", Ops::VE, |r, f| r.pinsr(f)), byte(1, 0x21, "insertps", Ops::VWs, |r, f| r.insertps(f)),
+    byte(1, 0x22, "pinsrd, pinsrq", Ops::VE, |r, f| r.pinsr(f)),
+    byte(1, 0x40, "dpps", Ops::VW, |r, f| r.dot(f)), byte(1, 0x41, "dppd", Ops::VW, |r, f| r.dot(f)),
+    byte(1, 0x42, "mpsadbw", Ops::VW, |r, f| r.mpsadbw(f)),
 ];
 
 /// The maps, each with the bytes it is behind as `r64m --rows` writes them.
@@ -700,6 +732,31 @@ fn find(map: usize, pp: u8, op: u8) -> Option<&'static Row> {
         0 => None,
         n => Some(&rows[n as usize - 1]),
     }
+}
+
+/// DPPS on a lane: the products of the singles whose bit of the byte's high half is
+/// set (zero for the others), added, and the sum in each single whose bit of the low
+/// half is set, zero in the others.
+///
+/// The order shows only in which of two operands that are not numbers comes out,
+/// the first's always (`far32`), and is the CPU's as found on hal (R105), not the
+/// manual's: a product is first source times second; the pairs are added the higher
+/// to the lower's left (p1 + p0, p3 + p2); and the two sums are added the low pair
+/// first for the result's two low singles, the high pair first for its two high ones.
+fn dpps(a: Lane, b: Lane, byte: u64) -> Lane {
+    let (x, y) = (elements(a, 32), elements(b, 32));
+    let p: Vec<u64> = (0..4).map(|i| if byte >> (4 + i) & 1 != 0 { far32(0x59, x[i] as u64, y[i] as u64) } else { 0 }).collect();
+    let (low, high) = (far32(0x58, p[1], p[0]), far32(0x58, p[3], p[2]));
+    let sums = [far32(0x58, low, high), far32(0x58, high, low)];
+    let out: Vec<i64> = (0..4).map(|i| if byte >> i & 1 != 0 { sums[i / 2] as i64 } else { 0 }).collect();
+    lane_from(&out, 32)
+}
+
+/// DPPD on a lane, the same with two doubles: the low double of the result is
+/// p0 + p1 and the high one p1 + p0.
+fn dppd(a: Lane, b: Lane, byte: u64) -> Lane {
+    let p: Vec<u64> = (0..2).map(|i| if byte >> (4 + i) & 1 != 0 { far64(0x59, a[i], b[i]) } else { 0 }).collect();
+    [if byte & 1 != 0 { far64(0x58, p[0], p[1]) } else { 0 }, if byte & 2 != 0 { far64(0x58, p[1], p[0]) } else { 0 }]
 }
 
 /// A lane as its sixteen bytes, and back.
@@ -1382,6 +1439,272 @@ impl Run<'_> {
         self.put(f, self.reg, v);
         Ok(())
     }
+
+    // ---- SSE4.1 (R105) ----------------------------------------------------------------
+
+    /// PBLENDVB, BLENDVPS, BLENDVPD: each byte, single or double of the result is the
+    /// second source's where XMM0's has its top bit set, else the first source's.
+    fn blendv(&mut self, f: &Form) -> R<()> {
+        let w = match f.op {
+            0x10 => 8,
+            0x14 => 32,
+            _ => 64,
+        };
+        let mut v = [[0; 2]; 2];
+        for k in 0..f.lanes {
+            let (a, b, by) = (self.first(f, self.reg, k), self.second(k)?, self.lane(0, k));
+            let (a, b, by) = (elements(a, w), elements(b, w), elements(by, w));
+            let picked: Vec<i64> = (0..a.len()).map(|i| if by[i] < 0 { b[i] } else { a[i] }).collect();
+            v[k] = lane_from(&picked, w);
+        }
+        self.put(f, self.reg, v);
+        Ok(())
+    }
+
+    /// PTEST: ZF if the two have no bit in common, CF if the second has none that the
+    /// first lacks; the other four flags cleared.
+    fn ptest(&mut self, f: &Form) -> R<()> {
+        let (mut common, mut lacking) = (0, 0);
+        for k in 0..f.lanes {
+            let (a, b) = (self.lane(self.reg, k), self.second(k)?);
+            common |= a[0] & b[0] | a[1] & b[1];
+            lacking |= !a[0] & b[0] | !a[1] & b[1];
+        }
+        self.c.rflags &= !ARITH;
+        if common == 0 {
+            self.c.rflags |= ZF;
+        }
+        if lacking == 0 {
+            self.c.rflags |= CF;
+        }
+        Ok(())
+    }
+
+    /// The twelve PMOVSX and PMOVZX: the second source's lowest elements, each made
+    /// wider with its sign or with zeros, as many as fill the result.
+    fn pmovx(&mut self, f: &Form) -> R<()> {
+        let (from, to) = match f.op & 7 {
+            0 => (8, 16),
+            1 => (8, 32),
+            2 => (8, 64),
+            3 => (16, 32),
+            4 => (16, 64),
+            _ => (32, 64),
+        };
+        let count = 128 / to;
+        let source = if self.md == 3 { self.c.xmm[self.rm * 2] } else { self.rd(self.ea, count * from)? };
+        let signed = f.op < 0x30;
+        let wider: Vec<i64> = (0..count)
+            .map(|i| {
+                let e = source >> (i * from) & (!0 >> (64 - from));
+                if signed { sxl(e, from) } else { e as i64 }
+            })
+            .collect();
+        self.put128(f, self.reg, lane_from(&wider, to));
+        Ok(())
+    }
+
+    /// MOVNTDQA: from memory only.
+    fn movntdqa(&mut self, f: &Form) -> R<()> {
+        if self.md == 3 {
+            return Err(Stop::Undefined);
+        }
+        let v = self.whole_second(f)?;
+        self.put(f, self.reg, v);
+        Ok(())
+    }
+
+    /// The packed integers of SSE4.1 that take a lane of each source to a lane.
+    fn sse41(&mut self, f: &Form) -> R<()> {
+        let op = f.op;
+        self.lanewise(f, |a, b| match op {
+            // PMULDQ: the low doubles of each quad, with their signs, multiplied.
+            0x28 => [(sxl(a[0], 32) * sxl(b[0], 32)) as u64, (sxl(a[1], 32) * sxl(b[1], 32)) as u64],
+            // PCMPEQQ.
+            0x29 => [if a[0] == b[0] { !0 } else { 0 }, if a[1] == b[1] { !0 } else { 0 }],
+            // PACKUSDW: doubles with their signs to words without, kept in range.
+            0x2b => [pack(a[0], 32, true) | pack(a[1], 32, true) << 32, pack(b[0], 32, true) | pack(b[1], 32, true) << 32],
+            // PMULLD: the product's low half.
+            0x40 => {
+                let low: Vec<i64> = elements(a, 32).into_iter().zip(elements(b, 32)).map(|(x, y)| x.wrapping_mul(y)).collect();
+                lane_from(&low, 32)
+            }
+            // PHMINPOSUW: the second source's smallest word and, above it, which
+            // word it is (the lowest of equals); the rest zero.
+            0x41 => {
+                let words: Vec<u64> = elements(b, 16).into_iter().map(|w| w as u64 & 0xffff).collect();
+                let at = (0..8).min_by_key(|&i| (words[i], i)).unwrap();
+                [words[at] | (at as u64) << 16, 0]
+            }
+            // The smaller and the larger: bytes and doubles with their signs, words
+            // and doubles without.
+            _ => {
+                let (w, signed, larger) = match op {
+                    0x38 => (8, true, false),
+                    0x39 => (32, true, false),
+                    0x3a => (16, false, false),
+                    0x3b => (32, false, false),
+                    0x3c => (8, true, true),
+                    0x3d => (32, true, true),
+                    0x3e => (16, false, true),
+                    _ => (32, false, true),
+                };
+                let as_is = |e: i64| if signed { e } else { e & ((1 << w) - 1) };
+                let chosen: Vec<i64> = elements(a, w).into_iter().zip(elements(b, w)).map(|(x, y)| if larger { as_is(x).max(as_is(y)) } else { as_is(x).min(as_is(y)) }).collect();
+                lane_from(&chosen, w)
+            }
+        })
+    }
+
+    /// A float made a whole number as the byte says: by its low two bits (to the
+    /// nearest even, down, up, toward zero), or as MXCSR says if its bit 2 is set.
+    fn whole_number(&self, v: f64, byte: u64) -> f64 {
+        match if byte & 4 != 0 { (self.c.mxcsr >> 13 & 3) as u64 } else { byte & 3 } {
+            0 => v.round_ties_even(),
+            1 => v.floor(),
+            2 => v.ceil(),
+            _ => v.trunc(),
+        }
+    }
+
+    /// ROUNDPS, ROUNDPD, ROUNDSS, ROUNDSD. What is not a number comes out quiet.
+    fn round(&mut self, f: &Form) -> R<()> {
+        let b = self.whole_second(f)?;
+        let low = if f.op == 0x0a { self.second32()? } else { self.second64()? };
+        let byte = self.fb()?;
+        let single = |run: &Self, x: u64| if nan32(x) { x & LOW32 | 0x0040_0000 } else { (run.whole_number(fs(x) as f64, byte) as f32).to_bits() as u64 };
+        let double = |run: &Self, x: u64| if nan64(x) { x | 0x0008_0000_0000_0000 } else { run.whole_number(fd(x), byte).to_bits() };
+        match f.op {
+            0x08 | 0x09 => {
+                let mut v = [[0; 2]; 2];
+                for k in 0..f.lanes {
+                    for w in 0..2 {
+                        v[k][w] = if f.op == 0x08 { single(self, b[k][w]) | single(self, b[k][w] >> 32) << 32 } else { double(self, b[k][w]) };
+                    }
+                }
+                self.put(f, self.reg, v);
+            }
+            0x0a => {
+                let a = self.first(f, self.reg, 0);
+                self.put128(f, self.reg, [a[0] & !LOW32 | single(self, low), a[1]]);
+            }
+            _ => {
+                let a = self.first(f, self.reg, 0);
+                self.put128(f, self.reg, [double(self, low), a[1]]);
+            }
+        }
+        Ok(())
+    }
+
+    /// BLENDPS, BLENDPD, PBLENDW: each single, double or word of the result is the
+    /// second source's where the byte has that element's bit set.
+    fn blend(&mut self, f: &Form) -> R<()> {
+        let w = match f.op {
+            0x0c => 32,
+            0x0d => 64,
+            _ => 16,
+        };
+        let b = self.whole_second(f)?;
+        let byte = self.fb()?;
+        let mut v = [[0; 2]; 2];
+        for k in 0..f.lanes {
+            let (x, y) = (elements(self.first(f, self.reg, k), w), elements(b[k], w));
+            let picked: Vec<i64> = (0..x.len()).map(|i| if byte >> i & 1 != 0 { y[i] } else { x[i] }).collect();
+            v[k] = lane_from(&picked, w);
+        }
+        self.put(f, self.reg, v);
+        Ok(())
+    }
+
+    /// PEXTRB, PEXTRW, PEXTRD, PEXTRQ, EXTRACTPS: the element the byte names, to a
+    /// general register (the rest of it zero) or to memory of the element's size.
+    fn pextr(&mut self, f: &Form) -> R<()> {
+        let byte = self.fb()?;
+        let w = match f.op {
+            0x14 => 8,
+            0x15 => 16,
+            0x16 if f.w => 64,
+            _ => 32,
+        };
+        let x = self.lane(self.reg, 0);
+        let whole = (x[1] as u128) << 64 | x[0] as u128;
+        let e = (whole >> ((byte as u32 % (128 / w)) * w)) as u64 & (!0 >> (64 - w));
+        if self.md == 3 {
+            self.c.reg[self.rm] = e;
+            return Ok(());
+        }
+        self.wr(self.ea, w, e)
+    }
+
+    /// PINSRB, PINSRD, PINSRQ: a general register's low bits, or memory, into the
+    /// element the byte names.
+    fn pinsr(&mut self, f: &Form) -> R<()> {
+        let w = match f.op {
+            0x20 => 8,
+            _ if f.w => 64,
+            _ => 32,
+        };
+        let e = if self.md == 3 { self.c.reg[self.rm] & (!0 >> (64 - w)) } else { self.rd(self.ea, w)? };
+        let byte = self.fb()?;
+        let x = self.first(f, self.reg, 0);
+        let at = (byte as u32 % (128 / w)) * w;
+        let whole = ((x[1] as u128) << 64 | x[0] as u128) & !((!0u128 >> (128 - w)) << at) | (e as u128) << at;
+        self.put128(f, self.reg, [whole as u64, (whole >> 64) as u64]);
+        Ok(())
+    }
+
+    /// INSERTPS: one single of the second source (the one the byte's top two bits
+    /// name, of a register; the only one, of memory) into the first's place named
+    /// by the next two; then each single zeroed whose bit of the low four is set.
+    fn insertps(&mut self, f: &Form) -> R<()> {
+        let source = if self.md == 3 { Some(self.lane(self.rm, 0)) } else { None };
+        let from_memory = if source.is_none() { self.rd(self.ea, 32)? } else { 0 };
+        let byte = self.fb()?;
+        let single = match source {
+            Some(s) => elements(s, 32)[(byte >> 6 & 3) as usize] as u64 & LOW32,
+            None => from_memory,
+        };
+        let mut singles = elements(self.first(f, self.reg, 0), 32);
+        singles[(byte >> 4 & 3) as usize] = single as i64;
+        for (i, s) in singles.iter_mut().enumerate() {
+            if byte >> i & 1 != 0 {
+                *s = 0;
+            }
+        }
+        self.put128(f, self.reg, lane_from(&singles, 32));
+        Ok(())
+    }
+
+    /// DPPS and DPPD (`dpps`, `dppd`).
+    fn dot(&mut self, f: &Form) -> R<()> {
+        let b = self.whole_second(f)?;
+        let byte = self.fb()?;
+        let mut v = [[0; 2]; 2];
+        for k in 0..f.lanes {
+            let a = self.first(f, self.reg, k);
+            v[k] = if f.op == 0x40 { dpps(a, b[k], byte) } else { dppd(a, b[k], byte) };
+        }
+        self.put(f, self.reg, v);
+        Ok(())
+    }
+
+    /// MPSADBW: eight sums of four bytes' differences, between four bytes of the
+    /// second source (which four, the byte's low two bits) and each run of four
+    /// that begins at one of eight places in the first (from byte 0, or from byte
+    /// 4 if the byte's bit 2 is set).
+    fn mpsadbw(&mut self, f: &Form) -> R<()> {
+        let b = self.whole_second(f)?;
+        let byte = self.fb()? as usize;
+        let mut v = [[0; 2]; 2];
+        for k in 0..f.lanes {
+            let (x, y) = (bytes_of(self.first(f, self.reg, k)), bytes_of(b[k]));
+            let (from, with) = ((byte >> 2 & 1) * 4, (byte & 3) * 4);
+            let sums: Vec<i64> = (0..8).map(|i| (0..4).map(|j| x[from + i + j].abs_diff(y[with + j]) as i64).sum()).collect();
+            v[k] = lane_from(&sums, 16);
+        }
+        self.put(f, self.reg, v);
+        Ok(())
+    }
 }
 
 /// The first 416 bytes of what FXSAVE writes, from the CPU's state.
@@ -1443,5 +1766,49 @@ mod tests {
         // and PSHUFB without a prefix is of MMX registers.
         assert!(find(0, 2, 0x28).is_none());
         assert!(find(1, 0, 0x00).is_none());
+    }
+
+    #[test]
+    fn a_dot_product_of_what_is_not_a_number_is_hals() {
+        // What hal's CPU gave (2026-11-30, R105), the operands and the byte tried
+        // there natively: which not-a-number comes out says in what order the CPU
+        // multiplies and adds.
+        let (sa, qb, qc, n) = (0x7ff0_0000_0000_aaaau64, 0x7ff8_0000_0000_bbbbu64, 0xfff8_0000_0000_ccccu64, 0x4000_0000_0000_0000u64);
+        let (rb, rc, four) = (0x7ff8_0000_0000_bbbbu64, 0xfff8_0000_0000_ccccu64, 0x4010_0000_0000_0000u64);
+        let doubles: [([u64; 2], [u64; 2], u64, [u64; 2]); 14] = [
+            ([sa, n], [qb, n], 0x11, [0x7ff8_0000_0000_aaaa, 0]),
+            ([sa, n], [qb, n], 0x33, [0x7ff8_0000_0000_aaaa, 0x7ff8_0000_0000_aaaa]),
+            ([sa, n], [qb, n], 0x23, [four, four]),
+            ([qb, n], [sa, n], 0x31, [rb, 0]),
+            ([qb, n], [qc, n], 0x33, [rb, rb]),
+            ([n, qb], [n, qc], 0x11, [four, 0]),
+            ([n, qb], [n, qc], 0x31, [rb, 0]),
+            ([n, qb], [n, qc], 0x23, [rb, rb]),
+            ([qb, qc], [n, n], 0x11, [rb, 0]),
+            ([qb, qc], [n, n], 0x31, [rb, 0]),
+            ([qb, qc], [n, n], 0x33, [rb, rc]),
+            ([qb, qc], [n, n], 0x23, [rc, rc]),
+            ([n, n], [qb, qc], 0x33, [rb, rc]),
+            ([n, n], [qb, qc], 0x23, [rc, rc]),
+        ];
+        for (a, b, byte, hal) in doubles {
+            assert_eq!(dppd(a, b, byte), hal, "dppd {a:x?} {b:x?} {byte:02x}");
+        }
+        let single = |e: [u32; 4]| [e[0] as u64 | (e[1] as u64) << 32, e[2] as u64 | (e[3] as u64) << 32];
+        let (qa, qb, qc, qd, n) = (0x7fc0_aaaau32, 0x7fc0_bbbbu32, 0x7fc0_ccccu32, 0x7fc0_ddddu32, 0x4000_0000u32);
+        let eight = 0x4100_0000u32;
+        let singles: [([u32; 4], [u32; 4], u64, [u32; 4]); 8] = [
+            ([qa, n, n, n], [qb, n, n, n], 0xff, [qa; 4]),
+            ([qa, n, n, n], [qb, n, n, n], 0x3f, [qa; 4]),
+            ([qa, n, n, n], [qb, n, n, n], 0xcf, [eight; 4]),
+            ([qa, n, n, n], [qb, n, n, n], 0x1f, [qa; 4]),
+            ([qa, qb, qc, qd], [n; 4], 0xff, [qb, qb, qd, qd]),
+            ([qa, qb, qc, qd], [n; 4], 0x3f, [qb; 4]),
+            ([qa, qb, qc, qd], [n; 4], 0xcf, [qd; 4]),
+            ([qa, qb, qc, qd], [n; 4], 0x1f, [qa; 4]),
+        ];
+        for (a, b, byte, hal) in singles {
+            assert_eq!(dpps(single(a), single(b), byte), single(hal), "dpps {a:x?} {b:x?} {byte:02x}");
+        }
     }
 }
