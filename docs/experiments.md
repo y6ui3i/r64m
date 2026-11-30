@@ -8864,3 +8864,47 @@ CRC32, MOVNTI, the rows of general registers alone: those have none.
     mark taken off, said
   - A row differs → put right from hal's lines
 - **Cut-off**: today.
+
+**Result (2026-11-30, hal and the Mac): 253 of the table's 262 rows have their VEX
+forms and are hal's in them on every line. hal said two things the manual does
+not.**
+
+- 201 rows more given their forms; the nine without are the three BLENDV, CRC32's
+  two, MOVNTI, and group 15 behind a prefix. The functions changed as foreseen:
+  MOVSS and MOVSD name a first source only between registers (`NR`); a
+  comparison has 32 predicates behind VEX; MOVDDUP, MOVMSKPS and MOVMSKPD, and
+  the five conversions that halve or double an element, at 256 bits; group 15
+  behind VEX is LDMXCSR and STMXCSR alone.
+- VEX cases for every form of operands; W tried where a general operand is 64
+  bits wide with it, and for the string comparisons. And a case not made from a
+  row, `v_mxcsr`. `cargo xtask vectors hal`: 262 traces; the test is 262 of 262.
+- **What hal said that the manual does not**: VCVTSS2SI, VCVTTSS2SI, VCVTSD2SI and
+  VCVTTSD2SI with VEX.L set are no instructions on an Ivy Bridge (signal 4 at
+  `C5 FE 2C C1`), where the manual marks them as not looking at the length. The
+  four rows lost that mark, and r64m refuses a length a row has not as no
+  instruction, where it had said "not written". The other scalar rows (the
+  arithmetic, the comparisons, the moves, COMISS, CVTSI2SS, ROUNDSS) do run with
+  L set on hal, as marked.
+- **What was read wrongly and hal put right**, three rows at 256 bits: SHUFPD's
+  byte has two bits for each lane (not the same two for both), and BLENDPS's and
+  BLENDPD's bits go on from one lane's elements to the next's.
+- **Two mistakes in the generator, Claude's**, each seen as signals on hal before
+  any trace was kept: the map's number in the prefix of three bytes was 2 for
+  `0F 3A` as for `0F 38` (every row of that map refused); and, R110's, already
+  said.
+- With VEX.W set the string comparisons' cases are hal's with the lengths taken
+  as 64 bits, as with REX.W: not looked into further than that the cases agree.
+- The 32 predicates, apart from the cases (which did not catch a fault put into
+  CMPSD's: only what is not a number tells predicates 8 and up from the first
+  eight): on hal natively, a scratch program, each predicate for less, equal,
+  greater and either operand not a number, by VCMPSD, VCMPSS, VCMPPD and VCMPPS:
+  all 160 are r64m's table.
+- Four faults put in by hand were found: the first source of MOVSS between
+  registers (the four rows of MOVSS and MOVSD), the predicates cut to three bits
+  (CMPPS, CMPPD, CMPSS; not CMPSD, as said), MOVMSKPD's upper lane, MOVDDUP's.
+- The traces are 2.0 MB in all.
+- Everything (`cargo xtask ci`, the Mac): 690 pass, 0 fail.
+- Not done: AVX's own instructions (VBROADCASTSS/SD/F128, VINSERTF128,
+  VEXTRACTF128, VPERMILPS/PD, VPERM2F128, VMASKMOVPS/PD, VTESTPS/PD, the three
+  VBLENDV with their fourth register, VZEROUPPER, VZEROALL); XGETBV, XSAVE,
+  XRSTOR; the signal's frame. CPUID does not say AVX.
