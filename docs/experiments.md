@@ -8162,3 +8162,144 @@ that touches memory between it and its jump. Measured by `cargo xtask bench
   time; a load leaves a block only by a fault of the guest's), measured again, and
   the loads written down as owed
 - Cut-off: the two works, their own rounds.
+
+## R101: the instruction table, with what there is moved into it (2026-11-30)
+
+The first step of [0022](adr/0022-every-instruction-of-ivy-bridge.md): before any
+instruction is added, SSE and SSE2 as the interpreter has them move out of one
+`match` of 360 lines (the prefix looked at inside each arm) into a table keyed by
+(map, mandatory prefix, opcode), a row for each instruction that exists, each with
+the function that does it. The functions take their first source and their vector's
+length from the decoded form, and write their result through one place that knows
+what happens to the bits above the vector, so that the VEX forms are rows to add
+and not functions to write again. The VEX prefix itself is not read yet: it comes
+with its cases from hal.
+
+- **Hypothesis**: nothing a program can see changes. The traces of the real CPU
+  (the cases `x_` and `cx_`) are the same byte for byte, and so is every other
+  suite. Since only nine traces use SSE, that alone would not say it: the old
+  `match` is kept beside the table for the length of this experiment and both are
+  run on the same random state for every (prefix, opcode) with a register and with
+  a memory operand; they leave the same registers, flags, memory and stop.
+- **What is changed from before**: `src/cpu/sse.rs` only. Not the JIT, whose
+  translator reads instructions for itself.
+- **Next move for each result**:
+  - The same everywhere → the old `match` is deleted, the pull request
+  - They differ where the old one ran a form that is no instruction (a prefix
+    that selects nothing, which the old code let through for a few opcodes) → the
+    table is right to have no row; listed in the result, each to get its case from
+    hal when the faults are taken there
+  - They differ in an instruction that exists → the table's function is wrong:
+    fixed, run again
+  - The interpreter slower by more than a run differs from itself (a primitive of
+    floats by the interpreter alone, before and after) → the lookup looked at
+    before anything else is built on it
+- **Cut-off**: today.
+
+**Result (2026-11-30, the Mac): nothing a program can see changed, but for four
+forms that are no instructions; the interpreter is not slower.**
+
+- The table (`src/cpu/sse.rs`, `MAP_0F`): 175 rows, each an instruction that exists
+  behind 0Fh with its prefix, its name, what follows the opcode, and its function.
+  The functions read their first source through `first` (the register VEX will
+  name, or the destination), their vector lane by lane, and write through `put`,
+  the one place that will know what becomes of the bits above the vector.
+- The table against the `match`, both in one build, on the same random state
+  (registers, XMM with the floats that break things among them, MXCSR's rounding,
+  flags, a page of data): 188,800 runs, every prefix with every opcode the file
+  takes, 400 each, half with a register and half with memory at any alignment,
+  REX's W, R and B at random. The same registers, flags, XMM, MXCSR, x87 image,
+  memory and stop in all of them, but for the four forms below.
+- That the comparison can see a difference: three faults put into the table's
+  functions by hand, one at a time (a bit of MOVHPS's word, CVTSD2SS's upper half,
+  the register a shift by a constant writes), were each found (800, 373 and 237
+  runs differed). Taken out again.
+- **What the `match` ran and the table has no row for**: MOVAPS's opcodes behind
+  F3h and F2h (`F3 0F 28`, `F2 0F 28`, `F3 0F 29`, `F2 0F 29`). The old code moved
+  the register as MOVAPS does; they are no instructions. They now end as an
+  instruction not written. What hal does with them (an invalid opcode, by the
+  manual) is to be taken there with the faults (0022, point 4): not taken yet.
+- Left as the `match` had them, known not to be the real CPU's and owed the same
+  way: MOVLPD and MOVHPD with a register operand (run as MOVHLPS and MOVLHPS are;
+  by the manual no instruction); group 15 behind any prefix.
+- One reading changed and can be seen only by a fault: UNPCKHPS and UNPCKLPS (and
+  the PD ones) with a memory operand now read all sixteen bytes, where the `match`
+  read the eight it used. The real CPU reads sixteen.
+- The message for an instruction not written names the bytes read so far, and a
+  form with no row is now refused before its ModRM is read: one byte fewer in the
+  message than before.
+- The old `match` and the comparison are deleted. Kept: a test that every row is
+  found by its prefix and opcode and that a form with no row finds none.
+- `cargo xtask test`: 130 unit tests, 116 traces (the nine with SSE among them),
+  39 primitives pass.
+- Every container suite by the interpreter, the JIT and the checked JIT (the
+  checked JIT holds each block to the interpreter, so the table is what the JIT's
+  own SSE is compared with): 402 pass, none fails.
+- The interpreter's speed (the Mac, `--interpret`, twenty runs of a primitive,
+  four rounds, the `match` and the table in turn): `p_dbl_arith` 9.2 to 9.5 s by
+  the `match`, 8.2 to 8.4 by the table; `p_float` 9.4 to 10.0 against 8.5 to 8.9;
+  `p_dbl_conv` 13.6 to 14.0 against 13.1 to 13.8; `p_dbl_cmp` 13.9 to 14.2 against
+  13.3 to 13.6. Not slower; why it is faster was not looked into.
+- Not in this step, as the card says: the VEX prefix is not read; there are no
+  YMM registers (`lane` and `put` have one lane and say so); the conversions that
+  halve or double a vector's length (0F 5A, 0F E6) are written for one lane and
+  are to be gone over with their VEX forms.
+
+**Why the table is faster (R101, asked by the owner the same day).** A card of its
+own, since the first result only said that it is.
+
+- **Hypotheses**: (a) the `match` was one function of 360 lines that the compiler
+  put into `exec` whole, so that every instruction of the interpreter, SSE or not,
+  paid for a larger frame: then an integer primitive is faster too, and `exec`'s
+  frame is smaller in the new binary. (b) Only the SSE instructions are cheaper
+  (the lookup and a small function against the prefix worked out, a closure and a
+  long chain of comparisons): then an integer primitive is the same and the gain
+  grows with the share of SSE instructions. (c) Neither: an accident of how the
+  code is laid out, which a change elsewhere would undo.
+- **What is changed from before**: counted, not timed (the host's count of
+  instructions retired and of cycles for a whole run, which the machine's load does
+  not move as it moves seconds); an integer primitive beside the float ones; the
+  two binaries' code for `exec` and for the SSE functions read.
+- **Next move for each result**:
+  - (a) → said; and whether the x87's and the other large arms are in `exec` the
+    same way is looked at, as a gain to take on purpose
+  - (b) → said; nothing more
+  - (c), or the counts do not explain the seconds → said as not explained
+- **Cut-off**: today.
+
+**Result: (b). Each SSE instruction costs the interpreter 25 to 30 fewer host
+instructions; nothing else changed.**
+
+Counted by the host (`/usr/bin/time -l`: instructions retired and cycles of a whole
+run, `--interpret`, the Mac, while other work ran on it):
+
+| primitive | the `match` | the table | |
+|---|---|---|---|
+| `p_loop` (no SSE) | 4.457 G instructions, 0.689 G cycles | 4.456 G, 0.688 G | the same |
+| `p_bytes` (no SSE) | 10.330 G, 1.718 G | 10.326 G, 1.661 G | the same instructions |
+| `p_dbl_arith` | 8.157 G, 1.475 G | 7.812 G, 1.291 G | 4.2% fewer instructions, 12% fewer cycles |
+| `p_float` | 8.563 G, 1.477 G | 8.209 G, 1.342 G | 4.1%, 9% |
+| `p_dbl_conv` | 12.424 G, 2.246 G | 11.935 G, 2.028 G | 3.9%, 10% |
+| `p_dbl_cmp` | 12.318 G, 2.177 G | 11.710 G, 2.087 G | 4.9%, 4% |
+
+- Not (a): the integer primitives run the same number of host instructions, and
+  `exec` is 54,836 bytes in both binaries. The `match` was never inside `exec`.
+- (b), by a count: a scratch build (not kept) that counts the instructions handed to
+  `sse`: 19.97 million of `p_dbl_conv`'s 33.8 million, 19.78 million of
+  `p_dbl_cmp`'s 37.5 million. The instructions saved, divided by them: 24.5 and
+  30.7 for each SSE instruction.
+- Where they went, read in the two binaries. The `match` was one function of 8,760
+  bytes. Every call of it, whatever the instruction: saved fourteen registers and
+  took a frame of 640 bytes; worked out, before looking at the opcode, the values
+  every arm might ask of the prefix (the tests `no(...)` was given, and whether a
+  byte follows); went down comparisons to its arm; and read its operand through
+  `xq`, `xs` or `xboth`, which were calls. The table's way: two loads find the
+  row, and the function it names saves and works out only what that instruction
+  uses. How the 25 to 30 divide among these four was not measured.
+- The cycles fell more than the instructions (9 to 12% in three of the four); not
+  explained here. Fewer branches that are hard to foretell is a guess.
+- Seen on the way, not looked into: by the interpreter a guest instruction costs
+  about 300 host instructions (`p_loop`: 4.46 G for 15.0 million steps, the whole
+  run with its start). The x87's function is 3,400 bytes and the string
+  instructions' 3,880, each one function as `sse` was; whether they pay the same
+  way was not looked at.
