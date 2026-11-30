@@ -33,13 +33,17 @@ fn output(cmd: &mut Command) -> Result<Vec<u8>, Failed> {
 }
 
 fn case(row: &generator::Row) -> Result<(), Failed> {
-    let name = row.case();
     let program = generator::program(row).ok_or("no program is made for this row")?;
-    let built = Path::new(env!("CARGO_TARGET_TMPDIR")).join(&name);
+    held(&row.case(), &format!("{} (0F map `{}`, prefix {}, opcode {:02X})", row.name, row.map, row.pp, row.op), program)
+}
+
+/// A program's trace by r64m against the one kept from the real machine.
+fn held(name: &str, what: &str, program: Vec<u8>) -> Result<(), Failed> {
+    let built = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     std::fs::write(&built, program).map_err(|e| format!("{}: {e}", built.display()))?;
     let kept = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors").join(format!("{name}.trace.gz"));
     if !kept.exists() {
-        return Err(format!("no trace from the real machine for {} ({name}): `cargo xtask vectors HOST` takes it", row.name).into());
+        return Err(format!("no trace from the real machine for {what} ({name}): `cargo xtask vectors HOST` takes it").into());
     }
     let expected = output(Command::new("gzip").arg("-dc").arg(&kept))?;
     let out = Command::new(env!("CARGO_BIN_EXE_r64m")).arg("--trace-xmm").arg(&built).output().map_err(|e| format!("r64m: {e}"))?;
@@ -74,7 +78,7 @@ fn case(row: &generator::Row) -> Result<(), Failed> {
         }
         line += 1;
     }
-    Err(format!("{} (0F map `{}`, prefix {}, opcode {:02X}): {differ} lines differ; {first}\n  r64m ended with {}: {}", row.name, row.map, row.pp, row.op, out.status, String::from_utf8_lossy(&out.stderr).trim_end()).into())
+    Err(format!("{what}: {differ} lines differ; {first}\n  r64m ended with {}: {}", out.status, String::from_utf8_lossy(&out.stderr).trim_end()).into())
 }
 
 fn main() {
@@ -93,6 +97,10 @@ fn main() {
             _ => format!("{name} {}", row.name),
         };
         trials.push(Trial::test(label, move || case(&row)).with_ignored_flag(by_hand.is_some() || waits.is_some()));
+    }
+    // And the cases that are not made from rows.
+    for other in generator::others() {
+        trials.push(Trial::test(format!("{} {}", other.name, other.what), move || held(other.name, other.what, other.program)));
     }
     libtest_mimic::run(&args, trials).exit();
 }

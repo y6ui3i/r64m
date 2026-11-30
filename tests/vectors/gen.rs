@@ -322,9 +322,13 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
     // mov eax, 60; xor edi, edi; syscall
     c.bytes.extend([0xb8, 60, 0, 0, 0, 0x31, 0xff, 0x0f, 0x05]);
 
-    // The file: the ELF header, one program header, the data at 100h, the code.
+    Some(file(data, c.bytes))
+}
+
+/// The file: the ELF header, one program header, the data at 100h, the code.
+fn file(data: Vec<u8>, code: Vec<u8>) -> Vec<u8> {
     let entry = DATA + data.len() as u64;
-    let size = 0x100 + data.len() + c.bytes.len();
+    let size = 0x100 + data.len() + code.len();
     let mut file = Vec::with_capacity(size);
     file.extend([0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     file.extend([2, 0, 62, 0, 1, 0, 0, 0]); // an executable, x86-64
@@ -341,6 +345,127 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
     file.extend(0x1000u64.to_le_bytes());
     file.resize(0x100, 0);
     file.extend(data);
-    file.extend(c.bytes);
-    Some(file)
+    file.extend(code);
+    file
+}
+
+
+/// A case that is not made from a row of the table: for an instruction the table
+/// does not hold (R108).
+pub struct Other {
+    /// The case's name, and its trace's.
+    pub name: &'static str,
+    pub what: &'static str,
+    pub program: Vec<u8>,
+}
+
+/// The first instructions of every program: mov rsp, TOP - 100h; mov esi, DATA.
+fn begun() -> Vec<u8> {
+    let mut code = vec![0x48, 0xc7, 0xc4];
+    code.extend(((TOP - 0x100) as u32).to_le_bytes());
+    code.push(0xbe);
+    code.extend((DATA as u32).to_le_bytes());
+    code
+}
+
+/// And the last: mov eax, 60; xor edi, edi; syscall.
+const ENDED: [u8; 9] = [0xb8, 60, 0, 0, 0, 0x31, 0xff, 0x0f, 0x05];
+
+/// MOV to general register `r` (0 to 15) from the data at `at`.
+fn general(code: &mut Vec<u8>, r: u8, at: usize) {
+    code.extend([0x48 | (r >> 3) << 2, 0x8b]);
+    code.extend(mem(r & 7, at));
+}
+
+/// CMPXCHG16B (`wide`) or CMPXCHG8B: the memory equal to RDX:RAX, half equal, and
+/// not; with LOCK and without; every fourth time with all six flags set before, of
+/// which only ZF is the instruction's. What is in memory after is read back.
+fn exchange(wide: bool) -> Vec<u8> {
+    let mut random = Random(if wide { 0x16b } else { 0x8b });
+    let mut data = Vec::new();
+    let mut code = begun();
+    for trial in 0..TRIALS {
+        for _ in 0..SLOT / 8 {
+            data.extend(random.word().to_le_bytes());
+        }
+        let (a, b, g) = (trial * SLOT, trial * SLOT + 16, trial * SLOT + 32);
+        // The halves of what is compared: the memory's own, or other words. For
+        // eight bytes the halves are the two doubles of one word.
+        let (low, high) = match trial % 4 {
+            0 | 2 => (a, a + 8),
+            1 => (a, g + 8),
+            _ => (g, g + 8),
+        };
+        if wide {
+            general(&mut code, 0, low);
+            general(&mut code, 2, high);
+            general(&mut code, 3, b);
+            general(&mut code, 1, b + 8);
+        } else {
+            // mov eax, [low]; mov edx, [high's upper half or other]; mov ebx, ecx
+            code.push(0x8b);
+            code.extend(mem(0, low));
+            code.push(0x8b);
+            code.extend(mem(2, if high == a + 8 { a + 4 } else { high }));
+            code.push(0x8b);
+            code.extend(mem(3, b));
+            code.push(0x8b);
+            code.extend(mem(1, b + 4));
+        }
+        if trial % 4 == 3 {
+            // push 8D5h; popfq
+            code.extend([0x68, 0xd5, 0x08, 0, 0, 0x9d]);
+        }
+        if trial % 3 == 0 {
+            code.push(0xf0);
+        }
+        if wide {
+            code.push(0x48);
+        }
+        code.extend([0x0f, 0xc7]);
+        code.extend(mem(1, a));
+        general(&mut code, 8, a);
+        general(&mut code, 9, a + 8);
+    }
+    code.extend(ENDED);
+    file(data, code)
+}
+
+/// FISTTP: a double loaded onto the x87's stack and stored as an integer of 16, 32
+/// and 64 bits, cut off, and each read back: numbers that fit and that do not, and
+/// what is not a number.
+fn fisttp() -> Vec<u8> {
+    let mut random = Random(0xf157);
+    let mut data = Vec::new();
+    let mut code = begun();
+    for trial in 0..2 * TRIALS {
+        let r = random.next();
+        // A notable word; or a whole number of up to 64 bits over a power of two, so
+        // that sizes about every width's edge come with fractions.
+        let value = if trial % 4 == 0 { random.word() } else { ((r as i64 >> (r % 60)) as f64 / (1u64 << (random.next() % 12)) as f64).to_bits() };
+        data.extend(value.to_le_bytes());
+        for _ in 1..SLOT / 8 {
+            data.extend(random.next().to_le_bytes());
+        }
+        let (a, b) = (trial * SLOT, trial * SLOT + 16);
+        for store in [0xdfu8, 0xdb, 0xdd] {
+            // fld qword [a]; fisttp [b]; mov rax, [b]
+            code.push(0xdd);
+            code.extend(mem(0, a));
+            code.push(store);
+            code.extend(mem(1, b));
+            general(&mut code, 0, b);
+        }
+    }
+    code.extend(ENDED);
+    file(data, code)
+}
+
+/// The cases that are not made from rows.
+pub fn others() -> Vec<Other> {
+    vec![
+        Other { name: "v_cmpxchg16b", what: "cmpxchg16b", program: exchange(true) },
+        Other { name: "v_cmpxchg8b", what: "cmpxchg8b", program: exchange(false) },
+        Other { name: "v_fisttp", what: "fisttp", program: fisttp() },
+    ]
 }
