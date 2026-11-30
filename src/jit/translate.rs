@@ -653,6 +653,18 @@ impl Scan<'_, '_> {
                     if matches!(ins.op, 0xc1 | 0xd1 | 0xd3 | 0xf7 | 0x1a3 | 0x1ab | 0x1b3 | 0x1bb | 0x1ba | 0xa5 | 0xab) || sse_spends_flags(ins.op) {
                         host = None;
                     }
+                    // And so may any instruction that reads or writes memory: a store
+                    // the host refuses because the page holds translated code is
+                    // made by the interpreter, which goes on from it (R100: HotSpot's
+                    // `ciEnv::register_method` compares, stores twice into the code
+                    // cache, and jumps on the comparison; with the comparison's
+                    // record not written the jump read the record before it, and a
+                    // method compiled for a running loop was made the method's
+                    // ordinary code: R085). A fault of the guest's own leaves the
+                    // block the same way, and its handler is given the flags.
+                    if matches!(ins.rm, Rm::Mem { .. }) && ins.op != 0x8d {
+                        host = None;
+                    }
                     at = next;
                 }
                 Flags::Read => match ins.op {
