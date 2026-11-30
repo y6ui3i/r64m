@@ -77,7 +77,23 @@ Measured against the same work built for arm64 on the same host (R082, R093).
 ## Later
 
 - x86-64-v3 (AVX2, BMI, FMA, MOVBE, LZCNT): it needs a real machine of Haswell's
-  generation or later to be held to.
+  generation or later to be held to. Such a machine need not be owned: see below.
+- **A rented machine as the oracle** (planned, not tried yet). Everything r64m is
+  held to today was taken on one machine, an Ivy Bridge on a desk. The oracle is a
+  program that steps another by `ptrace` and writes what the CPU did
+  (`cargo xtask vectors HOST`), and HOST is any x86-64 Linux that SSH reaches: a
+  cloud instance of the generation wanted, for the hours the traces take. Then
+  anyone can take the traces again without owning the processor, and a newer
+  generation is a matter of renting one. Before it counts:
+  - the machine says which CPU it is: its CPUID, leaf by leaf, kept beside the
+    traces taken on it (one kind of instance is not always one processor);
+  - the traces whose answers do not depend on the generation are taken there
+    first and are the ones kept from the Ivy Bridge, byte for byte: that says
+    stepping under a hypervisor is stepping;
+  - what a hypervisor or its kernel changes (the CPUID bits it hides, the faults
+    that depend on what the kernel has switched on) is written down and kept out
+    of the cases, as VMX's two instructions were in R119;
+  - speed is still measured on real machines, not rented ones.
 - Long-running servers, and a boundary of security: wished for, not begun
   ([0008](adr/0008-a-programs-memory-is-the-hosts.md) says r64m is not one today).
 - The cache's size kept within a limit; translations shared through memory in a
