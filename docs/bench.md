@@ -13,9 +13,11 @@ cargo xtask bench --cache --against old/r64m       # with a cache of translation
 cargo xtask bench --against qemu,native            # beside QEMU's user mode and the host's own code
 ```
 
-`--against` takes a list. Besides another r64m's file, two sides are not an r64m but
-the work run as it is (R093):
+`--against` takes a list. Besides another r64m's file there is this r64m as its older
+CPU, and two sides that are not an r64m but the work run as it is (R093):
 
+- `v1` (R121): this tree's r64m as the CPU it said it was until R120 (`R64M_CPU=v1`),
+  in turn with it as the Ivy Bridge.
 - `qemu`: in the same x86-64 container, in turn with r64m. The kernel gives an x86-64
   program to whatever is registered for it (`binfmt_misc`), so this is QEMU's user
   mode where QEMU is that (for one of a known version:

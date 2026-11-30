@@ -223,14 +223,14 @@ static BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new
 
 /// With `R64M_ACCOUNT` set to a file, one line added to it as the process ends (R079):
 /// the program, the time from start to end, making blocks and in generated code (in
-/// microseconds), the blocks made, the guest's instructions translated, and the
-/// instructions run. Written with one call, so that the lines of processes that
+/// microseconds), the blocks made, the guest's instructions translated, the
+/// instructions run, and how many of those ran in blocks (R121). Written with one call, so that the lines of processes that
 /// end together are not mixed.
 fn account(program: &str, blocks: Option<&jit::run::Jit>, steps: u64) {
     let Some(file) = std::env::var_os("R64M_ACCOUNT") else { return };
     let whole = BEGAN.get().map_or(0, |t| t.elapsed().as_micros());
-    let (making, running, made, translated) = blocks.map_or((0, 0, 0, 0), |b| (b.stats.making / 1000, b.stats.running / 1000, b.stats.blocks, b.stats.translated));
-    let line = format!("{program} {whole} {making} {running} {made} {translated} {steps}\n");
+    let (making, running, made, translated, in_blocks) = blocks.map_or((0, 0, 0, 0, 0), |b| (b.stats.making / 1000, b.stats.running / 1000, b.stats.blocks, b.stats.translated, b.stats.in_blocks));
+    let line = format!("{program} {whole} {making} {running} {made} {translated} {steps} {in_blocks}\n");
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
         let _ = f.write_all(line.as_bytes());
@@ -531,7 +531,9 @@ fn main() {
     if let Some(why) = blocks.as_ref().and_then(|b| b.why.as_ref()) {
         let mut by_count: Vec<_> = why.iter().collect();
         by_count.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
-        for (key, n) in by_count.into_iter().take(40) {
+        // All of them (the first 40 until R121): the rows of the table that few
+        // instructions are of are far down the list, and they are what is looked for.
+        for (key, n) in by_count {
             let bytes: Vec<String> = key.iter().map(|b| format!("{b:02x}")).collect();
             eprintln!("r64m: why: {n:>12} {}", bytes.join(" "));
         }

@@ -995,7 +995,10 @@ impl Jit {
 
 /// What an instruction is counted under for `--jit-why`: its prefixes and opcode
 /// (two bytes behind 0Fh, three behind 0F 38h and 0F 3Ah), and for the opcodes that
-/// are groups the ModRM byte's field, as a byte of its own.
+/// are groups the ModRM byte's field, as a byte of its own. One behind VEX is `c4`,
+/// its map (1 for 0Fh, 2 for 0F 38h, 3 for 0F 3Ah), its prefix (0 none, 1 66h, 2 F3h,
+/// 3 F2h) with 10h added when it is of 256 bits, and its opcode, whichever of the
+/// two prefixes it was written with.
 fn key_of(m: &Mem, rip: u64) -> Vec<u8> {
     let (code, have) = m.code_at(rip);
     let bytes = unsafe { std::slice::from_raw_parts(code, have) };
@@ -1013,6 +1016,21 @@ fn key_of(m: &Mem, rip: u64) -> Vec<u8> {
         i += 1;
     }
     let Some(&op) = bytes.get(i) else { return key };
+    if matches!(op, 0xc4 | 0xc5) {
+        let (map, last, at) = match (op, bytes.get(i + 1), bytes.get(i + 2)) {
+            (0xc5, Some(&b), _) => (1, b, i + 2),
+            (0xc4, Some(&a), Some(&b)) => (a & 0x1f, b, i + 3),
+            _ => return vec![op],
+        };
+        let Some(&op) = bytes.get(at) else { return vec![0xc4] };
+        key.extend([0xc4, map, last & 3 | (last & 4) << 2, op]);
+        if map == 1 && matches!(op, 0xae | 0x71..=0x73) {
+            if let Some(&modrm) = bytes.get(at + 1) {
+                key.push(0xf8 | modrm >> 3 & 7);
+            }
+        }
+        return key;
+    }
     key.push(op);
     i += 1;
     if op == 0x0f {

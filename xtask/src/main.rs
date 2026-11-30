@@ -492,8 +492,11 @@ fn bench_inside(args: &[String]) {
             c.args(&command[1..]);
             c
         } else {
-            let mut c = Command::new(format!("/r/{r64m}"));
+            let mut c = Command::new(format!("/r/{}", if r64m == "v1" { "a" } else { r64m }));
             c.arg("--quiet").args(work.command);
+            if r64m == "v1" {
+                c.env("R64M_CPU", "v1");
+            }
             c
         };
         c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
@@ -611,7 +614,7 @@ fn bench(mut args: Vec<String>) -> bool {
     // Another r64m (a file), and or the work as it is: `qemu` (QEMU's user mode, as the
     // kernel's handler of x86-64), `native` (the same work built for arm64): R093.
     let sides: Vec<String> = option(&mut args, "--against").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
-    let against = sides.iter().find(|s| !is_runner(s)).map(PathBuf::from);
+    let against = sides.iter().find(|s| !is_runner(s) && *s != "v1").map(PathBuf::from);
     // With `--this FILE`, that r64m is measured as this tree's, and nothing is built:
     // the xtask that runs is the one staged (a host with no Rust, R082).
     let this = option(&mut args, "--this").map(PathBuf::from);
@@ -642,9 +645,11 @@ fn bench(mut args: Vec<String>) -> bool {
         std::fs::copy(&from, stage.join(to)).unwrap_or_else(|e| fail(format_args!("{}: {e}", from.display())));
     }
     let mut builds: Vec<&str> = if against.is_some() { vec!["a", "b"] } else { vec!["a"] };
-    builds.extend(["qemu", "native"].into_iter().filter(|r| sides.iter().any(|s| s == r)));
+    // `v1`: this tree's r64m as the CPU it was until R120 (`R64M_CPU=v1`), in turn (R121).
+    builds.extend(["v1", "qemu", "native"].into_iter().filter(|r| sides.iter().any(|s| s == r)));
     let label = |build: &str, how: &str| match build {
         "a" => format!("this{how}"),
+        "v1" => format!("this --cpu=v1{how}"),
         "b" => format!("{}{how}", against.as_ref().map(|p| p.display().to_string()).unwrap_or_default()),
         other => other.to_string(),
     };
