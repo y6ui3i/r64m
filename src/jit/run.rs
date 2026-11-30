@@ -2120,6 +2120,185 @@ mod tests {
     }
 
     #[test]
+    fn a_store_into_code_between_a_comparison_and_its_jump_keeps_the_comparison() {
+        // cmp eax, ebx; mov [rdi], ecx; jne done; mov edx, 1; done: syscall. The jump
+        // is answered by the host's flags, so the comparison writes no record; the
+        // store is into the page that holds the block, which the host then refuses,
+        // and the interpreter goes on from the store (R085: the JVM writing its own
+        // code from `libjvm`, whose jump then went the wrong way).
+        let code = [0x39, 0xd8, 0x89, 0x0f, 0x75, 0x05, 0xba, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05];
+        let mut m = Mem::reserve().unwrap();
+        m.map(CODE, 4096, R | W | X).unwrap();
+        m.write_bytes(CODE, &code).unwrap();
+        m.map(DATA, 4096, R | W).unwrap();
+        let mut jit = Jit::new(false, 1).unwrap();
+        let c = both(&mut jit, &mut m, CODE, &|c| {
+            c.reg[RAX] = 1;
+            c.reg[RBX] = 2;
+            c.reg[crate::cpu::RDI] = CODE + 0x800;
+            // The flags before: equal, which the jump would take for the comparison's.
+            c.rflags |= 0x40;
+        });
+        assert_eq!(c.reg[RDX], 0, "the jump taken: not equal");
+        assert!(jit.stats.faults >= 1, "the store was refused");
+    }
+
+    #[test]
+    fn the_entry_of_a_method_compiled_for_a_running_loop() {
+        // What HotSpot's C2 wrote as the entry of `BigInteger::implMultiplyToLen`
+        // compiled for a loop that was running (on-stack replacement; R098), less
+        // its first store far below the stack: the frame made, the entry's guard
+        // (a comparison and a jump the block goes on past), the loop's variables
+        // taken from the buffer RSI points at, RDI given the buffer, and the address
+        // to call in R10. Run once for each replacement: a block only where blocks
+        // are made at the first arrival.
+        let mut code = vec![
+            0x55, 0x48, 0x83, 0xec, 0x50, // push rbp; sub rsp, 0x50
+            0x41, 0x81, 0x7f, 0x20, 0, 0, 0, 0, // cmp dword [r15 + 0x20], 0
+            0x0f, 0x85, 0x41, 0, 0, 0, // jne away
+            0x4c, 0x8b, 0x56, 0x68, 0x4c, 0x89, 0x14, 0x24, // mov r10, [rsi + 0x68]; mov [rsp], r10
+            0x4c, 0x8b, 0x56, 0x58, 0x4c, 0x89, 0x54, 0x24, 0x08, // mov r10, [rsi + 0x58]; mov [rsp + 8], r10
+            0x44, 0x8b, 0x6e, 0x10, 0x48, 0x8b, 0x6e, 0x48, // mov r13d, [rsi + 0x10]; mov rbp, [rsi + 0x48]
+            0x44, 0x8b, 0x56, 0x38, 0x44, 0x89, 0x54, 0x24, 0x10, // mov r10d, [rsi + 0x38]; mov [rsp + 0x10], r10d
+            0x4c, 0x8b, 0x76, 0x28, 0x44, 0x8b, 0x5e, 0x20, // mov r14, [rsi + 0x28]; mov r11d, [rsi + 0x20]
+            0x44, 0x89, 0x5c, 0x24, 0x14, 0x8b, 0x5e, 0x18, // mov [rsp + 0x14], r11d; mov ebx, [rsi + 0x18]
+            0x48, 0x8b, 0xfe, // mov rdi, rsi
+            0x49, 0xba, 0x90, 0xdc, 0x7e, 0xe7, 0x7f, 0, 0, 0, // mov r10, 0x7fe77edc90
+            0x0f, 0x05, // syscall (for the call through R10)
+        ];
+        let away = code.len();
+        code.extend([0xba, 2, 0, 0, 0, 0x0f, 0x05]); // away: mov edx, 2; syscall
+        assert_eq!(away, 19 + 0x41, "the jump's distance");
+        // The buffer: a word at each place, all different, the high halves set.
+        let mut data = vec![0u8; 0x100];
+        for i in 0..0x20 {
+            data[8 * i..8 * i + 8].copy_from_slice(&(0x1111_0000_c4dd_0000u64 + 0x101 * i as u64).to_le_bytes());
+        }
+        for guard in [0u32, 1] {
+            let mut data = data.clone();
+            data[0xc0..0xc4].copy_from_slice(&guard.to_le_bytes());
+            let (c, m) = checked(&code, &data, &|c| {
+                c.reg[RSI] = DATA;
+                c.reg[crate::cpu::RDI] = 0xdead;
+                c.reg[15] = DATA + 0xa0;
+                c.reg[crate::cpu::RBP] = 0x7777;
+            });
+            if guard == 0 {
+                assert_eq!((c.reg[crate::cpu::RDI], c.reg[10]), (DATA, 0x7f_e77e_dc90), "the buffer, and where to call");
+                assert_eq!(m.read_u64(c.reg[crate::cpu::RSP]), m.read_u64(DATA + 0x68));
+            } else {
+                assert_eq!(c.reg[RDX], 2);
+            }
+        }
+    }
+
+    #[test]
+    fn a_store_into_code_after_a_jump_the_block_goes_on_past() {
+        // cmp eax, ebx; jb away; mov [rdi], ecx; jne done; mov edx, 1; done: syscall;
+        // away: mov edx, 2; syscall. The block goes on past JB (R018) with the
+        // comparison's flags in the host's; the store into the block's own page is
+        // refused and the interpreter goes on from it to JNE (R085).
+        let code = [0x39, 0xd8, 0x72, 0x0d, 0x89, 0x0f, 0x75, 0x05, 0xba, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x90, 0x90, 0xba, 0x02, 0x00, 0x00, 0x00, 0x0f, 0x05];
+        for (rax, rbx) in [(2, 1), (1, 1), (1, 2)] {
+            let mut m = Mem::reserve().unwrap();
+            m.map(CODE, 4096, R | W | X).unwrap();
+            m.write_bytes(CODE, &code).unwrap();
+            m.map(DATA, 4096, R | W).unwrap();
+            let mut jit = Jit::new(false, 1).unwrap();
+            both(&mut jit, &mut m, CODE, &|c| {
+                c.reg[RAX] = rax;
+                c.reg[RBX] = rbx;
+                c.reg[crate::cpu::RDI] = CODE + 0x800;
+                c.rflags |= 0x41;
+            });
+        }
+    }
+
+    #[test]
+    fn a_store_into_code_between_flags_and_what_reads_them() {
+        // cmp eax, ebx; mov [rdi], ecx; then one that reads the flags; syscall.
+        let readers: &[&[u8]] = &[
+            &[0x0f, 0x94, 0xc2],       // sete dl
+            &[0x0f, 0x44, 0xd6],       // cmove edx, esi
+            &[0x83, 0xd2, 0x00],       // adc edx, 0
+            &[0x0f, 0x92, 0xc2],       // setb dl
+        ];
+        for reader in readers {
+            let code = [&[0x39, 0xd8, 0x89, 0x0f][..], reader, &[0x0f, 0x05]].concat();
+            let mut m = Mem::reserve().unwrap();
+            m.map(CODE, 4096, R | W | X).unwrap();
+            m.write_bytes(CODE, &code).unwrap();
+            m.map(DATA, 4096, R | W).unwrap();
+            let mut jit = Jit::new(false, 1).unwrap();
+            both(&mut jit, &mut m, CODE, &|c| {
+                c.reg[RAX] = 1;
+                c.reg[RBX] = 2;
+                c.reg[crate::cpu::RSI] = 7;
+                c.reg[crate::cpu::RDI] = CODE + 0x800;
+                c.rflags |= 0x41;
+            });
+            assert!(jit.stats.faults >= 1, "{reader:02x?}: the store was refused");
+        }
+    }
+
+    #[test]
+    fn the_jvms_decision_where_a_compiled_method_is_put() {
+        // `ciEnv::register_method` of HotSpot (Temurin 21), from `libjvm` + 0x5d81d4
+        // (R100): flags gathered into a byte, then
+        //   cmp dword [rbp - 0x50], -1; mov [r14 + 0x68], al; mov [r14 + 0x13c], ecx;
+        //   je taken
+        // The two stores are into the new method, which lies in the code cache.
+        // Here: taken: mov edx, 2; syscall. Not taken: mov edx, 1; syscall.
+        let body = [
+            0x0f, 0xb6, 0x4d, 0x8c, 0x0f, 0xb6, 0x45, 0x90, 0xc1, 0xe1, 0x03, 0xc1, 0xe0, 0x02, 0x0a, 0x45, 0x98, 0x89, 0xca,
+            0x41, 0x0f, 0xb6, 0x4e, 0x68, 0x09, 0xd0, 0x83, 0xe1, 0xf2, 0x83, 0xe0, 0x0d, 0x89, 0xca, 0x8b, 0x4d, 0x58, 0x09, 0xd0,
+            0x83, 0x7d, 0xb0, 0xff, // cmp dword [rbp - 0x50], -1
+            0x41, 0x88, 0x46, 0x68, // mov [r14 + 0x68], al
+            0x41, 0x89, 0x8e, 0x3c, 0x01, 0x00, 0x00, // mov [r14 + 0x13c], ecx
+            0x0f, 0x84, 0x09, 0x00, 0x00, 0x00, // je taken
+            // Both ways the flags are written before they are read, as in the JVM:
+            // the comparison's are the jump's alone.
+            0xba, 0x01, 0x00, 0x00, 0x00, 0x39, 0xc0, 0x0f, 0x05, // mov edx, 1; cmp eax, eax; syscall
+            0xba, 0x02, 0x00, 0x00, 0x00, 0x39, 0xc0, 0x0f, 0x05, // taken: mov edx, 2; cmp eax, eax; syscall
+        ];
+        // Where the new method lies: in the page of the code itself (the store is
+        // into the thread's own blocks' page), and two of the guest's pages on (data
+        // beside code where the host's pages are 16 KB).
+        // And the same from nine bytes before, as the JVM's block begins: test r14, r14;
+        // je (to the last two instructions; not taken: the block goes on past it).
+        let mut whole = vec![0x4d, 0x85, 0xf6, 0x0f, 0x84];
+        whole.extend((body.len() as u32 - 9).to_le_bytes());
+        whole.extend(body);
+        for (code, method, low) in [(&body[..], CODE + 0x800, 0u8), (&body[..], CODE + 0x2800, 0), (&whole[..], CODE + 0x800, 0), (&whole[..], CODE + 0x2800, 0), (&whole[..], CODE + 0x2800, 1)] {
+            let mut m = Mem::reserve().unwrap();
+            m.map(CODE, 4096, R | W | X).unwrap();
+            m.write_bytes(CODE, code).unwrap();
+            m.map(CODE + 0x2000, 4096, R | W).unwrap();
+            m.map(DATA, 4096, R | W).unwrap();
+            // The byte the flags are gathered from: nothing, or one of them.
+            m.write_bytes(DATA + 0x800 - 0x68, &[low]).unwrap();
+            let mut jit = Jit::new(false, 1).unwrap();
+            // Twice each: the second time the blocks the first left are there.
+            for (round, bci) in [(0, -1i32), (1, 7), (2, 7), (3, -1), (4, -1), (5, 7)] {
+                m.write_bytes(DATA + 0x800 - 0x50, &bci.to_le_bytes()).unwrap();
+                // Another thread's block lies in the method's page: closed, and no
+                // block of this thread's in it.
+                if method >= CODE + 0x2000 {
+                    m.mark_code(method & !(PAGE - 1), (method & !(PAGE - 1)) + 1, true).unwrap();
+                }
+                let mut c = Cpu::new(CODE, DATA + 4096);
+                c.reg[crate::cpu::RBP] = DATA + 0x800;
+                c.reg[14] = method;
+                // The flags before say the opposite of what the comparison will.
+                c.rflags = c.rflags & !0x40 | if bci == -1 { 0 } else { 0x40 };
+                assert!(matches!(jit.run(&mut c, &mut m), Event::Syscall), "{} bytes, the method at {method:#x}, {low}, round {round}: not run to its end", code.len());
+                assert_eq!(c.reg[RDX], if bci == -1 { 2 } else { 1 }, "{} bytes, the method at {method:#x}, {low}, round {round}, entry_bci {bci}", code.len());
+            }
+            assert!(jit.stats.forgotten + jit.stats.beside >= 1, "the method at {method:#x}: no store was refused");
+        }
+    }
+
+    #[test]
     fn a_dead_flag_made_live_by_a_store_to_the_code_after_is_recorded_again() {
         // first: add eax, ebx; jmp second      (the add's flags die at `second`'s add)
         // second: add edx, 1; ... the program then writes `second`'s first instruction

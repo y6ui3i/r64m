@@ -7229,6 +7229,244 @@ is more in the cold one, in samples scaled:
   for each program file, against 36 ms saved on every warm start after it (R089).
 - The instance ran 08:57 to 08:58 (today 23 minutes).
 
+## R085: `keytool` fails when blocks are made at their first arrival (2026-11-29)
+
+R084 found it: with `--jit-hot=1` and no cache, the Java suite's
+`keytool -genkeypair` (RSA, 2048 bits) failed two runs in four on R084's branch and
+one in four on `main` built apart. The JVM's report: SIGSEGV, `si_code` SI_KERNEL, at
+`ld-musl` + 0x4694a, in a native call from `BigInteger.passesMillerRabin`. With the
+default `HOT` (4) it passes. A fault of the JIT's that a block made earlier shows.
+
+- **Hypothesis**: some block is made from code that is not yet what will run, or is
+  made under an assumption that a later arrival breaks, and `HOT` = 4 only hides it by
+  waiting. The JVM writes code (its own compiler) and patches it from other threads
+  while it runs; a block made at the first arrival is more often made from code about
+  to change. Found, the fault is a block run after its code changed, or one translated
+  wrongly in a way the first arrival reaches (an instruction at the crash's address).
+- **What is changed from before**: the failure reproduced first on the Mac (`keytool`
+  alone, `--jit-hot=1`, many runs) to have a rate; then the crash's address read: what
+  is at `ld-musl` + 0x4694a, and which block ran it; then `--jit-check` beside it.
+- **Next move for each result**:
+  - The crash is in code the guest wrote (the JVM's) → how r64m sees writes to code
+    from other threads, and what it does with a block whose code changed
+  - The crash is in `ld-musl`'s own code (not written by the guest) → that block
+    translated with `--jit-check` at the first arrival; the instruction it gets wrong
+  - Not reproduced in thirty runs → Graviton (the host it failed on was the Mac's VM;
+    reproduce there), the rate written down as at most 1 in 10
+- **Cut-off**: the Mac, today; thirty runs for a rate.
+
+Found so far (2026-11-29, the Mac: OrbStack's arm64 VM, kernel 7.2.12-orbstack):
+
+- Reproduced at once: `keytool -genkeypair` with `--jit-hot=1` (main's build, three at
+  a time) failed three in three, then three in three again. The JVM's report: SIGSEGV,
+  at `ld-musl` + 0x4694a or + 0x46986, always on the thread "main", in Java.
+- What is there: musl's allocator (mallocng) checking its own records as it frees,
+  `hlt` (`a_crash`) on a record that is not right, and a fault reading one. The
+  pointer being freed (`RDI`) is, by the JVM's own account, an object of Java's heap
+  (`sun.security.provider.SHA2$SHA256`): `free` was reached with what no C code would
+  free.
+- What passes (`--jit-hot=1` all): `--jit-ordered` (seven in seven); blocks translated
+  `exact`, every record of the flags written, with no check (six in six); `--jit-check`
+  (four in four); `--jit-hot=2` and `3` (one each). What still fails: no joins
+  (`R64M_NOJOIN`, one in three), no table (two in three), no landings for returns (one
+  in three), refusing the processor's x86 order (`R64M_NO_X86_ORDER`, three in three).
+- The host gives x86's order here: `prctl(PR_SET_MEM_MODEL, TSO)` returns 0 in
+  OrbStack's VM. So on the Mac `must_order` stays false and every block is unordered
+  for the whole run; `--jit-ordered` changes the code of every block.
+- By address, `exact` for one range only: `libjvm`'s code (0 failed in 3), not
+  `ld-musl` (1 in 3), not `libjli` (1 in 3), not above `ld-musl` (1 in 3); below
+  `ld-musl` in all, 0 in 3.
+- 47,154 blocks of `libjvm` differ between `exact` and not (taken from one run's
+  log). Halving them, five runs a step: one block at the end (7fe6f1eb40), but with it
+  alone `exact` two of five failed. The halving was misled: at this rate (one run in
+  two, failures coming together in a batch of three run at once: three, then none) a
+  half that passes five in five is not shown to hold the fault.
+- The key is made of random numbers (the primes of RSA), so the code that runs, and
+  how long, is not the same in two runs; that is a likely part of the rate.
+- Made the same in every run: `/dev/urandom` and `/dev/random` given a fixed file
+  (8 MB, `-v`), the primes are the same each run, and `--jit-hot=1` failed six in six
+  (and three in three again). With the 47,057 differing blocks of that run all
+  `exact`, three in three passed.
+- Halving those, three runs a step: again one block at the end (7fe6fd6b27) that
+  fails alone `exact` (three in three), and on the way many halves that failed one
+  run in three, between failing and passing. Not one wrong translation: what makes it
+  pass is what makes the run slower (`exact`, ordered, `--jit-check`, a larger `HOT`,
+  the log written as blocks are made, half the blocks `exact`).
+- **Found**: with no block made from code the guest may write (`R64M_NO_GUARDED`, a
+  scratch build: such code left to the interpreter), `--jit-hot=1` passed six in six;
+  beside it three in three failed. That is the JVM's own code (its interpreter,
+  stubs, compiled methods), which it writes, patches and frees while other threads
+  run it.
+- The mechanism, as it stands: a thread that stores into guarded code drops its own
+  blocks of that page, and the others drop theirs only when they next come back to
+  the top of `Jit::run` (ADR 0019). A thread that stays in generated code, from block
+  to joined block, runs the old translation of code that has been rewritten, or freed
+  and used again for another method: on x86 the store is seen by every processor
+  at once, and the JVM frees code only after every thread has passed a handshake,
+  which here the old translation passes too. Made at the first arrival, far more of
+  the JVM's code is in blocks; at `HOT` = 4 most of it is run once or twice and stays
+  the interpreter's.
+- Not yet shown: that a thread ran a dropped page's block after another's store (a
+  count of such entries, or the address of the method `free` was reached from).
+- Ways to close it, for the owner (they change ADR 0019's point on other threads):
+  (a) the thread that stores sends the others a signal of r64m's own, whose handler
+  sets the bit that blocks of a cycle test (R039), so that they leave at once and
+  drop the page at the top of the loop: a list of threads and a host signal kept from
+  the guest; (b) the blocks of a cycle test, beside that bit, a count of stores into
+  guarded code that every thread shares: nothing kept from the guest, a load and a
+  comparison on every turn of every loop.
+
+### R085, the fix: blocks of a cycle look at the shared count of stores into code (2026-11-29)
+
+The owner chose (b) (「(b) カウンタを見る」).
+
+- **Hypothesis**: if every block that a cycle passes through (those that already
+  look for a signal, R037/R039) also compares the count of stores into guarded code
+  that the threads share with the count its thread last took account of, and leaves
+  for the interpreter where they differ, a thread leaves the old translation of
+  rewritten code at its next return, indirect jump or loop, and drops its guarded
+  blocks at the top of `Jit::run` as it does now. Then `keytool` passes with
+  `--jit-hot=1` (fixed random, where it fails every time), and the cost is a few
+  instructions where a block of a cycle begins.
+- **What is changed from before**: `Cpu` holds where the shared count is (a word
+  that is always 0 where there is one thread) and the count the thread has seen,
+  both set before generated code is entered; the look of a block of a cycle is the
+  test of the bit and then two loads, a load, a comparison and a branch.
+- **Next move for each result**:
+  - Passes (six in six, fixed random), all suites pass, cost under 2% on Graviton →
+    the PR
+  - Passes, cost more → the count read only by blocks made while there is more than
+    one thread
+  - Still fails → a store the count does not see (a `munmap` or `mprotect` of code by
+    another thread, which only the top of the loop sees now), looked at next
+- **Cut-off**: the Mac for the reproduction and the suites; Graviton once for the cost.
+
+Result of the fix as carded (2026-11-29, the Mac, `--jit-hot=1`, fixed random): **not
+a fix.** With the look also comparing the shared count of stores into guarded code,
+three in six failed; with that look kept in every block of writable code too, three
+in six again (the same as without it). Set aside (the patch is not committed). The
+crashes were the same: `free` in `ld-musl`, reached with a Java object (`int[]` now).
+
+- Found besides: `--jit-ordered` orders only the first thread's blocks (`Mode` does
+  not carry it to new threads), and on the Mac the host gives x86's order, so no
+  other thread's blocks are ordered either. Its passing (seven in seven) was of the
+  launcher thread's blocks only.
+- Ten runs each (`--jit-hot=1`, fixed random, three at a time; a scratch build of
+  `main` with switches):
+
+| what | failed |
+|---|---|
+| nothing changed | 4 of 10 |
+| no block of code the guest may write (`R64M_NO_GUARDED`) | 0 of 10 |
+| blocks of code the guest may write `exact` | 8 of 10 |
+| blocks of `libjvm` `exact` | 0 of 10 |
+
+- So it takes `libjvm`'s blocks made not `exact` and blocks of the JVM's own code
+  being there, together; it is not the JVM's code translated wrongly in its flags
+  (`exact`, it fails as before). The two passing lines are each at about 1 in 170 by
+  chance at the rate of four in ten.
+- Supposed and not so: that a store refused because its page holds blocks (the JVM
+  writing its code from `libjvm`) lands between flags left in the host's and what
+  reads them, and the interpreter, going on from the store, reads an old record. Two
+  tests now hold it (a comparison, a refused store, then `jne`, `sete`, `cmove`,
+  `adc`, `setb`): all pass on `main`. Kept as tests.
+- What `exact` changes besides the records: a block does not go on past a
+  conditional jump (R018), and a loop of one block does not go round in generated
+  code (R015). Either keeps a thread in `libjvm`'s generated code where `exact`
+  would come back to `Jit::run` (and its look at other threads' work) every round.
+  Not yet told apart.
+
+### R085, next: going on past a jump, or a loop of one block (2026-11-29)
+
+- **Hypothesis**: of what `exact` changes for `libjvm` besides the records, one is
+  needed for the fault: a block going on past a conditional jump (R018), or a loop of
+  one block going round in generated code (R015). Turned off for `libjvm` alone, that
+  one passes ten in ten as `exact` did, and the other fails as before.
+- **What is changed from before**: two switches in a scratch build, each turning one
+  of them off for blocks that begin in `libjvm` (the scan's reading kept to the same
+  rule); ten runs each, `--jit-hot=1`, fixed random.
+- **Next move for each result**:
+  - Going on past a jump → which block of `libjvm` (halving its blocks that go on,
+    ten runs a step), then what of going on is wrong there
+  - The loop of one block → what a thread misses while it goes round (the top of
+    `Jit::run`: the list of regions, other threads' stores, signals)
+  - Neither alone → both, or the records after all with them: all three put back one
+    at a time
+- **Cut-off**: the Mac, today.
+
+Result (2026-11-29, the Mac): going on past a jump turned off for `libjvm` passed ten
+in ten once (the loop of one block turned off: five of ten failed). Then:
+
+- Turned off for the blocks that went on in one run (35,279, by their starts): six of
+  ten failed; in the union of three runs (42,276): six of ten.
+- The switch by address range built again and run again: three of ten failed, beside
+  five of ten with nothing changed. The ten in ten did not come again.
+- **What this says of the method, not of r64m**: on the Mac the rate moves with what
+  else the host does (its antivirus, a video), and runs started together fail or pass
+  together. Ten in ten passing is not one chance in 170 here; it has now happened
+  once for a change that does not hold. Every "none of ten" above (no blocks of
+  writable code, `libjvm` `exact`, going on turned off) is weaker than it was taken
+  to be, and the two tests added stand on their own.
+- By the rule of the ledger, not run so again. The next card changes the conditions:
+  the quiet host (Graviton, where there is no x86 order from the host and blocks are
+  ordered once there is a second thread, which is itself something to learn from),
+  and the JVM's own switches to take parts of it away (`-Xint`, C1 only, one compiler
+  thread, the serial collector), each telling which part of the JVM the fault needs.
+
+### R085 on Graviton, with the JVM's own switches (2026-11-29)
+
+- **Hypothesis**: the fault is r64m's with any load; on Graviton (a quiet host; no x86
+  order from the processor, so every block is ordered once there is a second thread)
+  `--jit-hot=1` with fixed random fails at a steadier rate than on the Mac. The JVM's
+  switches each take a part of it away, and the parts the fault needs are the ones
+  whose removal makes it pass: its compilers (`-Xint`; C1 alone, `-XX:TieredStopAtLevel=1`;
+  C2 alone, `-XX:-TieredCompilation`) or its collector (`-XX:+UseSerialGC`).
+- **What is changed from before**: the host, and the JVM's switches; r64m is `main`'s.
+  Each condition ten runs, one at a time.
+- **Next move for each result**:
+  - Fails on Graviton, and one switch makes it pass → that part of the JVM is where to
+    look, by a scratch build that notes what r64m does to that part's code
+  - Does not fail on Graviton (none in ten) → the fault needs the Mac's x86 order
+    from the processor (blocks unordered with threads): what in r64m leans on order
+    being given (a block made before the second thread and kept, a store of r64m's
+    own not ordered) is the next card
+  - Fails, and no switch changes it → the compilers and the collector are not it:
+    the interpreter's code (the template interpreter, written at start) is left
+- **Cut-off**: the same start of the instance as R093; fifty runs at most.
+
+**Result (2026-11-29, Graviton c7g.large, `main`'s r64m, `--jit-hot=1`, fixed random,
+ten runs a condition, one at a time): it fails on Graviton too, and more steadily
+(eight in ten); it needs the JVM's compilers, and most of all the two together.**
+
+| the JVM | failed | ten runs took |
+|---|---|---|
+| as it is (tiered: C1 and C2) | 8 of 10 | 283 s |
+| `-Xint` (no compiler) | 0 of 10 | 1,523 s |
+| `-XX:TieredStopAtLevel=1` (C1 alone) | 0 of 10 | 461 s |
+| `-XX:-TieredCompilation` (C2 alone) | 2 of 10 | 307 s |
+| `-XX:+UseSerialGC` | 8 of 10 | 266 s |
+
+- Not the Mac's x86 order from the processor: Graviton gives none, every block is
+  ordered once there is a second thread, and it fails there more often than on the
+  Mac. The card's second line is ruled out.
+- Not the collector: with the serial one it fails as before.
+- The compilers: with none it does not fail in ten, nor with C1 alone; with C2 alone
+  twice in ten; with both eight. What the two together do that neither does alone:
+  methods compiled by C1 with counters, then again by C2, the first version made not
+  entrant and its code freed and used again; a loop moved from one version to the
+  other while it runs (on-stack replacement); deoptimization back from C2's code.
+  All of it is code rewritten or replaced while threads run it. (The runs that pass
+  are also the slower ones, `-Xint` five times: on the Mac that alone moved the rate.
+  On Graviton the rate was steady at eight in ten with nothing changed, twice.)
+- With the Mac's finding that it also takes `libjvm`'s blocks made not `exact` (weaker
+  than first taken, see above): the fault is where `libjvm`'s own code, as r64m
+  translates it, works on compiled code that is changing. Next, on Graviton, where
+  the rate holds: the JVM's own log of what it does to its code (`-Xlog:jit+compilation`,
+  `-Xlog:deoptimization`, `-XX:+PrintCompilation`) beside the crash, to name the last
+  thing it did to the method that fails; and `-XX:-UseOnStackReplacement` and
+  `-XX:-BackgroundCompilation` as two more switches.
+- The instance's time is in R093's (the same start).
+
 ## R093: r64m beside QEMU's user mode and the host's own code, on Graviton (2026-11-29)
 
 The owner: the README's ratios to QEMU are R030's and R067's, from the Mac and from
@@ -7641,6 +7879,430 @@ R097, the last two (2026-11-29):
 Five faults of r64m's from eight images, none of them in the translation of
 instructions: all in what the program is told about itself and its memory. None of
 the three that write their own code failed as the JVM does (R085).
+
+## R098: R085 again on today's `main`, with the JVM's own account (2026-11-29)
+
+R085 stands at: `keytool` under `--jit-hot=1` fails eight runs in ten on Graviton; not
+with no compiler or with C1 alone; twice in ten with C2 alone. Since then `main` has
+changed what a program is told of itself (`/proc/self/maps`, the auxiliary vector,
+R097), which the JVM reads; on the Mac one run in six still failed after that.
+
+- **Hypothesis**: the rate on Graviton is what it was (the changes of R097 are not
+  it), and the failing runs share what the JVM last did to its code: the crash is in
+  or just after a method that was compiled again by C2, or made not entrant, or
+  entered by on-stack replacement. Turning off the one that is shared makes it pass.
+- **What is changed from before**: `main` as it is now; each run keeps the JVM's own
+  record (`-XX:+PrintCompilation`, and its report when it ends badly, whose list of
+  libraries is the guest's since R097); three more switches, six runs each:
+  `-XX:-UseOnStackReplacement`, `-XX:-BackgroundCompilation`,
+  `-XX:TieredStopAtLevel=3` (C1 with its counters, no C2).
+- **Next move for each result**:
+  - One switch makes it pass (none in six where the base fails most) → that
+    mechanism's code in the JVM is what r64m gets wrong: a Java program that does only
+    that (a loop that is replaced on the stack; a method compiled twice) as the
+    reproduction
+  - The reports name the same method or stub each time → that code's bytes taken from
+    the report and run by r64m alone, `--jit-check`
+  - The rate is none in ten on today's `main` → R097 was it: said, and `--jit-hot=1`
+    becomes a case
+  - Nothing shared → the reports are kept and read against one another; no more runs
+- **Cut-off**: ten runs of the base (five minutes), six of each switch (three minutes
+  each); the instance stopped at once after.
+
+**Result (2026-11-29; Graviton for the rates, the Mac for the traces): what goes wrong
+is found, down to one decision inside the JVM; the instruction of r64m's that makes
+it go wrong is not yet.**
+
+Graviton (today's `main`, `--jit-hot=1`, fixed random):
+
+| the JVM | failed |
+|---|---|
+| as it is | 6 of 10 |
+| `-XX:-UseOnStackReplacement` | 0 of 6 |
+| `-XX:-BackgroundCompilation` | 0 of 6 |
+| `-XX:TieredStopAtLevel=3` (C1 alone, with its counters) | 0 of 6 |
+
+- R097's changes are not it: the rate is what it was.
+- Every one of the six reports: the last things the JVM did were a deoptimization,
+  then, 15 to 20 ms before the end, a method of C2's compiled for a running loop
+  (`%`: on-stack replacement), `BigInteger::implMultiplyToLen`, put in place; `R10`
+  holds `SharedRuntime::OSR_migration_end`'s address (that method's entry calls it,
+  to free the buffer its loop's variables came in).
+- Not these (the Mac, ten runs each with one range of `libjvm` made `exact`): the
+  deoptimization's functions (five of ten failed), `OSR_migration_begin` and `_end`
+  (six of ten).
+- C2's entry for the loop, its bytes taken from the JVM's own print of the method
+  (`-XX:CompileCommand=print`): run by r64m alone, by the interpreter, the JIT and the
+  checked JIT, unordered and ordered, it is right. A test holds it.
+
+Then seen directly (the Mac; a scratch build that writes what is in the registers as
+`OSR_migration_end` is entered, and the addresses of the blocks arrived at before,
+with no joins and no table so that every arrival is seen):
+
+- Of 158 entries to `OSR_migration_end` in six runs, six had `RDI` and `RSI` both an
+  object of Java's heap: the buffer's register was wrong before the entry ran (the
+  entry only copies `RSI` to `RDI`).
+- Those entries have no `OSR_migration_begin` before them. What came before, each
+  time: the interpreter's adapter for calling a compiled method (`i2c`), with the
+  call's first argument in `RSI`; then the *verified entry point* of the method
+  compiled for the loop, which in such a method is `call os::breakpoint` and nothing
+  else (it is never to be called); `os::breakpoint` does nothing and returns; the
+  code runs on into the loop's entry below it, takes `RSI` for the buffer, passes the
+  entry's barrier (the JVM writes the guard in the method's own code and runs CPUID)
+  and calls `OSR_migration_end` with the argument: `free` of an object.
+- So: **the JVM called a method compiled for a running loop as if it were the
+  method's ordinary code.** `Method::_from_compiled_entry` pointed at it. The JVM
+  puts a compiled method in one of two places as it is made (`ciEnv::register_method`,
+  by the compiler's thread: the method's own code if it was compiled from its
+  beginning, the class's list of loop versions if not): under r64m that decision, or
+  what it rests on, comes out wrong some of the time.
+- It fits what was seen and not understood before: `libjvm` `exact` passes (the
+  decision is `libjvm`'s code); no blocks of the JVM's own code passes, and
+  `--jit-hot=1` fails most, because then the pages of the code cache hold blocks and
+  are closed to writing, and the compiler's thread, putting a method in place, has
+  its stores refused and goes on by the interpreter in the middle of a block; no
+  background compilation and no replacement on the stack pass because the one makes
+  the thread that runs the code the one that writes it and the other makes no such
+  methods; the shared count looked at by blocks (the first fix tried) could not help,
+  nothing being stale.
+- Not found: which block of `libjvm`, left by a refused store, goes on wrongly, and
+  by what (the two tests of a refused store between flags and what reads them pass:
+  the pattern is another). Next: the same trail kept for the compiler's thread through
+  `ciEnv::register_method` (which of `Method::set_code` and
+  `InstanceKlass::add_osr_nmethod` it reaches, for which kind of method, and where the
+  last store was refused before); then that block's bytes as a test.
+- The instance ran 20:02 to 20:25, 23 minutes (today 3 h 17 min in all).
+
+## R099: `/proc/self/auxv` the guest's (2026-11-30)
+
+R097 left it: a program that reads its auxiliary vector from `/proc` was given the
+host kernel's, the one r64m itself was started with (arm64's keys, r64m's addresses),
+while the vector on its stack is the one `elf::first_stack` made.
+
+- **Hypothesis**: the file is to be the same words as the vector on the stack, as
+  the kernel's is (it gives the copy it kept at `execve`). A case that reads the file
+  and asks glibc's `getauxval` for each key in it (glibc reads the stack's) finds
+  them all the same but `AT_HWCAP`, as hal does; before the change it finds them
+  all different, and no `AT_EXECFN` to read.
+- **What is changed from before**: `open` gives a file of memory for
+  `/proc/{self,thread-self,PID}/auxv` and `/proc/PID/task/TID/auxv`, as R097 did for
+  `maps`; the words are read off the first stack once it is made and kept with the
+  process.
+- **Next move for each result**:
+  - As hal by the three ways → the case in `python.txt`, a pull request
+  - The case passes before the change too → it does not tell the two apart: another
+    case
+  - Differs in a key → that key's value as r64m gives it on the stack is looked at
+    against hal's (a fault of the stack, not the file)
+- **Cut-off**: today.
+
+**Result (2026-11-30, the Mac for r64m, hal for what the real machine prints): as
+hal, by the three ways.**
+
+- hal (`python@sha256:e48f…`, the image of the suite): the file is pairs ended by a
+  zero pair, each key once; every value is what `getauxval` gives but `AT_HWCAP`'s
+  (key 16: glibc answers that one from its own word); `AT_EXECFN` is
+  `/usr/local/bin/python3`, the page 4096, the clock 100, `AT_SECURE` 0, the platform
+  `x86_64`; `/proc/PID/task/TID/auxv` is the same bytes.
+- r64m with the change: the same four lines, by the interpreter, the JIT and the
+  checked JIT. The Python suite, 84 by the three ways, passes.
+- r64m before the change (`main`'s sources, the same case): fails by all three. So
+  the case tells the two apart.
+- Everything (`cargo xtask ci` on the Mac): 419 pass, none fail; the six ignored are
+  the guest's own `signals` and `unused`, by the three ways each (not looked into
+  here whether they are ignored on `main` on this host too; they are no part of this
+  change).
+- Not compared, and said in the case's comment: which keys there are. hal's kernel
+  gives 22 and a zero pair (also `AT_HWCAP2`, `AT_SYSINFO_EHDR`, `AT_MINSIGSTKSZ`,
+  `AT_RSEQ_FEATURE_SIZE`, `AT_RSEQ_ALIGN`); r64m's stack has 17 and so has its file.
+  The file is true to the stack; the stack is still short of the real kernel's, as
+  R097 left it.
+- A static program's vector is the six entries it always was (the traces have the
+  stack pointer in every line), and its file is those six.
+
+## R100: R085, the decision itself: `register_method`'s comparison, two stores into the code cache, and its jump (2026-11-30)
+
+R098 ended at one decision of the JVM's (`ciEnv::register_method`: the method's own
+code or the class's list of loop versions) that comes out wrong under `--jit-hot=1`.
+Read in `libjvm` (Temurin 21, the suite's image) before anything was run, the
+decision is these four instructions, at `libjvm` + 0x5d81fb:
+
+```
+83 7d b0 ff            cmp  dword [rbp - 0x50], -1    ; entry_bci == InvocationEntryBci?
+41 88 46 68            mov  [r14 + 0x68], al          ; into the new nmethod: the code cache
+41 89 8e 3c 01 00 00   mov  [r14 + 0x13c], ecx        ; again
+0f 84 58 03 00 00      je   +0x358                    ; taken: Method::set_code
+```
+
+A comparison, two stores into the code cache, then the jump that reads the
+comparison. With `--jit-hot=1` the code cache's pages hold blocks (the Java threads')
+and are closed; the compiler's thread holds none of them, so its store goes the way
+of "data beside code" (`run`: the page opened for the one instruction), not the way
+of a store into the thread's own blocks. R085's three tests of a refused store
+between flags and their reader are of the other way: registers compared, one store,
+into the block's own page.
+
+- **Hypothesis**: these bytes, run by blocks with the two stores refused the
+  "beside" way, take the jump wrongly (the flags of the comparison are lost or the
+  earlier flags are read), for one of `entry_bci` = -1 or not; by the interpreter
+  they do not.
+- **What is changed from before**: the JVM's own bytes (from 0x5d81d4, sixteen
+  instructions), not a pattern like them; a comparison of memory with an immediate;
+  two stores; the stores to a page that holds no block of this thread's but shares
+  the host's page with one (the Mac's 16 KB pages; on a 4 KB host the same way is
+  reached only by another thread's blocks); run twice by the same `Jit`, so that the
+  second run finds the blocks the first left, among them one that begins between the
+  stores.
+- **Next move for each result**:
+  - Wrong in the test → the smallest of these bytes that is still wrong, the fault
+    in `run` or the translator found and fixed, the test kept; then `keytool`,
+    `--jit-hot=1`, on the Mac and (said first, with its cost) Graviton
+  - Right in the test, every way → the bytes are not enough: the same with a second
+    thread that closes the page between the two stores (a block made from it), as a
+    Java thread does; if that is right too, the scratch build that follows the
+    compiler's thread through `register_method` in `keytool` itself (which of
+    `set_code` and `add_osr_nmethod` it reaches for which `entry_bci`, and where
+    stores were refused)
+- **Cut-off**: the tests today; any run of `keytool` ten minutes.
+
+**Result (2026-11-30, the Mac): found, and fixed. The comparison's record was not
+written, and the interpreter, going on from a refused store, read the one before
+it.**
+
+1. The bytes as first tried (from 0x5d81d4, then from the block's own beginning at
+   0x5d81cb; the stores into the block's own page and beside it; unordered and
+   ordered; on the Mac and in an arm64 Linux container, there with the method's page
+   marked as another thread's code): right every way. The hypothesis as written was
+   not enough.
+2. So `keytool` itself, by a scratch build (not kept) that wrote, for every thread
+   inside `ciEnv::register_method`, each arrival at a block of that function, each
+   refused store, and the arrivals at `Method::set_code`,
+   `InstanceKlass::add_osr_nmethod` and `os::breakpoint`; no joins and no table, so
+   that every arrival is seen. The first run failed, and held it: of 354
+   registrations one was of a method compiled for a loop (`entry_bci` 135) that
+   reached `set_code`, and its method is the one whose entry `os::breakpoint` was
+   later called from.
+
+   ```
+   REG bci=135
+   at 5d81cb                                   the block: test r14, r14; je; ... cmp; mov
+   refused beside at jvm+5d81ff   ZF=1         the first store refused; ZF is already 1
+   at 5d8203, at 5d820a, at 5d8568             the jump taken
+   SET_CODE nm=7fd92acf90
+   ```
+
+   In that run the store at 0x5d81ff was refused in 13 registrations, and after
+   every one ZF was 1 and the jump was taken: rightly for the twelve with
+   `entry_bci` -1, wrongly for the one without. Not a matter of chance once the
+   store is refused: the flags the interpreter had were not the comparison's.
+3. What the test lacked: in the JVM the flags are written again on both ways after
+   the jump before anything reads them. The test ended in `syscall` on both ways,
+   which keeps them alive, as R085's three tests do. With a `cmp eax, eax` put on
+   both ways the test fails at once, in its first case, on the Mac.
+4. The fault (`translate.rs`, `Scan::dead`): an instruction's record of the flags
+   is not written when the flags are dead after it, and they count as dead when
+   the only reader is a jump of the same block that the host's flags answer. The
+   reading went on past a `mov` to memory as past any instruction that leaves the
+   flags alone. But a store the host refuses leaves the block there, and the
+   interpreter runs what follows: it answers the jump from the record, which is the
+   one before the comparison's (here the `or` that gathers the flags' byte: zero,
+   so "equal"). R054 found the same for a long `REP MOVSB` and it was fixed for that
+   instruction alone.
+5. The fix: past an instruction that reads or writes memory (not LEA) the host's
+   flags are no longer taken to answer a later jump, so the record is written. A
+   load is in it as well: it leaves a block only by a fault of the guest's own, and
+   the handler is then given the flags.
+6. With the fix, the same scratch build, twelve runs of `keytool`, `--jit-hot=1`:
+   twelve pass. In them 327 registrations for a loop, 14 of which had the store at
+   the decision refused: all 14 reached `add_osr_nmethod`. `os::breakpoint` was
+   never called. (Before: one such registration in one run, and it went wrong.)
+7. The test (`the_jvms_decision_where_a_compiled_method_is_put`) is the JVM's own
+   bytes with the flags dead after the jump; it fails without the fix and passes
+   with it.
+
+8. The tree's own build (no scratch), `keytool`, `--jit-hot=1`, fixed random, twelve
+   runs each, three at a time, one after the other on the same Mac: without the fix
+   3 of 12 fail; with it 0 of 12. (The rate alone would not say it, R085: point 6
+   does.)
+9. Everything, with the fix (the Mac): 134 unit tests, 116 traces, 39 primitives;
+   every container suite by the interpreter, the JIT and the checked JIT: none
+   fails.
+10. The cost (`cargo xtask bench --against` the tree without the fix): `compile`
+    2.675 s against 2.640 (the median of 8; they spread 3% and 7%), `hello` 0.133
+    against 0.135 (of 10; 11% and 10%). Within what one build differs from itself
+    by: kept for loads and stores both.
+
+Against what R085 and R098 saw. Explained: `libjvm` `exact` passes (with it every
+record is written); `--jit-hot=1` fails most and the default seldom (the code
+cache's pages are closed sooner and more often); no replacement on the stack passes
+(no method for a loop is registered, and for an ordinary one the wrong record said
+"equal", which is right); the Mac's rate moved with its load (whether another
+thread had a block in that page at that moment). Guessed, not looked into: why C1
+alone passed six in six though C1 too compiles for loops (perhaps such a method of
+C1's can be entered as an ordinary one), and why no background compilation passed
+six in six (the storing thread then holds the blocks itself, which is the other
+way of a refused store and has the same fault in the test).
+
+Not done:
+- Graviton (8 in 10 failed there): not run with the fix. The instance is stopped
+  and is the owner's to start.
+- A `push` or a `call` (a store to the stack) and an instruction that leaves a
+  block for the interpreter for another reason than memory are as before. A store
+  to the stack is refused only if the stack shares a host page with translated
+  code; not seen, not ruled out.
+- `keytool` under `--jit-hot=1` is not made a case of the Java suite here.
+
+**The cost of the fix, before it is measured (R100, the same day).** The fix found
+(below) makes more comparisons write their record: every one with an instruction
+that touches memory between it and its jump. Measured by `cargo xtask bench
+--against` the same tree without the fix, `compile` and `hello`.
+
+- Within what two runs of one build differ by → kept as it is (loads and stores)
+- Slower than that → narrowed to stores (the refusal is r64m's own doing, every
+  time; a load leaves a block only by a fault of the guest's), measured again, and
+  the loads written down as owed
+- Cut-off: the two works, their own rounds.
+
+## R101: the instruction table, with what there is moved into it (2026-11-30)
+
+The first step of [0022](adr/0022-every-instruction-of-ivy-bridge.md): before any
+instruction is added, SSE and SSE2 as the interpreter has them move out of one
+`match` of 360 lines (the prefix looked at inside each arm) into a table keyed by
+(map, mandatory prefix, opcode), a row for each instruction that exists, each with
+the function that does it. The functions take their first source and their vector's
+length from the decoded form, and write their result through one place that knows
+what happens to the bits above the vector, so that the VEX forms are rows to add
+and not functions to write again. The VEX prefix itself is not read yet: it comes
+with its cases from hal.
+
+- **Hypothesis**: nothing a program can see changes. The traces of the real CPU
+  (the cases `x_` and `cx_`) are the same byte for byte, and so is every other
+  suite. Since only nine traces use SSE, that alone would not say it: the old
+  `match` is kept beside the table for the length of this experiment and both are
+  run on the same random state for every (prefix, opcode) with a register and with
+  a memory operand; they leave the same registers, flags, memory and stop.
+- **What is changed from before**: `src/cpu/sse.rs` only. Not the JIT, whose
+  translator reads instructions for itself.
+- **Next move for each result**:
+  - The same everywhere → the old `match` is deleted, the pull request
+  - They differ where the old one ran a form that is no instruction (a prefix
+    that selects nothing, which the old code let through for a few opcodes) → the
+    table is right to have no row; listed in the result, each to get its case from
+    hal when the faults are taken there
+  - They differ in an instruction that exists → the table's function is wrong:
+    fixed, run again
+  - The interpreter slower by more than a run differs from itself (a primitive of
+    floats by the interpreter alone, before and after) → the lookup looked at
+    before anything else is built on it
+- **Cut-off**: today.
+
+**Result (2026-11-30, the Mac): nothing a program can see changed, but for four
+forms that are no instructions; the interpreter is not slower.**
+
+- The table (`src/cpu/sse.rs`, `MAP_0F`): 175 rows, each an instruction that exists
+  behind 0Fh with its prefix, its name, what follows the opcode, and its function.
+  The functions read their first source through `first` (the register VEX will
+  name, or the destination), their vector lane by lane, and write through `put`,
+  the one place that will know what becomes of the bits above the vector.
+- The table against the `match`, both in one build, on the same random state
+  (registers, XMM with the floats that break things among them, MXCSR's rounding,
+  flags, a page of data): 188,800 runs, every prefix with every opcode the file
+  takes, 400 each, half with a register and half with memory at any alignment,
+  REX's W, R and B at random. The same registers, flags, XMM, MXCSR, x87 image,
+  memory and stop in all of them, but for the four forms below.
+- That the comparison can see a difference: three faults put into the table's
+  functions by hand, one at a time (a bit of MOVHPS's word, CVTSD2SS's upper half,
+  the register a shift by a constant writes), were each found (800, 373 and 237
+  runs differed). Taken out again.
+- **What the `match` ran and the table has no row for**: MOVAPS's opcodes behind
+  F3h and F2h (`F3 0F 28`, `F2 0F 28`, `F3 0F 29`, `F2 0F 29`). The old code moved
+  the register as MOVAPS does; they are no instructions. They now end as an
+  instruction not written. What hal does with them (an invalid opcode, by the
+  manual) is to be taken there with the faults (0022, point 4): not taken yet.
+- Left as the `match` had them, known not to be the real CPU's and owed the same
+  way: MOVLPD and MOVHPD with a register operand (run as MOVHLPS and MOVLHPS are;
+  by the manual no instruction); group 15 behind any prefix.
+- One reading changed and can be seen only by a fault: UNPCKHPS and UNPCKLPS (and
+  the PD ones) with a memory operand now read all sixteen bytes, where the `match`
+  read the eight it used. The real CPU reads sixteen.
+- The message for an instruction not written names the bytes read so far, and a
+  form with no row is now refused before its ModRM is read: one byte fewer in the
+  message than before.
+- The old `match` and the comparison are deleted. Kept: a test that every row is
+  found by its prefix and opcode and that a form with no row finds none.
+- `cargo xtask test`: 130 unit tests, 116 traces (the nine with SSE among them),
+  39 primitives pass.
+- Every container suite by the interpreter, the JIT and the checked JIT (the
+  checked JIT holds each block to the interpreter, so the table is what the JIT's
+  own SSE is compared with): 402 pass, none fails.
+- The interpreter's speed (the Mac, `--interpret`, twenty runs of a primitive,
+  four rounds, the `match` and the table in turn): `p_dbl_arith` 9.2 to 9.5 s by
+  the `match`, 8.2 to 8.4 by the table; `p_float` 9.4 to 10.0 against 8.5 to 8.9;
+  `p_dbl_conv` 13.6 to 14.0 against 13.1 to 13.8; `p_dbl_cmp` 13.9 to 14.2 against
+  13.3 to 13.6. Not slower; why it is faster was not looked into.
+- Not in this step, as the card says: the VEX prefix is not read; there are no
+  YMM registers (`lane` and `put` have one lane and say so); the conversions that
+  halve or double a vector's length (0F 5A, 0F E6) are written for one lane and
+  are to be gone over with their VEX forms.
+
+**Why the table is faster (R101, asked by the owner the same day).** A card of its
+own, since the first result only said that it is.
+
+- **Hypotheses**: (a) the `match` was one function of 360 lines that the compiler
+  put into `exec` whole, so that every instruction of the interpreter, SSE or not,
+  paid for a larger frame: then an integer primitive is faster too, and `exec`'s
+  frame is smaller in the new binary. (b) Only the SSE instructions are cheaper
+  (the lookup and a small function against the prefix worked out, a closure and a
+  long chain of comparisons): then an integer primitive is the same and the gain
+  grows with the share of SSE instructions. (c) Neither: an accident of how the
+  code is laid out, which a change elsewhere would undo.
+- **What is changed from before**: counted, not timed (the host's count of
+  instructions retired and of cycles for a whole run, which the machine's load does
+  not move as it moves seconds); an integer primitive beside the float ones; the
+  two binaries' code for `exec` and for the SSE functions read.
+- **Next move for each result**:
+  - (a) → said; and whether the x87's and the other large arms are in `exec` the
+    same way is looked at, as a gain to take on purpose
+  - (b) → said; nothing more
+  - (c), or the counts do not explain the seconds → said as not explained
+- **Cut-off**: today.
+
+**Result: (b). Each SSE instruction costs the interpreter 25 to 30 fewer host
+instructions; nothing else changed.**
+
+Counted by the host (`/usr/bin/time -l`: instructions retired and cycles of a whole
+run, `--interpret`, the Mac, while other work ran on it):
+
+| primitive | the `match` | the table | |
+|---|---|---|---|
+| `p_loop` (no SSE) | 4.457 G instructions, 0.689 G cycles | 4.456 G, 0.688 G | the same |
+| `p_bytes` (no SSE) | 10.330 G, 1.718 G | 10.326 G, 1.661 G | the same instructions |
+| `p_dbl_arith` | 8.157 G, 1.475 G | 7.812 G, 1.291 G | 4.2% fewer instructions, 12% fewer cycles |
+| `p_float` | 8.563 G, 1.477 G | 8.209 G, 1.342 G | 4.1%, 9% |
+| `p_dbl_conv` | 12.424 G, 2.246 G | 11.935 G, 2.028 G | 3.9%, 10% |
+| `p_dbl_cmp` | 12.318 G, 2.177 G | 11.710 G, 2.087 G | 4.9%, 4% |
+
+- Not (a): the integer primitives run the same number of host instructions, and
+  `exec` is 54,836 bytes in both binaries. The `match` was never inside `exec`.
+- (b), by a count: a scratch build (not kept) that counts the instructions handed to
+  `sse`: 19.97 million of `p_dbl_conv`'s 33.8 million, 19.78 million of
+  `p_dbl_cmp`'s 37.5 million. The instructions saved, divided by them: 24.5 and
+  30.7 for each SSE instruction.
+- Where they went, read in the two binaries. The `match` was one function of 8,760
+  bytes. Every call of it, whatever the instruction: saved fourteen registers and
+  took a frame of 640 bytes; worked out, before looking at the opcode, the values
+  every arm might ask of the prefix (the tests `no(...)` was given, and whether a
+  byte follows); went down comparisons to its arm; and read its operand through
+  `xq`, `xs` or `xboth`, which were calls. The table's way: two loads find the
+  row, and the function it names saves and works out only what that instruction
+  uses. How the 25 to 30 divide among these four was not measured.
+- The cycles fell more than the instructions (9 to 12% in three of the four); not
+  explained here. Fewer branches that are hard to foretell is a guess.
+- Seen on the way, not looked into: by the interpreter a guest instruction costs
+  about 300 host instructions (`p_loop`: 4.46 G for 15.0 million steps, the whole
+  run with its start). The x87's function is 3,400 bytes and the string
+  instructions' 3,880, each one function as `sse` was; whether they pay the same
+  way was not looked at.
 
 ## R102: the oracle in Rust (2026-11-30)
 

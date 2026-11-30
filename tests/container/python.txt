@@ -105,3 +105,16 @@ through a queue 2000 3499000 turns 1200 left at the barrier 0
 $$ python3 -c 'import ctypes; l = ctypes.CDLL(None, use_errno=True); b = ctypes.create_string_buffer(16); print(l.prctl(15, b"r64m-name", 0, 0, 0), open("/proc/self/comm").read().strip(), l.prctl(16, b, 0, 0, 0), b.value.decode(), l.prctl(4, 1, 0, 0, 0), l.prctl(3, 0, 0, 0, 0))'
 0 r64m-name 0 r64m-name 0 1
 ? 0
+# The auxiliary vector in /proc (R099: it was the host kernel's): pairs of words
+# ended by a zero pair, each key once; the same values glibc read off the stack at the
+# start (getauxval: all but AT_HWCAP, which glibc answers from its own word for it);
+# the file's name, the page size, the clock, the platform; the same by the thread's
+# own path. What the real machine printed (hal, 2026-11-30). (Which keys there are is
+# not compared: r64m gives no AT_HWCAP2, AT_SYSINFO_EHDR, AT_MINSIGSTKSZ nor the two
+# of rseq, which hal's kernel gives.)
+$$ python3 -c 'import ctypes, struct, os; d = open("/proc/self/auxv", "rb").read(); p = [struct.unpack_from("<QQ", d, i) for i in range(0, len(d), 16)]; a = dict(p); g = ctypes.CDLL(None).getauxval; g.restype = ctypes.c_ulong; g.argtypes = [ctypes.c_ulong]; print(len(d) % 16, p[-1], len(a) == len(p)); print(sorted(k for k, v in p if k and g(k) != v)); print(ctypes.string_at(a[31]).decode(), a[6], a[17], a[23], ctypes.string_at(a[15]).decode(), a[11] == os.getuid(), a[7] > 0, a[9] > 0); print(open("/proc/%d/task/%d/auxv" % (os.getpid(), os.getpid()), "rb").read() == d)'
+0 (0, 0) True
+[16]
+/usr/local/bin/python3 4096 100 0 x86_64 True True True
+True
+? 0

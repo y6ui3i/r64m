@@ -71,6 +71,10 @@ pub struct Proc {
     /// The System V segments attached (`shmat`): where, and how long each is.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     segments: std::collections::BTreeMap<u64, u64>,
+    /// The auxiliary vector the program was started with, as the kernel keeps it
+    /// for `/proc/self/auxv`: the stack's own words may be written over.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    auxv: Vec<u8>,
 }
 
 /// How a thread or the process ends.
@@ -118,7 +122,7 @@ impl Sys {
     pub fn new(out: Output, brk: u64) -> Sys {
         // A gap under the interpreter, as much as a stack: nothing of the two meets.
         let mmap_top = INTERP_AT - (256 << 20);
-        let proc = Proc { brk, brk_start: brk, mmap_top, actions: [[0; 4]; 65], named: BTreeSet::new(), segments: Default::default() };
+        let proc = Proc { brk, brk_start: brk, mmap_top, actions: [[0; 4]; 65], named: BTreeSet::new(), segments: Default::default(), auxv: Vec::new() };
         #[allow(unused_mut)]
         let mut s = Sys {
             out,
@@ -155,6 +159,11 @@ impl Sys {
             thread: self.thread,
             changed: None,
         }
+    }
+
+    /// The auxiliary vector the program was started with (see [`Proc::auxv`]).
+    pub fn set_auxv(&self, bytes: Vec<u8>) {
+        self.proc().auxv = bytes;
     }
 
     /// The process's part, held until what comes back is dropped.
