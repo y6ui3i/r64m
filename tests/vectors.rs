@@ -88,6 +88,7 @@ fn main() {
     let rows = generator::rows(&String::from_utf8_lossy(&listed.stdout));
     assert!(!rows.is_empty(), "r64m --rows listed nothing");
     let mut trials = Vec::new();
+    let others = generator::others(&rows);
     for row in rows {
         let name = row.case();
         let by_hand = BY_HAND.iter().find(|(n, _)| *n == name);
@@ -100,8 +101,11 @@ fn main() {
         trials.push(Trial::test(label, move || case(&row)).with_ignored_flag(by_hand.is_some() || waits.is_some()));
     }
     // And the cases that are not made from rows.
-    for other in generator::others() {
-        trials.push(Trial::test(format!("{} {}", other.name, other.what), move || held(other.name, other.what, other.program)));
+    for other in others {
+        // The cases that end instructions in signals (R119) are for where r64m gives
+        // the guest signals, which is Linux.
+        let signals = other.name.starts_with("v_refused") && cfg!(not(target_os = "linux"));
+        trials.push(Trial::test(format!("{} {}", other.name, other.what), move || held(other.name, other.what, other.program)).with_ignored_flag(signals));
     }
     libtest_mimic::run(&args, trials).exit();
 }

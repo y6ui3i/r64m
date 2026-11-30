@@ -103,6 +103,16 @@ pub fn fx_take(c: &mut Cpu, image: &[u8; 416]) -> bool {
 }
 
 impl Cpu {
+    /// Floating point's state as a new program has it: the x87, MXCSR, the vector
+    /// registers, and nothing of it in use.
+    pub fn floats_as_new(&mut self) {
+        self.x87 = x87::X87::new();
+        self.mxcsr = 0x1f80;
+        self.xmm = [0; 32];
+        self.ymm = [0; 32];
+        self.in_use = 0;
+    }
+
     /// As Linux starts a program: every register zero, interrupts on.
     pub fn new(rip: u64, rsp: u64) -> Cpu {
         let mut reg = [0; 16];
@@ -544,6 +554,10 @@ struct Run<'a> {
     /// (`held`: where, and what), and the registers and flags as they were are kept
     /// for running it again if not (ADR 0019).
     lock: bool,
+    /// What the address of a whole vector in memory is to be a multiple of, less
+    /// one: 15 or 31 for an instruction that asks it, 0 for one that does not
+    /// (`sse.rs`, R119).
+    align: u64,
     held: Cell<(u64, u64)>,
     kept: Option<([u64; 16], u64)>,
 }
@@ -573,6 +587,7 @@ pub fn step(c: &mut Cpu, m: &mut Mem) -> R<Step> {
             off: 0,
                 ea: 0,
             lock: false,
+            align: 0,
             held: Cell::new((u64::MAX, 0)),
             kept: None,
         };
@@ -1654,7 +1669,8 @@ impl Run<'_> {
                             // operand's size from the host's own source; CF says there
                             // is one, and the other five flags are cleared. With
                             // another field there is no instruction on an Ivy Bridge.
-                            if self.reg & 7 != 6 {
+                            // Nor behind F3h or F2h (hal, R119).
+                            if self.reg & 7 != 6 || self.rep != 0 {
                                 return Err(Stop::Undefined);
                             }
                             let random = host_random();
@@ -1662,8 +1678,13 @@ impl Run<'_> {
                             self.c.rflags = self.c.rflags & !ARITH | CF;
                             return Ok((self.ip, Step::Next));
                         }
+                        // With memory and another field: no instruction (hal, R119,
+                        // for /0 and /2 to /5). /6 and /7 are VMX's, and hal, where
+                        // KVM has VMX switched on, refuses them with a general
+                        // protection fault; r64m is a processor without VMX, where
+                        // they are no instructions either.
                         if self.reg & 7 != 1 {
-                            return Err(self.not_written());
+                            return Err(Stop::Undefined);
                         }
                         if osz == 64 {
                             // Sixteen bytes, at a multiple of sixteen or it is a
