@@ -8484,3 +8484,29 @@ first written.**
 - Not done: CPUID does not say SSSE3 (0022: raised once, at the end), so no
   program that asks uses these yet, and no image has run them. The JIT has none
   of them: a block ends there.
+
+## R105: SSE4.1 (2026-11-30)
+
+The 47 instructions of SSE4.1 with XMM registers. Behind `66 0F 38`: PBLENDVB,
+BLENDVPS, BLENDVPD (the mask is XMM0), PTEST, the twelve PMOVSX and PMOVZX, PMULDQ,
+PCMPEQQ, MOVNTDQA, PACKUSDW, the eight PMIN and PMAX that SSE2 has not, PMULLD,
+PHMINPOSUW. Behind `66 0F 3A`, each with a byte: ROUNDPS, ROUNDPD, ROUNDSS, ROUNDSD,
+BLENDPS, BLENDPD, PBLENDW, PEXTRB, PEXTRW, PEXTRD and PEXTRQ, EXTRACTPS, PINSRB,
+INSERTPS, PINSRD and PINSRQ, DPPS, DPPD, MPSADBW.
+
+- **Hypothesis**: written from the manual, most are hal's at once, as SSSE3's
+  were. Where not, the likeliest are the ones with floats: the rounds (a number
+  that is not one, the sign of a zero), and the dot products (which of two
+  not-numbers comes out of products added in a fixed order).
+- **What is changed from before**: 47 rows; three new forms of operands for the
+  generator (a source of 16 bits; a load from memory only; a third operand that is
+  XMM0). MXCSR as the kernel starts it, as in R103: ROUND's use of MXCSR's
+  rounding (the byte's bit 2) is then round to nearest only, and its bit 3 (no
+  precision flag) shows nowhere, the status bits not being in a line. Both are
+  owed with MXCSR's own step.
+- **Next move for each result**:
+  - A row is hal's → its trace kept
+  - A row differs → put right from hal's lines, the mistake written down
+  - A row cannot be put right without MXCSR's work → named in the test as
+    waiting, with what for
+- **Cut-off**: today.
