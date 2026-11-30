@@ -9452,3 +9452,47 @@ SSSE3's forms without a prefix, and EMMS.
 - Not done: no block holds an MMX instruction (they end the block, as every
   instruction outside the JIT's list does). CPUID said MMX before and says it
   still.
+
+## R119: what the CPU refuses: alignment, encodings, and the signals they are (2026-11-30)
+
+ADR 0022's point 4 has faults as the third kind of evidence. Until now a case
+could not end in a signal: the oracle killed the program at the first one. And
+r64m checks nothing of an aligned operand's address (the head of `sse.rs` says
+so), and what it does with an encoding the table has no row for is its own end
+("not written"), which is right only where the CPU does run those bytes.
+
+- **How it is seen**: the oracle hands a signal on to the program it steps
+  instead of ending it. A case sets a handler for SIGSEGV, SIGILL, SIGBUS and
+  SIGFPE that reads the signal's number, code and address and the instruction's
+  address into registers, and jumps to where the probe said to go on (it does
+  not return). A trace's lines then say for each probe whether the CPU ran it
+  or refused it and how, and the line at the handler's first instruction says
+  what the kernel made of the registers (RSP too: where the frame is).
+- **The probes**, from the table's rows where they can be:
+  - each row's memory operand at an address that is not a multiple of 16, by the
+    legacy form and by each VEX form;
+  - each row with the other kind of ModRM than it has (a register where it is of
+    memory only, memory where it is of registers only);
+  - each row behind VEX with the length it has not, with a register in vvvv it
+    does not name, with W set; a row without a VEX form behind VEX; VEX after
+    66h, F2h, F3h, LOCK and REX; LOCK before a legacy row;
+  - each opcode of the table with each prefix it has no row for;
+  - by hand: the fields of `0F C7` with a register, WRFSBASE of what is not an
+    address, VMASKMOVPS across the end of what is mapped with the elements there
+    masked and not.
+- **Hypothesis**: r64m's lines are hal's. Where they are not it is one of: an
+  alignment check that is missing (expected for every aligned row: none is
+  there), a refusal r64m does not make or makes where the CPU does not, an
+  instruction the CPU runs that has no row, or the handler's entry (the frame's
+  place, what the kernel resets).
+- **What is changed from before**: the oracle (a signal is passed on); cases that
+  fault; in r64m whatever the lines say is wrong.
+- **Next move for each result**: a difference of the kinds above → r64m put right
+  from hal's lines, the probe kept. A difference at the handler's entry that
+  r64m cannot have as the machine does (the frame's size, if it is the
+  machine's and not a rule) → said, and that register kept out of the probe by
+  the handler setting it before anything is compared (not by loosening the
+  test). The CPU runs bytes whose meaning cannot be told from the lines →
+  written down as not known, the probe taken out, r64m left ending with its own
+  words there.
+- **Cut-off**: today and tomorrow.
