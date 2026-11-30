@@ -82,6 +82,12 @@ pub struct Cpu {
     /// lower 128 are the XMM register). Last in the layout: generated code knows
     /// nothing of them.
     pub ymm: [u64; 32],
+    /// Which parts of the state have been touched since they were last made new, as
+    /// the CPU keeps it and XSAVE says it (XSTATE_BV): bit 0 the x87, bit 1 the XMM
+    /// registers and MXCSR, bit 2 the upper halves. What sets and clears each is as
+    /// an Ivy Bridge does it, found on the real machine (R114): see `cpu/sse.rs`,
+    /// `Run::xsave`.
+    pub in_use: u8,
 }
 
 /// Floating point's state as FXSAVE lays it out (its first 416 bytes), and the state
@@ -119,6 +125,7 @@ impl Cpu {
             rep_whole: false,
             kick: 0,
             ymm: [0; 32],
+            in_use: 0,
         }
     }
 }
@@ -1314,7 +1321,8 @@ impl Run<'_> {
                 self.sr(RDX, osz, if sign { !0 } else { 0 });
             }
             // FWAIT: there is never an exception waiting.
-            0x9b => {}
+            // FWAIT: an instruction of the x87's, which marks it as in use.
+            0x9b => self.c.in_use |= 1,
             0x9c => self.push(self.c.rflags & 0xfc_ffff, self.ssz())?,
             0x9d => {
                 // A program may not change IF or IOPL.
@@ -1409,7 +1417,10 @@ impl Run<'_> {
                 let d = self.fs8()?;
                 next = Some(self.ip.wrapping_add(d));
             }
-            0xd8..=0xdf => self.x87(op)?,
+            0xd8..=0xdf => {
+                self.c.in_use |= 1;
+                self.x87(op)?
+            }
             // HLT is the kernel's: for a program, a general protection fault (musl's
             // `abort` ends with one when the signal did not end the process).
             0xf4 => return Err(Stop::Protection),
@@ -1463,6 +1474,20 @@ impl Run<'_> {
                     0x38 | 0x3a => {
                         let op3 = self.fb()? as u8;
                         self.sse_behind(op2, op3)?
+                    }
+                    0x01 => {
+                        // XGETBV (0F 01 D0): the register that says which parts of the
+                        // state the system keeps, and there is only the first: the
+                        // x87, SSE and AVX, as on the real machine. Another number
+                        // in ECX is a general protection fault.
+                        if self.fb()? != 0xd0 {
+                            return Err(self.not_written());
+                        }
+                        if self.c.reg[RCX] as u32 != 0 {
+                            return Err(Stop::Protection);
+                        }
+                        self.c.reg[RAX] = 7;
+                        self.c.reg[RDX] = 0;
                     }
                     0x05 => {
                         self.c.reg[RCX] = self.ip;

@@ -9014,3 +9014,191 @@ XSAVE, XSAVEOPT and XRSTOR; the upper halves in a signal's frame; and what R103 
 R112 owe (MXCSR's rounding in arithmetic and its six status bits, with more
 not-numbers in the float rows' cases; the faults, and traces that end in one;
 MMX's own instructions).
+
+## R114: XGETBV, XSAVE, XSAVEOPT, XRSTOR (2026-11-30)
+
+A program that uses AVX asks first whether the system keeps the upper halves:
+CPUID's OSXSAVE bit, then XGETBV for XCR0's bits 1 and 2. And a library that keeps
+the registers across a call it does not know (glibc's dynamic linker at every first
+call of a function) does it by XSAVE where there is one. None of the four is
+written.
+
+- **What is not in the manual's words alone**, and is asked of hal before
+  anything is written: which components XSAVE says are in use (XSTATE_BV) for a
+  program that has just started, after one XMM register is written, after a YMM
+  register's upper half is, after VZEROUPPER, after an XMM register is zeroed
+  again, after the x87 is used and after FNINIT; which bytes of the area a save
+  of some components leaves alone; whether MXCSR is saved with the upper halves
+  alone asked for; what XRSTOR does to a component asked for whose bit in the
+  area is clear.
+- **What is built first**: a case not made from a row (`v_xsave`) that does each
+  of those and reads the area back, a word at a time, into a register; its trace
+  from hal read before r64m's instructions are written.
+- **Hypothesis**: the area is the manual's (FXSAVE's 512 bytes, a header of 64
+  with XSTATE_BV first, the upper halves at 576), XCR0 is 7, and "in use" is the
+  CPU's own tracking, which for the upper halves is "not all zero" and for the
+  rest is to be seen.
+- **Next move for each result**:
+  - What hal does is a rule that can be said (a component is in use if ...) →
+    r64m does that, the case holds it
+  - What hal does cannot be told from the state alone (it depends on what the
+    kernel or the CPU did before, out of the program's sight) → said; r64m does
+    the nearest rule that a program cannot tell from hal's by what it may rely
+    on, and the lines that differ are taken out of the case, each named
+- **Not here**: XSAVEOPT's leaving out what has not changed since an XRSTOR
+  (allowed, not required, and seen only by a program that changes the area
+  between); the x87's last instruction and operand addresses, which r64m does not
+  keep (as FXSAVE's are not).
+- **Cut-off**: today.
+
+**Result (2026-11-30, hal and the Mac): "in use" is not what the state is but what
+was done to it; the rule was found on hal by fifty saves, and r64m's four
+instructions are hal's on every line of them.**
+
+- The case, `v_xsave`: 50 saves and 36 restores, each save read back by thirteen
+  words. Taken on hal three times as it grew (the first to see, the next two to
+  ask what the first could not tell).
+- **As the manual says, and as hal does**: XCR0 is 7. XSAVE writes every part asked
+  for, in use or not; of the header its first word alone, and of that the asked-for
+  bits alone; MXCSR and its mask if SSE or the upper halves are asked for; nothing
+  past byte 832. XRSTOR loads a part whose bit is set and makes new one whose bit
+  is clear. XSAVEOPT leaves a part that is not in use unwritten.
+- **What "in use" is on an Ivy Bridge**, which the manual leaves to the CPU. It is
+  kept as marks, not worked out from the registers:
+  - a new program has none;
+  - the x87's is set by any instruction of the x87 (FNINIT, FNOP and FWAIT too),
+    by FXRSTOR, by XRSTOR with its bit; FNINIT does not clear it;
+  - SSE's is set by any instruction of SSE and its successors, legacy or behind
+    VEX, whatever it does: PXOR of a register with itself in a new state, COMISS
+    (registers read alone), MOVD to a general register, a store to memory,
+    LDMXCSR of the value there already, STMXCSR; by FXRSTOR and XRSTOR. Not by
+    FXSAVE, XSAVE, SFENCE;
+  - the upper halves' is set by an instruction run with a vector of 256 bits,
+    reading alone too (VTESTPS, a store); not by one of 128 bits behind VEX, nor
+    by a scalar with the length's bit set;
+  - VZEROUPPER clears the upper halves' mark, VZEROALL that and SSE's; XRSTOR
+    sets or clears each part asked for as the area's bit says, so that the
+    values of a new program loaded with the bit set are "in use", and a
+    register written and zeroed again is too;
+  - while the upper halves are in use, SSE is said to be.
+- r64m does the same: `Cpu::in_use`, marked where the table's row is run, where an
+  x87 instruction is, and on the way out of generated code that used the XMM
+  registers (a test: `a_block_that_runs_sse_marks_it_as_in_use`). The case is
+  hal's on every line; the test `vectors` is 285 of 285.
+- Five faults put in by hand were each found by the case: SSE not said with the
+  upper halves; XSAVEOPT writing what is not in use; VZEROUPPER not clearing;
+  MXCSR not written with the upper halves alone; a vector of 128 bits behind VEX
+  marking the upper halves.
+- Not asked of hal, and taken as said: the rows of general registers alone (CRC32,
+  MOVNTI) are taken not to mark SSE; the two readings that leave the rule open
+  (whether a block that only reads marks, as the interpreter's row does) agree,
+  the way out marking whenever the registers were loaded.
+- Not done, as the card says: XSAVEOPT's leaving out what has not changed; the
+  x87's last addresses. And: an area not at a multiple of 64 bytes, a header with
+  other bits, XGETBV of another register are general protection faults by the
+  manual, written so, with no case (they end in a signal). XSAVEC, XSAVES and
+  XGETBV with ECX 1 are not an Ivy Bridge's.
+- Everything (`cargo xtask ci`, the Mac): 714 pass, 0 fail.
+
+**What R114 left unasked, asked of hal (the owner: 「未確認を実機で確認しよう」).** A
+card of its own.
+
+- **Hypotheses**: (a) CRC32 and MOVNTI, rows of general registers alone, do not
+  mark SSE as in use. (b) By the manual these are general protection faults
+  (signal 11): XSAVE, XSAVEOPT and XRSTOR of an area not at a multiple of 64
+  bytes; XRSTOR of a header that names a part there is not, that has anything in
+  its second word, or in the bytes after; XRSTOR of an MXCSR with a bit that does
+  not exist, when SSE or the upper halves are asked for (and not when the x87
+  alone is); XGETBV with ECX 1 or 2. And XSAVE with a register operand is no
+  instruction (signal 4). XSAVE asking for parts there are not is no fault. (c)
+  XSAVEOPT on hal leaves out a part that has not changed since it was restored
+  from the same area: memory written over in between stays as written over.
+- **What is changed from before**: probes added to `v_xsave` for (a) and (c);
+  for (b) programs of one such instruction each, made by hand, run on hal by the
+  oracle and by r64m: where each stops and how.
+- **Next move for each result**:
+  - (a) as taken → said; not → the two rows mark
+  - (b) hal's signal and line are r64m's → said; not → r64m put right
+  - (c) hal leaves out → r64m is to keep what the CPU keeps for it (which area
+    was last restored from, and whether each part has changed since) and do the
+    same, or the lines are taken out of the case and said; hal writes → nothing
+    to do
+- **Cut-off**: today.
+
+**Result (2026-11-30, hal): (a) as taken; (b) the manual's but for two things, both
+put right in r64m; (c) hal does leave out, and r64m is left writing, said why.**
+
+- **(a)** CRC32 and MOVNTI in a state made new, then a save: nothing in use after
+  either. The two rows do not mark, as they were taken not to. Both are now lines
+  of `v_xsave`.
+- **(b)** 162 programs of one such instruction, each run on hal by the oracle and
+  by r64m: 60 end in signal 11, 12 in signal 4, 90 run to their end. Where each
+  stops and how is the same for all 162, after two things were put right:
+  - **The header.** hal looks at its first 24 bytes: a bit of the first word that
+    names no part, anything in the second word, anything in the eight bytes after,
+    each a general protection fault (every byte from 512 to 535 tried with its
+    lowest and its highest bit). Bytes 536 to 575 are not looked at: a bit set in
+    any of them and XRSTOR runs. r64m had refused all of 520 to 575.
+  - **Group 15 with a register operand.** /0 to /4 (where FXSAVE, FXRSTOR,
+    LDMXCSR, STMXCSR and XSAVE are with memory) are no instructions; /5, /6 and /7
+    run (the three fences). r64m had said "not written" for the five.
+  - As the manual and as r64m had it: an area of XSAVE, XSAVEOPT or XRSTOR not at
+    a multiple of 64 bytes; MXCSR with a bit that does not exist, when SSE or the
+    upper halves are asked for, the area's bit set or not (and no fault when the
+    x87 alone is asked for); a bit for a part there is not, though that part is
+    not asked for; XGETBV with ECX 1 or 2: signal 11. XSAVE behind VEX: signal 4.
+    XSAVE asking for every part there could be: no fault.
+- **(c)** Every part put in use, saved to an area, restored from it, three words
+  of the area written over with a mark (the first x87 register, XMM0, the upper
+  half of YMM0), then XSAVEOPT to the same area, on hal:
+
+  | between the restore and XSAVEOPT | x87's word | XMM0's | the upper half's |
+  |---|---|---|---|
+  | nothing | the mark | the mark | the mark |
+  | FNOP | written | the mark | the mark |
+  | COMISS | the mark | written | the mark |
+  | VUCOMISS, 128 bits, read alone | the mark | written | written |
+  | VUCOMISS with the length's bit | the mark | written | written |
+  | VPXOR of 128 bits | the mark | written | written |
+  | VTESTPS of 256 bits | the mark | written | written |
+  | nothing, and XSAVEOPT to another area | written | written | written |
+
+  So an Ivy Bridge keeps, apart from "in use", which area was last restored from
+  and which parts have been touched since: an x87 instruction touches the x87's,
+  an instruction of SSE's SSE's, and any instruction behind VEX both SSE's and
+  the upper halves' (more than marks them "in use": there 256 bits were needed).
+- **Why r64m does not do the same**: what the CPU keeps for this is lost whenever
+  the kernel restores another task's state on that processor, so the same program
+  on the same machine sees XSAVEOPT write, or not, by what else ran: it was the
+  same on two runs under the oracle and need not be on a third. A program can
+  rely on neither. r64m always writes, which is what the machine does after any
+  such switch, and never leaves in memory what a program wrote there itself. The
+  seven lines of the table that depend on it are not in the case; the last one,
+  which does not, is.
+- **Mistakes on the way, Claude's**: the first program for (c) restored from an
+  area whose header still held the bytes it was filled with (a save writes three
+  bits of it), and hal refused it, by the very rule (b) had just found; the case
+  now clears a header before a restore. And the first comparison of the 162
+  showed seven that differed, which was the shell's doing (standard output sent
+  both to the pipe and to nowhere, mixed with the message); taken again into
+  files, none differs.
+- The test `vectors`: 285 of 285 with the case as it now is (the trace taken four
+  times on hal as the case grew).
+
+**How QEMU has (c), read for reference (the owner: 「(C)はQEMUがどうしているか調べて」;
+not an oracle: 0012).** QEMU's `target/i386/tcg/fpu_helper.c` as it is on its
+master branch, read on 2026-11-30, in its own words where short and otherwise
+retold; not run.
+
+- XSAVEOPT there leaves out a part that is not in use and nothing else: there is
+  nothing in the file that remembers the area last restored from or whether a
+  part has changed since. So QEMU, like r64m, always writes a part that is in
+  use.
+- "In use" there is not kept: one function answers that every part is (but one
+  bit of MPX's), its comment saying that this is less work than to work it out.
+  So in QEMU XSAVEOPT writes all that XSAVE writes, and XSTATE_BV has every bit
+  asked for. r64m keeps the marks as hal's CPU does (above).
+- XRSTOR there refuses a header whose second word or whose next eight bytes are
+  not zero, or whose first word names a part XCR0 has not, and looks at no byte
+  after: the 24 bytes hal looks at. And it loads MXCSR whether the area's bit is
+  set or not, as r64m does.

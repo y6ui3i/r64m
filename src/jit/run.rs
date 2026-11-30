@@ -2299,6 +2299,21 @@ mod tests {
     }
 
     #[test]
+    fn a_block_that_runs_sse_marks_it_as_in_use() {
+        // movaps xmm0, xmm1; syscall: an instruction of SSE's marks SSE's part of the
+        // state as in use, by a block as by the interpreter (R114). And one of
+        // general registers alone (mov eax, ebx; syscall) does not.
+        for (code, marked) in [(&[0x0f, 0x28, 0xc1, 0x0f, 0x05][..], 2), (&[0x89, 0xd8, 0x0f, 0x05][..], 0)] {
+            let mut m = guest(code, &[]);
+            let mut jit = Jit::new(false, 1).unwrap();
+            let mut c = Cpu::new(CODE, DATA + 4096);
+            assert!(matches!(jit.run(&mut c, &mut m), Event::Syscall));
+            assert!(jit.stats.entered >= 1, "no block was run");
+            assert_eq!(c.in_use, marked, "{code:02x?}");
+        }
+    }
+
+    #[test]
     fn a_dead_flag_made_live_by_a_store_to_the_code_after_is_recorded_again() {
         // first: add eax, ebx; jmp second      (the add's flags die at `second`'s add)
         // second: add edx, 1; ... the program then writes `second`'s first instruction
