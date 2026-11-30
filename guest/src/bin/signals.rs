@@ -43,6 +43,35 @@ extern "C" fn on_other(_: i32, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
     GOT.store((at >= other && at < other + 65536) as i64, SeqCst);
 }
 
+/// What the frame holds of the state past FXSAVE's (R115): the context's flags; from
+/// byte 464 of the floating-point area the kernel's mark, the whole size, the parts
+/// there are and the XSAVE area's size; the header's first word; YMM0's upper half
+/// as the interrupted code had it; and the mark after the area.
+static FRAME: [AtomicI64; 8] = [const { AtomicI64::new(0) }; 8];
+
+/// Notes those, spoils every vector register, and writes another upper half for
+/// YMM1 into the frame.
+extern "C" fn upper(_: i32, _: *mut libc::siginfo_t, context: *mut libc::c_void) {
+    unsafe {
+        // The context: its flags first; after the link, the other stack's three
+        // words and the 23 registers, where floating point's area is.
+        let flags = (context as *const u64).read();
+        let area = (context as *const *mut u8).add(28).read();
+        let word = |at: usize| (area.add(at) as *const u64).read_unaligned() as i64;
+        let half = |at: usize| (area.add(at) as *const u32).read_unaligned() as i64;
+        FRAME[0].store(flags as i64, SeqCst);
+        FRAME[1].store(half(464), SeqCst);
+        FRAME[2].store(half(468), SeqCst);
+        FRAME[3].store(word(472), SeqCst);
+        FRAME[4].store(half(480), SeqCst);
+        FRAME[5].store(word(512), SeqCst);
+        FRAME[6].store(word(576), SeqCst);
+        FRAME[7].store(half(half(480) as usize), SeqCst);
+        asm!("vzeroall", out("xmm0") _, out("xmm1") _);
+        (area.add(576 + 16) as *mut u64).write_unaligned(0x1111_2222_3333_4444);
+    }
+}
+
 fn mark(what: i64) {
     ORDER[N.fetch_add(1, SeqCst).min(3)].store(what, SeqCst);
 }
@@ -197,4 +226,34 @@ fn main() {
     let mut status = 0;
     unsafe { libc::waitpid(child, &mut status, 0) };
     println!("9 once only: the child ended by signal {}", if libc::WIFSIGNALED(status) { libc::WTERMSIG(status) } else { 0 });
+
+    // 10. The upper halves of the YMM registers across a handler (R115): two
+    //     registers filled, the signal sent by the system call itself so that
+    //     nothing of the compiler's comes between, and the two read again.
+    set(libc::SIGUSR1, upper, 0);
+    let filled: [u64; 8] = [0x0101, 0x0202, 0x0303, 0x0404, 0x0505, 0x0606, 0x0707, 0x0808];
+    let mut after = [0u64; 8];
+    unsafe {
+        asm!(
+            "vmovdqu ymm0, [{filled}]",
+            "vmovdqu ymm1, [{filled} + 32]",
+            "mov eax, 39", // getpid
+            "syscall",
+            "mov edi, eax",
+            "mov esi, 10", // SIGUSR1
+            "mov eax, 62", // kill
+            "syscall",
+            "vmovdqu [{after}], ymm0",
+            "vmovdqu [{after} + 32], ymm1",
+            "vzeroupper",
+            filled = in(reg) filled.as_ptr(),
+            after = in(reg) after.as_mut_ptr(),
+            out("rax") _, out("rcx") _, out("r11") _, out("rdi") _, out("rsi") _, out("xmm0") _, out("xmm1") _,
+        );
+    }
+    let frame: Vec<i64> = FRAME.iter().map(|w| w.load(SeqCst)).collect();
+    println!(
+        "10 upper halves: the context's flags {:#x}; in the frame {:#x}, {} bytes, parts {:#x}, {} bytes, in use {:#x}, YMM0's {:#x}, then {:#x}; after the handler {:x?}",
+        frame[0], frame[1], frame[2], frame[3], frame[4], frame[5], frame[6], frame[7], after
+    );
 }
