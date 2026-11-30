@@ -488,6 +488,8 @@ pub(super) enum Ops {
     VWw,
     /// The same, with XMM0 a third operand that is not written in the instruction.
     VW0,
+    /// The same behind VEX, with a fourth register named in the byte's high half.
+    VW4,
     /// An XMM register; 128 bits of memory, never a register.
     VM,
     /// An XMM register; 64 bits of memory, never a register.
@@ -563,6 +565,12 @@ impl Row {
         self.enc |= forms;
         self
     }
+
+    /// The same row with VEX forms and no legacy one: an instruction of AVX's own.
+    const fn only(mut self, forms: u8) -> Row {
+        self.enc = forms;
+        self
+    }
 }
 
 const fn row(pp: u8, op: u8, name: &'static str, ops: Ops, run: Do) -> Row {
@@ -580,6 +588,9 @@ const fn own(pp: u8, op: u8, name: &'static str, run: Do) -> Row {
 /// The map behind 0Fh.
 #[rustfmt::skip]
 pub(super) static MAP_0F: &[Row] = &[
+    // AVX's own (R112): VZEROUPPER is the form of 128 bits, VZEROALL of 256. (Without
+    // VEX this opcode is EMMS, of MMX registers.)
+    own(0, 0x77, "vzeroupper, vzeroall", |r, f| r.vzero(f)).only(X | Y),
     // SSE3 (R106).
     row(2, 0x12, "movsldup", Ops::VW, |r, f| r.movdup(f)).vex(X | Y), row(3, 0x12, "movddup", Ops::VWd, |r, f| r.movdup(f)).vex(X | Y),
     row(2, 0x16, "movshdup", Ops::VW, |r, f| r.movdup(f)).vex(X | Y),
@@ -744,6 +755,17 @@ pub(super) static MAP_0F38: &[Row] = &[
     // SSE4.2's sum of bytes (R107). (Without F2h these two opcodes are MOVBE, which
     // an Ivy Bridge has not.)
     row(3, 0xf0, "crc32 of a byte", Ops::GE, |r, f| r.crc32(f)), row(3, 0xf1, "crc32", Ops::GE, |r, f| r.crc32(f)),
+    // AVX's own (R112).
+    row(1, 0x0c, "vpermilps by a register", Ops::VW, |r, f| r.permil(f)).only(X | Y | N),
+    row(1, 0x0d, "vpermilpd by a register", Ops::VW, |r, f| r.permil(f)).only(X | Y | N),
+    row(1, 0x0e, "vtestps", Ops::VW, |r, f| r.vtest(f)).only(X | Y), row(1, 0x0f, "vtestpd", Ops::VW, |r, f| r.vtest(f)).only(X | Y),
+    row(1, 0x18, "vbroadcastss", Ops::VM, |r, f| r.broadcast(f)).only(X | Y),
+    row(1, 0x19, "vbroadcastsd", Ops::VM, |r, f| r.broadcast(f)).only(Y),
+    row(1, 0x1a, "vbroadcastf128", Ops::VM, |r, f| r.broadcast(f)).only(Y),
+    row(1, 0x2c, "vmaskmovps from memory", Ops::VM, |r, f| r.vmaskmov(f)).only(X | Y | N),
+    row(1, 0x2d, "vmaskmovpd from memory", Ops::VM, |r, f| r.vmaskmov(f)).only(X | Y | N),
+    row(1, 0x2e, "vmaskmovps to memory", Ops::MV, |r, f| r.vmaskmov(f)).only(X | Y | N),
+    row(1, 0x2f, "vmaskmovpd to memory", Ops::MV, |r, f| r.vmaskmov(f)).only(X | Y | N),
     // AES-NI (R109).
     row(1, 0xdb, "aesimc", Ops::VW, |r, f| r.aes(f)).vex(X), row(1, 0xdc, "aesenc", Ops::VW, |r, f| r.aes(f)).vex(X | N),
     row(1, 0xdd, "aesenclast", Ops::VW, |r, f| r.aes(f)).vex(X | N), row(1, 0xde, "aesdec", Ops::VW, |r, f| r.aes(f)).vex(X | N),
@@ -767,6 +789,15 @@ pub(super) static MAP_0F3A: &[Row] = &[
     byte(1, 0x22, "pinsrd, pinsrq", Ops::VE, |r, f| r.pinsr(f)).vex(X | N),
     byte(1, 0x40, "dpps", Ops::VW, |r, f| r.dot(f)).vex(X | Y | N), byte(1, 0x41, "dppd", Ops::VW, |r, f| r.dot(f)).vex(X | N),
     byte(1, 0x42, "mpsadbw", Ops::VW, |r, f| r.mpsadbw(f)).vex(X | N),
+    // AVX's own (R112).
+    byte(1, 0x04, "vpermilps by a byte", Ops::VW, |r, f| r.permil(f)).only(X | Y),
+    byte(1, 0x05, "vpermilpd by a byte", Ops::VW, |r, f| r.permil(f)).only(X | Y),
+    byte(1, 0x06, "vperm2f128", Ops::VW, |r, f| r.perm2f128(f)).only(Y | N),
+    byte(1, 0x18, "vinsertf128", Ops::VW, |r, f| r.insertf128(f)).only(Y | N),
+    byte(1, 0x19, "vextractf128", Ops::WV, |r, f| r.extractf128(f)).only(Y),
+    byte(1, 0x4a, "vblendvps", Ops::VW4, |r, f| r.blendv4(f)).only(X | Y | N),
+    byte(1, 0x4b, "vblendvpd", Ops::VW4, |r, f| r.blendv4(f)).only(X | Y | N),
+    byte(1, 0x4c, "vpblendvb", Ops::VW4, |r, f| r.blendv4(f)).only(X | N),
     // PCLMULQDQ and AES-NI's last (R109).
     byte(1, 0x44, "pclmulqdq", Ops::VW, |r, f| r.pclmulqdq(f)).vex(X | N), byte(1, 0xdf, "aeskeygenassist", Ops::VW, |r, f| r.aeskeygenassist(f)).vex(X),
     // SSE4.2's comparisons of strings (R107).
@@ -911,11 +942,12 @@ impl Run<'_> {
             (false, enc) if enc & X != 0 => 1,
             (true, enc) if enc & Y != 0 => 2,
             (true, enc) if enc & X != 0 && enc & LIG != 0 => 1,
-            // A length the row has not: no instruction. (Seen on hal for the four
+            // A length the row has not, the longer or the shorter: no instruction.
+            // (Seen on hal for VBROADCASTSD of 128 bits, R112, and for the four
             // conversions of a scalar to a general register, which the manual says
             // do not look at the length: an Ivy Bridge refuses them with L set,
             // R111. For the other rows it is the manual's word.)
-            (true, enc) if enc & X != 0 => return Err(Stop::Undefined),
+            (_, enc) if enc & (X | Y) != 0 => return Err(Stop::Undefined),
             _ => return Err(self.not_written()),
         };
         match row.after {
@@ -1958,6 +1990,177 @@ impl Run<'_> {
             let a = self.first(f, self.reg, k);
             let product = super::aes::carryless(a[(byte & 1) as usize], b[k][(byte >> 4 & 1) as usize]);
             v[k] = [product as u64, (product >> 64) as u64];
+        }
+        self.put(f, self.reg, v);
+        Ok(())
+    }
+
+    // ---- AVX's own (R112) --------------------------------------------------------------
+
+    /// VZEROUPPER: every register's upper half zeroed. VZEROALL (the form of 256
+    /// bits): every register.
+    fn vzero(&mut self, f: &Form) -> R<()> {
+        self.c.ymm = [0; 32];
+        if f.lanes == 2 {
+            self.c.xmm = [0; 32];
+        }
+        Ok(())
+    }
+
+    /// VPERMILPS and VPERMILPD: each element of the result is the one of the same
+    /// lane of the source that two bits (for singles) or one (for doubles) name. By a
+    /// register (0F 38 0C, 0D): the bits are in the second source's element at that
+    /// place, its low two, or for doubles its bit 1; the source is the first. By a
+    /// byte (0F 3A 04, 05): the source is the second operand; a single's two bits
+    /// are the byte's for that place in every lane, a double's one bit goes on from
+    /// lane to lane.
+    fn permil(&mut self, f: &Form) -> R<()> {
+        let b = self.whole_second(f)?;
+        let mut v = [[0; 2]; 2];
+        match f.op {
+            0x0c | 0x0d => {
+                for k in 0..f.lanes {
+                    let a = self.first(f, self.reg, k);
+                    v[k] = if f.op == 0x0c {
+                        let (from, by) = (elements(a, 32), elements(b[k], 32));
+                        lane_from(&by.iter().map(|c| from[(c & 3) as usize]).collect::<Vec<_>>(), 32)
+                    } else {
+                        [a[(b[k][0] >> 1 & 1) as usize], a[(b[k][1] >> 1 & 1) as usize]]
+                    };
+                }
+            }
+            _ => {
+                let byte = self.fb()?;
+                for k in 0..f.lanes {
+                    v[k] = if f.op == 0x04 { pick4(b[k], b[k], byte) } else { [b[k][(byte >> (2 * k) & 1) as usize], b[k][(byte >> (2 * k + 1) & 1) as usize]] };
+                }
+            }
+        }
+        self.put(f, self.reg, v);
+        Ok(())
+    }
+
+    /// VTESTPS and VTESTPD: as PTEST, of the elements' sign bits alone.
+    fn vtest(&mut self, f: &Form) -> R<()> {
+        let signs = if f.op == 0x0e { 0x8000_0000_8000_0000 } else { 0x8000_0000_0000_0000u64 };
+        let (mut common, mut lacking) = (0, 0);
+        for k in 0..f.lanes {
+            let (a, b) = (self.lane(self.reg, k), self.second(k)?);
+            common |= (a[0] & b[0] | a[1] & b[1]) & signs;
+            lacking |= (!a[0] & b[0] | !a[1] & b[1]) & signs;
+        }
+        self.c.rflags &= !ARITH;
+        if common == 0 {
+            self.c.rflags |= ZF;
+        }
+        if lacking == 0 {
+            self.c.rflags |= CF;
+        }
+        Ok(())
+    }
+
+    /// VBROADCASTSS, VBROADCASTSD, VBROADCASTF128: a single, a double or 128 bits of
+    /// memory in every place of the result. (From a register is AVX2's.)
+    fn broadcast(&mut self, f: &Form) -> R<()> {
+        if self.md == 3 {
+            return Err(Stop::Undefined);
+        }
+        let lane = match f.op {
+            0x18 => {
+                let single = self.rd(self.ea, 32)?;
+                [single | single << 32; 2]
+            }
+            0x19 => [self.rd(self.ea, 64)?; 2],
+            _ => self.second(0)?,
+        };
+        self.put(f, self.reg, [lane; 2]);
+        Ok(())
+    }
+
+    /// VMASKMOVPS and VMASKMOVPD: the elements whose sign bit is set in the first
+    /// source are moved, from memory (the others zero) or to it (the others left).
+    /// Memory under an element that is not moved is not touched.
+    fn vmaskmov(&mut self, f: &Form) -> R<()> {
+        if self.md == 3 {
+            return Err(Stop::Undefined);
+        }
+        let w = if f.op & 1 == 0 { 32u32 } else { 64 };
+        let count = (128 / w) as usize;
+        let mut v = [[0; 2]; 2];
+        for k in 0..f.lanes {
+            let mask = elements(self.first(f, self.reg, k), w);
+            let from = elements(self.lane(self.reg, k), w);
+            let mut read = vec![0i64; count];
+            for i in 0..count {
+                if mask[i] >= 0 {
+                    continue;
+                }
+                let at = self.ea.wrapping_add((16 * k + i * (w as usize / 8)) as u64);
+                if f.op < 0x2e {
+                    read[i] = self.rd(at, w)? as i64;
+                } else {
+                    self.wr(at, w, from[i] as u64)?;
+                }
+            }
+            v[k] = lane_from(&read, w);
+        }
+        if f.op < 0x2e {
+            self.put(f, self.reg, v);
+        }
+        Ok(())
+    }
+
+    /// VPERM2F128: each half of the result is one of the four halves of the two
+    /// sources (two bits of the byte name it), or zero (the bit above them).
+    fn perm2f128(&mut self, f: &Form) -> R<()> {
+        let b = self.whole_second(f)?;
+        let byte = self.fb()?;
+        let halves = [self.first(f, self.reg, 0), self.first(f, self.reg, 1), b[0], b[1]];
+        let half = |by: u64| if by & 8 != 0 { [0; 2] } else { halves[(by & 3) as usize] };
+        self.put(f, self.reg, [half(byte), half(byte >> 4)]);
+        Ok(())
+    }
+
+    /// VINSERTF128: the first source with one half (the byte's bit 0) made the 128
+    /// bits of the second.
+    fn insertf128(&mut self, f: &Form) -> R<()> {
+        let half = self.second(0)?;
+        let byte = self.fb()?;
+        let mut v = [self.first(f, self.reg, 0), self.first(f, self.reg, 1)];
+        v[(byte & 1) as usize] = half;
+        self.put(f, self.reg, v);
+        Ok(())
+    }
+
+    /// VEXTRACTF128: one half of the register (the byte's bit 0) to an XMM register
+    /// or 128 bits of memory.
+    fn extractf128(&mut self, f: &Form) -> R<()> {
+        let byte = self.fb()?;
+        let half = self.lane(self.reg, (byte & 1) as usize);
+        if self.md == 3 {
+            self.put128(f, self.rm, half);
+            return Ok(());
+        }
+        self.wr(self.ea, 64, half[0])?;
+        self.wr(self.ea.wrapping_add(8), 64, half[1])
+    }
+
+    /// VBLENDVPS, VBLENDVPD, VPBLENDVB: each element of the result is the second
+    /// source's where the element of the register named in the byte's high half
+    /// has its top bit set, else the first source's.
+    fn blendv4(&mut self, f: &Form) -> R<()> {
+        let w = match f.op {
+            0x4a => 32,
+            0x4b => 64,
+            _ => 8,
+        };
+        let b = self.whole_second(f)?;
+        let by = (self.fb()? >> 4) as usize;
+        let mut v = [[0; 2]; 2];
+        for k in 0..f.lanes {
+            let (x, y, mask) = (elements(self.first(f, self.reg, k), w), elements(b[k], w), elements(self.lane(by, k), w));
+            let picked: Vec<i64> = (0..x.len()).map(|i| if mask[i] < 0 { y[i] } else { x[i] }).collect();
+            v[k] = lane_from(&picked, w);
         }
         self.put(f, self.reg, v);
         Ok(())

@@ -8908,3 +8908,57 @@ not.**
   VEXTRACTF128, VPERMILPS/PD, VPERM2F128, VMASKMOVPS/PD, VTESTPS/PD, the three
   VBLENDV with their fourth register, VZEROUPPER, VZEROALL); XGETBV, XSAVE,
   XRSTOR; the signal's frame. CPUID does not say AVX.
+
+## R112: AVX's own instructions (2026-11-30)
+
+The instructions that came with AVX and have no legacy form: VPERMILPS and VPERMILPD
+(by a register and by a byte), VTESTPS, VTESTPD, VBROADCASTSS, VBROADCASTSD,
+VBROADCASTF128, VMASKMOVPS and VMASKMOVPD (both ways), VPERM2F128, VINSERTF128,
+VEXTRACTF128, VBLENDVPS, VBLENDVPD and VPBLENDVB (a fourth register in the byte),
+VZEROUPPER, VZEROALL: 21 instructions in 20 rows (the two that zero are one row),
+the first that are VEX alone.
+
+- **Hypothesis**: written from the manual, each is hal's on every line. Asked of
+  hal besides, since an Ivy Bridge is the first generation: the broadcasts from a
+  register (AVX2's form) are no instructions there.
+- **What is changed from before**: rows with no legacy encoding; in the generator,
+  cases for such rows, a form of operands with a fourth register, and a case not
+  made from a row for the two that zero.
+- **Next move for each result**:
+  - A row is hal's → kept
+  - A row differs → put right from hal's lines
+  - hal refuses a form the row has → the form taken off; hal runs a form the row
+    has not → looked at: whether an Ivy Bridge has it
+- **Cut-off**: today.
+
+**Result (2026-11-30, hal and the Mac): the 21 are hal's on every line as first
+written, and hal refuses what an Ivy Bridge has not.**
+
+- 20 rows that are VEX alone (`Row::only`); `r64m --rows` lists 282. (The card and
+  the commit said 23 rows and the first writing of this result 285: miscounted,
+  Claude's.) In the
+  generator: cases for such rows, a fourth register in the byte (`VW4`), and
+  `v_vzero` for the two that zero (every register filled, upper half and all,
+  before each). `cargo xtask vectors hal`: 282 traces; the test is 282 of 282.
+- Asked of hal by hand, four programs of one instruction each: VBROADCASTSS and
+  VBROADCASTSD from a register (AVX2's forms), VMASKMOVPS between registers, and
+  VBROADCASTSD of 128 bits: signal 4 for all four. r64m stops at the same line as
+  "not an instruction" for all four; for the last it had said "not written", and
+  a length a row has not is now refused whichever way (R111 had it for the longer
+  alone).
+- Four faults put in by hand were found by their rows: VPERMILPD's bit (bit 1 of
+  the element, not bit 0), VPERM2F128's zeroing, VMASKMOVPS's mask, VZEROALL's
+  XMM0.
+- **Two mistakes in the generator, Claude's**: the guard for rows without a legacy
+  form was put on the loop that makes the data and not on the one that makes the
+  code, and a row of operands `Own` was to have no program at all; both showed
+  at once (a panic, and traces that did not match) and were put right before
+  anything was kept.
+- Not tried: VMASKMOV's memory under an element that is not moved (a page that is
+  not there: it is not touched, by the manual and by how the function is
+  written); that is a matter of faults.
+- Everything (`cargo xtask ci`, the Mac): 710 pass, 0 fail.
+- The traces are 2.1M in all.
+- Not done: XGETBV, XSAVE, XSAVEOPT, XRSTOR; the upper halves in a signal's
+  frame; F16C; CPUID. With those every instruction of 0022's scope is in the
+  interpreter.

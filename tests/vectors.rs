@@ -14,7 +14,8 @@ use std::path::Path;
 use std::process::Command;
 
 /// Rows by their case's name that are held another way, and how.
-const BY_HAND: [(&str, &str); 4] = [
+const BY_HAND: [(&str, &str); 5] = [
+    ("v_0f_0_77", "vzeroupper and vzeroall: the case v_vzero"),
     ("v_0f_0_ae", "group 15: the trace x_fxsave, written by hand"),
     ("v_0f_1_ae", "group 15: the trace x_fxsave, written by hand"),
     ("v_0f_2_ae", "group 15: the trace x_fxsave, written by hand"),
