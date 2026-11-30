@@ -424,6 +424,29 @@ pub fn first_stack(
     Ok(rsp)
 }
 
+/// The auxiliary vector a first stack made by [`first_stack`] holds, as the bytes the
+/// kernel keeps of it and gives in `/proc/self/auxv`: the pairs of words, the last
+/// pair `AT_NULL`'s.
+pub fn aux_vector(mem: &Mem, rsp: u64) -> Vec<u8> {
+    let word = |at: u64| mem.read_u64(at).unwrap_or(0);
+    // Past the count, the arguments and their zero, the environment and its zero.
+    let mut at = rsp + 8 * (word(rsp) + 2);
+    while word(at) != 0 {
+        at += 8;
+    }
+    at += 8;
+    let mut bytes = Vec::new();
+    loop {
+        let (key, value) = (word(at), word(at + 8));
+        bytes.extend(key.to_le_bytes());
+        bytes.extend(value.to_le_bytes());
+        if key == AT_NULL {
+            return bytes;
+        }
+        at += 16;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -667,6 +690,9 @@ mod tests {
             [(3, l.phdr), (4, 56), (5, 3), (6, 4096), (9, l.entry), (25, random)]
         );
         assert_eq!(m.read::<16>(random), Ok([0x5a; 16]));
+        // And the kernel's copy of the vector is the same words.
+        let kept: Vec<u64> = aux_vector(&m, rsp).chunks(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect();
+        assert_eq!(kept, (8..i).map(word).collect::<Vec<_>>());
         // Everything pointed at lies above the words and inside the stack, and no two
         // strings lie on each other.
         let words_end = rsp + 8 * i;
