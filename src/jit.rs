@@ -147,6 +147,11 @@ pub unsafe extern "C" fn enter(cpu: *mut Cpu, code: *const u8, base: *mut u8, ta
         "stp q10, q11, [x17, #160]",
         "stp q12, q13, [x17, #192]",
         "stp q14, q15, [x17, #224]",
+        // And SSE's part of the state is marked as in use (`Cpu::in_use`, R114): an
+        // instruction of SSE's was run, which marks it whatever it did.
+        "ldrb w17, [x19, #{used}]",
+        "orr w17, w17, #2",
+        "strb w17, [x19, #{used}]",
         "ldp d8, d9, [sp, #{kept}]",
         "ldp d10, d11, [sp, #{kept} + 16]",
         "ldp d12, d13, [sp, #{kept} + 32]",
@@ -165,6 +170,7 @@ pub unsafe extern "C" fn enter(cpu: *mut Cpu, code: *const u8, base: *mut u8, ta
         rec = const offset_of!(Cpu, flag_rec),
         ran = const offset_of!(Cpu, ran),
         xmm = const offset_of!(Cpu, xmm),
+        used = const offset_of!(Cpu, in_use),
         out = const offset_of!(Cpu, way_out),
         kick = const offset_of!(Cpu, kick),
         loaded = const XMM_LOADED,

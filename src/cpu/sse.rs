@@ -427,17 +427,126 @@ impl Run<'_> {
         if f.vex && (self.md == 3 || !matches!(field, 2 | 3)) {
             return Err(Stop::Undefined);
         }
+        // With a register: the three fences; the other five are no instructions
+        // (hal, R114).
         if self.md == 3 {
-            return if field < 5 { Err(self.not_written()) } else { Ok(()) };
+            return if field < 5 { Err(Stop::Undefined) } else { Ok(()) };
         }
         match field {
             0 => self.fxsave()?,
-            1 => self.fxrstor()?,
-            2 => self.c.mxcsr = self.rd(self.ea, 32)? as u32 & 0xffff,
-            3 => self.wr(self.ea, 32, self.c.mxcsr as u64)?,
-            7 => {}
-            _ => return Err(self.not_written()),
+            1 => {
+                self.fxrstor()?;
+                self.c.in_use |= 3;
+            }
+            2 => {
+                self.c.mxcsr = self.rd(self.ea, 32)? as u32 & 0xffff;
+                self.c.in_use |= 2;
+            }
+            3 => {
+                self.wr(self.ea, 32, self.c.mxcsr as u64)?;
+                self.c.in_use |= 2;
+            }
+            4 => self.xsave(false)?,
+            5 => self.xrstor()?,
+            6 => self.xsave(true)?,
+            _ => {}
         }
+        Ok(())
+    }
+
+    /// What XSAVE says is in use: the upper halves' part in use says SSE's is too.
+    fn in_use(&self) -> u64 {
+        (self.c.in_use | (self.c.in_use & 4) >> 1) as u64
+    }
+
+    /// XSAVE, and XSAVEOPT (`only_used`): the parts of the state that EDX:EAX asks
+    /// for, of the three there are, into an area at a multiple of 64 bytes. FXSAVE's
+    /// 512 bytes hold the x87 and SSE; a header of 64 follows, whose first word says
+    /// which parts are in use (the asked-for bits of it alone are written); then the
+    /// sixteen upper halves at byte 576. MXCSR and its mask are written if SSE or
+    /// the upper halves are asked for. XSAVE writes a part asked for whether it is in
+    /// use or not; XSAVEOPT only if it is. (XSAVEOPT may also leave out what has not
+    /// changed since a restore from the same area, which is not done here.) All as
+    /// hal's CPU does it (R114).
+    fn xsave(&mut self, only_used: bool) -> R<()> {
+        if self.ea % 64 != 0 {
+            return Err(Stop::Protection);
+        }
+        let asked = (self.c.reg[RAX] & 0xffff_ffff | self.c.reg[RDX] << 32) & 7;
+        let written = if only_used { asked & self.in_use() } else { asked };
+        let image = fx_image(self.c);
+        let piece = |run: &mut Self, from: usize, to: usize| run.m.write_bytes(run.ea.wrapping_add(from as u64), &image[from..to]);
+        if written & 1 != 0 {
+            piece(self, 0, 24)?;
+            piece(self, 32, 160)?;
+        }
+        if asked & 6 != 0 {
+            piece(self, 24, 32)?;
+        }
+        if written & 2 != 0 {
+            piece(self, 160, 416)?;
+        }
+        if written & 4 != 0 {
+            for i in 0..32 {
+                self.wr(self.ea.wrapping_add(576 + 8 * i as u64), 64, self.c.ymm[i])?;
+            }
+        }
+        let header = self.ea.wrapping_add(512);
+        let old = self.rd(header, 64)?;
+        self.wr(header, 64, old & !asked | self.in_use() & asked)
+    }
+
+    /// XRSTOR: each part that EDX:EAX asks for is loaded from the area if its bit is
+    /// set in the header's first word, and made as a new program has it if not; and
+    /// is then in use, or not, as that bit says. MXCSR is loaded if SSE or the upper
+    /// halves are asked for. A header that names a part there is not, or has
+    /// anything in its next two words, is a general protection fault.
+    fn xrstor(&mut self) -> R<()> {
+        if self.ea % 64 != 0 {
+            return Err(Stop::Protection);
+        }
+        let mut area = [0u8; 576];
+        self.m.read_bytes(self.ea, &mut area)?;
+        let word = |at: usize| u64::from_le_bytes(area[at..at + 8].try_into().unwrap());
+        let bits = word(512);
+        // The header's first word may name only parts there are, and its next two
+        // are to be zero. (The five after those are not looked at: so an Ivy Bridge
+        // does, each byte asked of hal, R114.)
+        if bits & !7 != 0 || area[520..536].iter().any(|&b| b != 0) {
+            return Err(Stop::Protection);
+        }
+        let asked = (self.c.reg[RAX] & 0xffff_ffff | self.c.reg[RDX] << 32) & 7;
+        let mxcsr = word(24) as u32;
+        if asked & 6 != 0 && mxcsr & 0xffff_0000 != 0 {
+            return Err(Stop::Protection);
+        }
+        // The upper halves are read before anything is changed: a fault leaves all.
+        let mut upper = [0u64; 32];
+        if asked & bits & 4 != 0 {
+            for (i, u) in upper.iter_mut().enumerate() {
+                *u = self.rd(self.ea.wrapping_add(576 + 8 * i as u64), 64)?;
+            }
+        }
+        if asked & 6 != 0 {
+            self.c.mxcsr = mxcsr;
+        }
+        if asked & 1 != 0 {
+            if bits & 1 != 0 {
+                let st = std::array::from_fn(|i| (word(32 + i * 16), word(40 + i * 16) as u16));
+                self.c.x87.fx_set(word(0) as u16, (word(0) >> 16) as u16, (word(0) >> 32) as u8, st);
+            } else {
+                self.c.x87 = super::x87::X87::new();
+            }
+        }
+        if asked & 2 != 0 {
+            for i in 0..32 {
+                self.c.xmm[i] = if bits & 2 != 0 { word(160 + i * 8) } else { 0 };
+            }
+        }
+        if asked & 4 != 0 {
+            self.c.ymm = upper;
+        }
+        self.c.in_use = self.c.in_use & !(asked as u8) | (bits & asked) as u8;
         Ok(())
     }
 }
@@ -928,6 +1037,7 @@ impl Run<'_> {
             return Err(self.not_written());
         };
         let f = Form { pp, op, lanes: 1, w: self.rex & 8 != 0, v: None, vex: false };
+        self.c.in_use |= Self::marks(row, &f);
         self.run_row(row, &f)
     }
 
@@ -967,7 +1077,18 @@ impl Run<'_> {
             return Err(Stop::Undefined);
         }
         let f = Form { pp, op, lanes, w, v: named.then_some(vvvv), vex: true };
+        self.c.in_use |= Self::marks(row, &f);
         (row.run)(self, &f)
+    }
+
+    /// An instruction of the table marks SSE's part of the state as in use, whatever
+    /// it does (one that only reads a register too), and with a vector of 256 bits
+    /// the upper halves' part as well: so an Ivy Bridge does (R114). Not the two
+    /// that zero, nor the rows of group 15 but for LDMXCSR and STMXCSR (those mark
+    /// where they are done); the rows of general registers alone were not asked of
+    /// the machine and are taken not to.
+    fn marks(row: &Row, f: &Form) -> u8 {
+        if matches!(row.ops, Ops::Own | Ops::GE | Ops::MG) { 0 } else if f.lanes == 2 { 6 } else { 2 }
     }
 
     fn run_row(&mut self, row: &Row, f: &Form) -> R<()> {
@@ -2005,8 +2126,10 @@ impl Run<'_> {
     /// bits): every register.
     fn vzero(&mut self, f: &Form) -> R<()> {
         self.c.ymm = [0; 32];
+        self.c.in_use &= !4;
         if f.lanes == 2 {
             self.c.xmm = [0; 32];
+            self.c.in_use &= !2;
         }
         Ok(())
     }

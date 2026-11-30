@@ -678,9 +678,272 @@ fn vzero() -> Vec<u8> {
     file(data, code)
 }
 
+/// XGETBV, XSAVE, XSAVEOPT and XRSTOR (R114): what a save says is in use and what it
+/// writes, as the state goes from a program's first to registers written, zeroed,
+/// and restored; each area read back a word at a time.
+fn xsave() -> Vec<u8> {
+    // The data: 4 KB. Areas of 1024 bytes at 0, 1024 and 2048, each filled with 5Ah
+    // so that what a save leaves alone is seen; operands from 3072.
+    let mut data = vec![0x5au8; 3072];
+    let mut random = Random(0x5a7e);
+    for _ in 0..64 {
+        data.extend(random.next().to_le_bytes());
+    }
+    let operands = 3072;
+    // And at 4096 an area that holds a new program's state and nothing else: every
+    // register zero. Its header's first byte is written by the program.
+    let blank = 4096;
+    data.resize(blank + 1024, 0);
+    data[blank..blank + 2].copy_from_slice(&0x037fu16.to_le_bytes());
+    data[blank + 24..blank + 28].copy_from_slice(&0x1f80u32.to_le_bytes());
+    // An area to restore from, at 2048: FXSAVE's part as a new program has it (the
+    // x87's control word 37Fh, MXCSR 1F80h), XMM0 and XMM1, the header, and the
+    // upper halves of YMM0 and YMM1.
+    for b in data[2048..3072].iter_mut() {
+        *b = 0;
+    }
+    data[2048..2050].copy_from_slice(&0x037fu16.to_le_bytes());
+    data[2048 + 24..2048 + 28].copy_from_slice(&0x1f80u32.to_le_bytes());
+    for i in 0..32 {
+        data[2048 + 160 + i] = 0xa0 + i as u8;
+        data[2048 + 576 + i] = 0xc0 + i as u8;
+    }
+    let mut code = begun();
+    // mov eax, low; mov edx, high: the components asked for.
+    let asked = |code: &mut Vec<u8>, mask: u32| {
+        code.push(0xb8);
+        code.extend(mask.to_le_bytes());
+        code.extend([0x31, 0xd2]);
+    };
+    // XSAVE (/4), XRSTOR (/5), XSAVEOPT (/6) at the data's `at`.
+    let state = |code: &mut Vec<u8>, field: u8, at: usize| {
+        code.extend([0x0f, 0xae]);
+        code.extend(mem(field, at));
+    };
+    // The words of an area that say what was written: the x87's control and status
+    // words (as 32 bits: the bytes after hold what r64m does not keep), MXCSR and
+    // its mask, the first x87 register, XMM0 and XMM1, a word of the part no save
+    // writes, the header's first two words, the upper halves of YMM0 and YMM1, and
+    // the word after the area.
+    let read = |code: &mut Vec<u8>, area: usize| {
+        code.push(0x8b);
+        code.extend(mem(0, area));
+        for at in [24, 32, 160, 168, 176, 464, 512, 520, 576, 584, 592, 832] {
+            general(code, 0, area + at);
+        }
+    };
+    let save_and_read = |code: &mut Vec<u8>, field: u8, mask: u32, area: usize| {
+        asked(code, mask);
+        state(code, field, area);
+        read(code, area);
+    };
+    // 1. As the program starts. XCR0 first: xor ecx, ecx; xgetbv.
+    code.extend([0x31, 0xc9, 0x0f, 0x01, 0xd0]);
+    save_and_read(&mut code, 4, 7, 0);
+    // 2. An XMM register written: movdqu xmm0, [operands].
+    code.extend([0xf3, 0x0f, 0x6f]);
+    code.extend(mem(0, operands));
+    save_and_read(&mut code, 4, 7, 0);
+    // 3. An upper half written: vmovdqu ymm1, [operands + 32].
+    code.extend([0xc5, 0xfe, 0x6f]);
+    code.extend(mem(1, operands + 32));
+    save_and_read(&mut code, 4, 7, 0);
+    // 4. Each component asked for alone, into an area that is still all 5Ah; and
+    // none.
+    for (mask, area) in [(2, 1024), (4, 1024 + 0), (1, 1024), (0, 1024)] {
+        // The area made 5Ah again: rep stosb of 1024 bytes.
+        code.extend([0x48, 0x8d]);
+        code.extend(mem(7, area)); // lea rdi, [rsi + area]
+        code.extend([0xb9, 0x00, 0x04, 0, 0, 0xb0, 0x5a, 0xf3, 0xaa]); // mov ecx, 1024; mov al, 5Ah; rep stosb
+        save_and_read(&mut code, 4, mask, area);
+    }
+    // 5. MXCSR changed, then the upper halves alone asked for: ldmxcsr [operands + 96]
+    // would need a value that is one; the word 3F80h is put there by the program.
+    code.extend([0xc7, 0x86]);
+    code.extend(((operands + 96) as u32).to_le_bytes());
+    code.extend(0x3f80u32.to_le_bytes()); // mov dword [rsi + operands + 96], 3F80h
+    state(&mut code, 2, operands + 96); // ldmxcsr
+    save_and_read(&mut code, 4, 4, 0);
+    save_and_read(&mut code, 4, 2, 0);
+    // 6. The upper halves zeroed: vzeroupper.
+    code.extend([0xc5, 0xf8, 0x77]);
+    save_and_read(&mut code, 4, 7, 0);
+    // 7. The XMM registers zeroed: pxor xmm0, xmm0 (the others were never written).
+    code.extend([0x66, 0x0f, 0xef, 0xc0]);
+    save_and_read(&mut code, 4, 7, 0);
+    // 8. The x87 used: fld1; and put back: fninit.
+    code.extend([0xd9, 0xe8]);
+    save_and_read(&mut code, 4, 7, 0);
+    code.extend([0xdb, 0xe3]);
+    save_and_read(&mut code, 4, 7, 0);
+    // 9. Restored from the area at 2048 with each header in turn: the bits of
+    // XSTATE_BV 7, 6, 2, 4, 0; asked for 7, and for the last 6. After each, a save.
+    for (bits, mask) in [(7u8, 7), (6, 7), (2, 7), (4, 7), (0, 6), (7, 2), (7, 4)] {
+        code.extend([0xc6, 0x86]);
+        code.extend(((2048 + 512) as u32).to_le_bytes());
+        code.push(bits); // mov byte [rsi + 2048 + 512], bits
+        // Something in the registers first, to see what a restore leaves:
+        // vmovdqu ymm0, [operands + 64]; vmovdqu ymm1, [operands + 128].
+        code.extend([0xc5, 0xfe, 0x6f]);
+        code.extend(mem(0, operands + 64));
+        code.extend([0xc5, 0xfe, 0x6f]);
+        code.extend(mem(1, operands + 128));
+        asked(&mut code, mask);
+        state(&mut code, 5, 2048);
+        save_and_read(&mut code, 4, 7, 0);
+    }
+    // 10. XSAVEOPT, into the other area.
+    save_and_read(&mut code, 6, 7, 1024);
+    // 11. What "in use" follows, each from a state made new again (a restore of
+    // every component from the blank area with no bit set in its header).
+    let made_new = |code: &mut Vec<u8>| {
+        code.extend([0xc6, 0x86]);
+        code.extend(((blank + 512) as u32).to_le_bytes());
+        code.push(0);
+        asked(code, 7);
+        state(code, 5, blank);
+    };
+    made_new(&mut code);
+    save_and_read(&mut code, 4, 7, 0);
+    // The x87 put back where it is already: fninit. And an instruction of its that
+    // changes nothing: fnop.
+    code.extend([0xdb, 0xe3]);
+    save_and_read(&mut code, 4, 7, 0);
+    made_new(&mut code);
+    code.extend([0xd9, 0xd0]);
+    save_and_read(&mut code, 4, 7, 0);
+    // An XMM register written and zeroed again: movdqu xmm0, [operands]; pxor xmm0, xmm0.
+    made_new(&mut code);
+    code.extend([0xf3, 0x0f, 0x6f]);
+    code.extend(mem(0, operands));
+    code.extend([0x66, 0x0f, 0xef, 0xc0]);
+    save_and_read(&mut code, 4, 7, 0);
+    // An upper half written, and the whole register zeroed by an instruction of
+    // 128 bits behind VEX: vmovdqu ymm0, [operands]; vpxor xmm0, xmm0, xmm0.
+    made_new(&mut code);
+    code.extend([0xc5, 0xfe, 0x6f]);
+    code.extend(mem(0, operands));
+    code.extend([0xc5, 0xf9, 0xef, 0xc0]);
+    save_and_read(&mut code, 4, 7, 0);
+    // MXCSR alone not as a new program has it.
+    made_new(&mut code);
+    state(&mut code, 2, operands + 96);
+    save_and_read(&mut code, 4, 7, 0);
+    // Every component restored from the blank area with its bit set: the values of
+    // a new program, loaded.
+    code.extend([0xc6, 0x86]);
+    code.extend(((blank + 512) as u32).to_le_bytes());
+    code.push(7);
+    asked(&mut code, 7);
+    state(&mut code, 5, blank);
+    save_and_read(&mut code, 4, 7, 0);
+    // And the same after the legacy restore of the x87 and SSE: fxrstor [blank].
+    made_new(&mut code);
+    state(&mut code, 1, blank);
+    save_and_read(&mut code, 4, 7, 0);
+    // 12. Which instructions mark a component as in use, each from a state made
+    // new: the bytes of one or two instructions, then a save.
+    let probes: [&[u8]; 16] = [
+        &[0x66, 0x0f, 0xef, 0xc0],                   // pxor xmm0, xmm0: a zero written to a zero
+        &[0x0f, 0x2f, 0xc1],                         // comiss xmm0, xmm1: registers read alone
+        &[0x66, 0x0f, 0x7e, 0xc0],                   // movd eax, xmm0: read to a general register
+        &[0xf3, 0x0f, 0x7f, 0x86, 0, 4, 0, 0],       // movdqu [rsi + 1024], xmm0: read to memory
+        &[0xc5, 0xf9, 0xef, 0xc0],                   // vpxor xmm0, xmm0, xmm0: 128 bits behind VEX
+        &[0xc5, 0xfd, 0xef, 0xc0],                   // vpxor ymm0, ymm0, ymm0 would be AVX2's: vxorpd ymm0, ymm0, ymm0 is below
+        &[0xc5, 0xfd, 0x57, 0xc0],                   // vxorpd ymm0, ymm0, ymm0: 256 bits of zero
+        &[0xc5, 0xfc, 0x2e, 0xc1],                   // vucomiss with the length's bit: read alone, behind VEX
+        &[0xc5, 0xf8, 0x77],                         // vzeroupper
+        &[0xc5, 0xfc, 0x77],                         // vzeroall
+        &[0x0f, 0xae, 0x9e, 0x60, 0x0c, 0, 0],       // stmxcsr [rsi + operands + 96]
+        &[0x9b],                                     // fwait
+        &[0xc5, 0xfe, 0x6f, 0x86, 0, 0x0c, 0, 0, 0xc5, 0xf8, 0x77], // vmovdqu ymm0, [operands]; vzeroupper
+        &[0xc5, 0xfe, 0x6f, 0x86, 0, 0x0c, 0, 0, 0xc5, 0xfc, 0x77], // vmovdqu ymm0, [operands]; vzeroall
+        &[0xf3, 0x0f, 0x6f, 0x86, 0, 0x0c, 0, 0, 0xc5, 0xfc, 0x77], // movdqu xmm0, [operands]; vzeroall
+        &[0x0f, 0xae, 0x96, 0x18, 0x10, 0, 0],       // ldmxcsr [rsi + blank + 24]: the value it has already
+    ];
+    for (i, probe) in probes.into_iter().enumerate() {
+        // The sixth is AVX2's and would end the program on an Ivy Bridge: left out.
+        if i == 5 {
+            continue;
+        }
+        made_new(&mut code);
+        code.extend(probe);
+        save_and_read(&mut code, 4, 7, 0);
+    }
+    let more: [&[u8]; 5] = [
+        &[0x0f, 0xae, 0x86, 0, 4, 0, 0],             // fxsave [rsi + 1024]
+        &[0xc4, 0xe2, 0x7d, 0x0e, 0xc0],             // vtestps ymm0, ymm0: 256 bits read alone
+        &[0xc5, 0xfe, 0x7f, 0x86, 0, 4, 0, 0],       // vmovdqu [rsi + 1024], ymm0: 256 bits read to memory
+        &[0xc4, 0xe3, 0x7d, 0x19, 0xc1, 0x01],       // vextractf128 xmm1, ymm0, 1
+        &[0x0f, 0xae, 0xf8],                         // sfence
+    ];
+    for probe in more {
+        made_new(&mut code);
+        code.extend(probe);
+        save_and_read(&mut code, 4, 7, 0);
+    }
+    // The rows of general registers alone: crc32 eax, ecx; movnti [rsi + 1024], eax.
+    for probe in [&[0xf2, 0x0f, 0x38, 0xf1, 0xc1][..], &[0x0f, 0xc3, 0x86, 0, 4, 0, 0][..]] {
+        made_new(&mut code);
+        code.extend(probe);
+        save_and_read(&mut code, 4, 7, 0);
+    }
+    // And an upper half in use, then that component alone made new: asked for 4,
+    // no bit set.
+    made_new(&mut code);
+    code.extend([0xc5, 0xfe, 0x6f]);
+    code.extend(mem(0, operands));
+    code.extend([0xc6, 0x86]);
+    code.extend(((blank + 512) as u32).to_le_bytes());
+    code.push(0);
+    asked(&mut code, 4);
+    state(&mut code, 5, blank);
+    save_and_read(&mut code, 4, 7, 0);
+    // 13. XSAVEOPT to another area than the one last restored from writes every
+    // part in use: every part put in use, saved, restored from the area at 0, three
+    // words of the area at 1024 written over (the first x87 register, XMM0, the
+    // upper half of YMM0), and XSAVEOPT there.
+    //
+    // (To the same area an Ivy Bridge leaves out the parts no instruction has
+    // touched since the restore: seen on hal, R114. Whether it does depends on what
+    // the kernel did in between, which a program does not see; r64m always writes,
+    // and no case is made of it.)
+    let mark = |code: &mut Vec<u8>, area: usize| {
+        for at in [32, 160, 576] {
+            // mov qword [rsi + area + at], 77777777h
+            code.extend([0x48, 0xc7, 0x86]);
+            code.extend(((area + at) as u32).to_le_bytes());
+            code.extend(0x7777_7777u32.to_le_bytes());
+        }
+    };
+    // The header of an area a restore is to be made from holds nothing but what a
+    // save writes: its first three words zeroed (they are 5Ah from the beginning,
+    // and a save writes three bits of them).
+    let cleared = |code: &mut Vec<u8>, area: usize| {
+        for at in [512, 520, 528] {
+            code.extend([0x48, 0xc7, 0x86]);
+            code.extend(((area + at) as u32).to_le_bytes());
+            code.extend(0u32.to_le_bytes());
+        }
+    };
+    made_new(&mut code);
+    code.extend([0xc5, 0xfe, 0x6f]);
+    code.extend(mem(0, operands));
+    code.extend([0xd9, 0xe8]);
+    cleared(&mut code, 0);
+    save_and_read(&mut code, 4, 7, 0);
+    asked(&mut code, 7);
+    state(&mut code, 5, 0);
+    mark(&mut code, 1024);
+    save_and_read(&mut code, 6, 7, 1024);
+    code.extend(ENDED);
+    file(data, code)
+}
+
 /// The cases that are not made from rows.
 pub fn others() -> Vec<Other> {
     vec![
+        Other { name: "v_xsave", what: "xgetbv, xsave, xsaveopt, xrstor", program: xsave() },
         Other { name: "v_vzero", what: "vzeroupper, vzeroall", program: vzero() },
         Other { name: "v_mxcsr", what: "ldmxcsr, stmxcsr, and the same behind VEX", program: mxcsr() },
         Other { name: "v_cmpxchg16b", what: "cmpxchg16b", program: exchange(true) },
