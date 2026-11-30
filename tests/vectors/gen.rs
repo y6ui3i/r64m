@@ -1034,9 +1034,53 @@ fn xsave() -> Vec<u8> {
     file(data, code)
 }
 
+/// FSGSBASE's four (R117): each base read as a new program has it, written from a
+/// register and read back, with REX.W and without, and memory read through it.
+fn fsgsbase() -> Vec<u8> {
+    let mut random = Random(0xf5b);
+    let mut data = Vec::new();
+    for _ in 0..32 {
+        data.extend(random.next().to_le_bytes());
+    }
+    let mut code = begun();
+    // The instruction: F3 [48] 0F AE, ModRM with the field and the register.
+    let base = |code: &mut Vec<u8>, wide: bool, field: u8, register: u8| {
+        code.push(0xf3);
+        if wide {
+            code.push(0x48);
+        }
+        code.extend([0x0f, 0xae, 0xc0 | field << 3 | register]);
+    };
+    for segment in 0..2u8 {
+        // As the program begins: to RCX.
+        base(&mut code, true, segment, 1);
+        for at in [64u32, 128, 8] {
+            // mov rax, DATA + at, with its upper half made not zero by an OR that the
+            // 32-bit form is to drop: mov rax, imm64.
+            code.extend([0x48, 0xb8]);
+            code.extend((DATA + at as u64).to_le_bytes());
+            base(&mut code, true, 2 + segment, 0);
+            base(&mut code, true, segment, 1);
+            base(&mut code, false, segment, 2);
+            // mov rbx, fs:[0] or gs:[0]
+            code.extend([0x64 + segment, 0x48, 0x8b, 0x1c, 0x25, 0, 0, 0, 0]);
+            // The 32-bit form from a register whose upper half is not zero: mov rax,
+            // 5A5A5A5A00000000h + DATA + at + 16.
+            code.extend([0x48, 0xb8]);
+            code.extend((0x5a5a_5a5a_0000_0000 + DATA + at as u64 + 16).to_le_bytes());
+            base(&mut code, false, 2 + segment, 0);
+            base(&mut code, true, segment, 1);
+            code.extend([0x64 + segment, 0x48, 0x8b, 0x1c, 0x25, 0, 0, 0, 0]);
+        }
+    }
+    code.extend(ENDED);
+    file(data, code)
+}
+
 /// The cases that are not made from rows.
 pub fn others() -> Vec<Other> {
     vec![
+        Other { name: "v_fsgsbase", what: "rdfsbase, rdgsbase, wrfsbase, wrgsbase", program: fsgsbase() },
         Other { name: "v_xsave", what: "xgetbv, xsave, xsaveopt, xrstor", program: xsave() },
         Other { name: "v_vzero", what: "vzeroupper, vzeroall", program: vzero() },
         Other { name: "v_mxcsr", what: "ldmxcsr, stmxcsr, and the same behind VEX", program: mxcsr() },

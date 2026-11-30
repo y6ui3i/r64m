@@ -9354,3 +9354,48 @@ added on the way out.**
   every one of the 65,536 to a single, and every one of the 4,294,967,296
   singles to 16 bits by each of the four roundings, given by the byte and given
   by MXCSR (36 lines, 44 minutes).
+
+## R117: RDRAND, RDTSCP, and the four of FSGSBASE (2026-11-30)
+
+The small things an Ivy Bridge has that 0022 left to be settled, settled by
+writing them (the owner: 「どうせ最後までやるなら」): RDRAND (`0F C7 /6` with a
+register), RDTSCP (`0F 01 F9`), and RDFSBASE, RDGSBASE, WRFSBASE, WRGSBASE
+(`F3 0F AE /0` to `/3` with a register).
+
+- **Hypothesis**: the four of FSGSBASE are hal's on every line of a case (they are
+  exact: a register to a base and back, 64 bits with REX.W and 32 without). RDRAND
+  and RDTSCP cannot be the real machine's line for line, by what they are: held by
+  what is the same (RDRAND: CF set and the other five flags clear, the register's
+  width; RDTSCP: the time RDTSC gives, and in ECX the processor's number as the
+  kernel keeps it there).
+- **What is changed from before**: three instructions' worth of code; a case not
+  made from a row.
+- **Next move for each result**: hal's lines for FSGSBASE are r64m's → kept; not →
+  put right. Said of the other two what is not held.
+- **Cut-off**: today.
+
+**Result (2026-11-30, hal and the Mac): written; FSGSBASE's four are hal's on every
+line.**
+
+- `v_fsgsbase` (a case not made from a row): each base read as the program begins,
+  written from a register at three addresses and read back with REX.W and
+  without, memory read through `fs:` and `gs:`, and the 32-bit write from a
+  register whose upper half is not zero. hal's on every line as first written.
+  The test `vectors`: 286 of 286.
+- RDRAND and RDTSCP, by a unit test, what is theirs: RDRAND writes 16, 32 or 64
+  bits as the operand's size says (the rest of a register of 16 kept, of 32
+  cleared), sets CF and clears the other five flags; two numbers of 64 bits were
+  not the same. RDTSCP gives RDTSC's time and a processor's number in ECX. The
+  numbers themselves are the host's (its source of random bytes; its kernel's
+  number for the processor the thread is on), not an Ivy Bridge's, as they
+  cannot be.
+- Not asked of hal: `0F C7` with a register and another field than /6 (r64m: no
+  instruction, by the manual: RDSEED is not an Ivy Bridge's); a base that is not
+  an address (r64m: a general protection fault, by the manual). Both end in a
+  signal: with the faults.
+- CPUID does not say any of the three yet.
+- A mistake, found the same day while R118's suite ran: the commit of this result
+  did not build for Linux (`getentropy` is not in the `libc` crate for musl), and
+  that was not seen because only the tests of this machine had been run, not
+  `cargo xtask ci`, which builds for the container. On Linux the random bytes are
+  `getrandom`'s now, and `cargo xtask ci` passes.

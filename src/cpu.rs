@@ -388,6 +388,32 @@ pub static COUNT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 
 /// The host's counter of time in nanoseconds, for RDTSC when instructions are not
 /// counted: a real processor's TSC goes on at a fixed rate whatever runs.
+/// Eight random bytes of the host's.
+fn host_random() -> u64 {
+    let mut bytes = [0u8; 8];
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::getrandom(bytes.as_mut_ptr() as *mut libc::c_void, 8, 0)
+    };
+    #[cfg(not(target_os = "linux"))]
+    unsafe {
+        libc::getentropy(bytes.as_mut_ptr() as *mut libc::c_void, 8)
+    };
+    u64::from_le_bytes(bytes)
+}
+
+/// The number of the processor this thread is on, as the host's kernel says it.
+fn host_processor() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        unsafe { libc::sched_getcpu() }.max(0) as u64
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
 fn host_ticks() -> u64 {
     #[cfg(target_arch = "aarch64")]
     {
@@ -1480,14 +1506,25 @@ impl Run<'_> {
                         // state the system keeps, and there is only the first: the
                         // x87, SSE and AVX, as on the real machine. Another number
                         // in ECX is a general protection fault.
-                        if self.fb()? != 0xd0 {
-                            return Err(self.not_written());
+                        match self.fb()? {
+                            0xd0 => {
+                                if self.c.reg[RCX] as u32 != 0 {
+                                    return Err(Stop::Protection);
+                                }
+                                self.c.reg[RAX] = 7;
+                                self.c.reg[RDX] = 0;
+                            }
+                            // RDTSCP (0F 01 F9): RDTSC's time, and in ECX what the
+                            // kernel keeps in the register it reads: the number of
+                            // the processor the thread is on (R117).
+                            0xf9 => {
+                                let tsc = if COUNT.load(std::sync::atomic::Ordering::Relaxed) { self.c.steps } else { host_ticks() };
+                                self.c.reg[RAX] = tsc & 0xffff_ffff;
+                                self.c.reg[RDX] = tsc >> 32;
+                                self.c.reg[RCX] = host_processor();
+                            }
+                            _ => return Err(self.not_written()),
                         }
-                        if self.c.reg[RCX] as u32 != 0 {
-                            return Err(Stop::Protection);
-                        }
-                        self.c.reg[RAX] = 7;
-                        self.c.reg[RDX] = 0;
                     }
                     0x05 => {
                         self.c.reg[RCX] = self.ip;
@@ -1612,7 +1649,20 @@ impl Run<'_> {
                     0xc7 => {
                         // CMPXCHG8B and, with a 64-bit operand size, CMPXCHG16B.
                         self.modrm(0)?;
-                        if self.reg & 7 != 1 || self.md == 3 {
+                        if self.md == 3 {
+                            // RDRAND (/6 with a register, R117): a random number of the
+                            // operand's size from the host's own source; CF says there
+                            // is one, and the other five flags are cleared. With
+                            // another field there is no instruction on an Ivy Bridge.
+                            if self.reg & 7 != 6 {
+                                return Err(Stop::Undefined);
+                            }
+                            let random = host_random();
+                            self.sr(self.rm, osz, random & mask(osz));
+                            self.c.rflags = self.c.rflags & !ARITH | CF;
+                            return Ok((self.ip, Step::Next));
+                        }
+                        if self.reg & 7 != 1 {
                             return Err(self.not_written());
                         }
                         if osz == 64 {
@@ -1798,6 +1848,29 @@ mod tests {
             assert_eq!(m.read_u64(DATA + 4096 - 8), Ok(0x55));
         }
     }
+    #[test]
+    fn a_random_number_and_the_time_with_the_processor() {
+        // rdrand eax; rdrand rcx; rdrand dx (66h); rdrand r8; ud2 (R117). The values
+        // are the host's, any; what is the instruction's is the width written and
+        // the flags: CF set, the other five cleared.
+        let code = [0x0f, 0xc7, 0xf0, 0x48, 0x0f, 0xc7, 0xf1, 0x66, 0x0f, 0xc7, 0xf2, 0x49, 0x0f, 0xc7, 0xf0, 0x0f, 0x0b];
+        let (c, _) = run(&code, &[], |c| {
+            c.reg[RAX] = !0;
+            c.reg[RDX] = 0x1111_2222_3333_4444;
+            c.rflags |= ZF | SF | OF | PF | AF;
+        }, false);
+        assert_eq!(c.reg[RAX] >> 32, 0, "32 bits written, the upper half cleared");
+        assert_eq!(c.reg[RDX] >> 16, 0x1111_2222_3333, "16 bits written, the rest kept");
+        assert_ne!(c.reg[RCX], c.reg[8], "two numbers of 64 bits, and not the same");
+        assert_eq!(c.rflags & ARITH, CF);
+        // rdtscp; ud2: the time in EDX:EAX, and the processor's number in ECX.
+        let (c, _) = run(&[0x0f, 0x01, 0xf9, 0x0f, 0x0b], &[], |c| c.reg[RCX] = !0, false);
+        assert!(c.reg[RCX] < 4096, "a processor's number: {:#x}", c.reg[RCX]);
+        assert_eq!((c.reg[RAX] >> 32, c.reg[RDX] >> 32), (0, 0));
+        // And with another field, or another byte, there is no such instruction.
+        assert!(matches!(std::panic::catch_unwind(|| run(&[0x0f, 0xc7, 0xf8, 0x0f, 0x0b], &[], |_| {}, false)), Ok((c, _)) if c.rip == CODE));
+    }
+
     #[test]
     fn an_exchange_of_sixteen_bytes_is_atomic_between_threads() {
         // again: mov rax, [rdi]; mov rdx, [rdi + 8]

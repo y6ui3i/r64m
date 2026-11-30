@@ -330,6 +330,27 @@ impl Run<'_> {
         if f.vex && (self.md == 3 || !matches!(field, 2 | 3)) {
             return Err(Stop::Undefined);
         }
+        // Behind F3h with a register, the first four are FSGSBASE's (R117): the base of
+        // FS or GS to a general register, or from one; 64 bits with REX.W, the low 32
+        // without (a base written so has its upper half zero). A base that is not an
+        // address a program can have is a general protection fault.
+        if !f.vex && f.pp == 2 && self.md == 3 && field < 4 {
+            let low = if f.w { !0 } else { LOW32 };
+            if field < 2 {
+                self.c.reg[self.rm] = if field == 0 { self.c.fs_base } else { self.c.gs_base } & low;
+            } else {
+                let base = self.c.reg[self.rm] & low;
+                if (base as i64) << 16 >> 16 != base as i64 {
+                    return Err(Stop::Protection);
+                }
+                if field == 2 {
+                    self.c.fs_base = base;
+                } else {
+                    self.c.gs_base = base;
+                }
+            }
+            return Ok(());
+        }
         // With a register: the three fences; the other five are no instructions
         // (hal, R114).
         if self.md == 3 {
