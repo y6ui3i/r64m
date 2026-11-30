@@ -8838,3 +8838,29 @@ touches an upper half; the 52 rows of the first set are hal's in their VEX forms
   signal. A VEX instruction with no row ends as "not written", as any other.
 - The JIT knows nothing of the upper halves and need not yet: a block ends at a
   VEX prefix, and what it translates leaves them alone.
+
+## R111: the other rows' VEX forms (2026-11-30)
+
+R110 gave 52 rows their VEX forms. The rest of the table that AVX encodes: the
+scalar moves, the conversions, the shuffles and unpacks, the comparisons, the
+packed integers (at 128 bits: 256 are AVX2's, which an Ivy Bridge has not), SSE3's
+and SSE4's, AES and PCLMULQDQ, the string comparisons, LDMXCSR and STMXCSR. Not
+the three BLENDV (their VEX forms are other opcodes with a fourth register), nor
+CRC32, MOVNTI, the rows of general registers alone: those have none.
+
+- **Hypothesis**: most are hal's with the functions as they are, read through the
+  form. Known beforehand to need work, from the manual:
+  - MOVSS and MOVSD name a first source only between registers;
+  - a comparison's byte has five bits behind VEX (32 predicates), three without;
+  - at 256 bits MOVDDUP, MOVMSKPS and MOVMSKPD, and the conversions that halve or
+    double an element (CVTPS2PD, CVTPD2PS, CVTDQ2PD, CVTPD2DQ, CVTTPD2DQ) are not
+    two lanes done alike.
+  What else differs is what this finds.
+- **What is changed from before**: the forms on every row that has them; VEX
+  cases for every form of operands; the functions above.
+- **Next move for each result**:
+  - A row is hal's → kept
+  - hal refuses a form (a signal in the oracle) → the row has not that form: its
+    mark taken off, said
+  - A row differs → put right from hal's lines
+- **Cut-off**: today.
