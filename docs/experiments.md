@@ -9399,3 +9399,64 @@ line.**
   that was not seen because only the tests of this machine had been run, not
   `cargo xtask ci`, which builds for the container. On Linux the random bytes are
   `getrandom`'s now, and `cargo xtask ci` passes.
+
+## R118: MMX (2026-11-30)
+
+CPUID has said MMX since R032, because glibc will not start without the bit, and
+there is nothing behind it: owed since. The eight MMX registers and the
+instructions of them: MMX's own, the ones SSE and SSE2 added (PAVGB, PSHUFW,
+PADDQ, the conversions to and from floats, MOVQ2DQ and MOVDQ2Q, MASKMOVQ, MOVNTQ),
+SSSE3's forms without a prefix, and EMMS.
+
+- **What they are**: an MMX register is the low 64 bits of an x87 register (the
+  one of its number, not the stack's); an instruction that uses one makes the
+  x87's stack begin at 0 and every register in use, and one that writes one sets
+  that register's exponent to all ones; EMMS marks all eight empty.
+- **Hypothesis**: the functions are the packed integers' of the table on 64 bits,
+  and each row is hal's on every line of its case (an MMX register is not in a
+  trace's line: each result is moved to RAX to be seen). What the x87 has after
+  (its tags, its top, the exponents) and which part XSAVE says is in use are seen
+  by FXSAVE and XSAVE in a case of their own.
+- **What is changed from before**: rows without a prefix; forms of operands with
+  MMX registers in the generator; the x87's registers reached from the table.
+- **Next move for each result**: a row is hal's → kept; differs → put right from
+  hal's lines.
+- **Cut-off**: today.
+
+**Result (2026-11-30): every row is hal's on every line; FNINIT was wrong, and is put right.**
+
+- 92 rows without a prefix: 55 of the packed integers behind 0Fh, 21 more there
+  (the moves, PSHUFW, the shifts by a constant, PINSRW, PEXTRW, PMOVMSKB, MOVNTQ,
+  MASKMOVQ, the six conversions with floats, MOVQ2DQ, MOVDQ2Q), SSSE3's 15 behind
+  0F 38h and PALIGNR behind 0F 3Ah; and EMMS, the form without VEX of the row
+  that is VZEROUPPER's. The index of a map's rows is of 16 bits now: the map
+  behind 0Fh has more than 255.
+- 94 new traces taken on hal (one a row, and two by hand), 380 in all; r64m's
+  lines are hal's in every one, the generated ones at the first run.
+- The x87 behind them (`v_mmx`, `v_mmx_first`: FXSAVE after each kind of
+  instruction, XSAVE's first word): as the manual says, and r64m had it so before
+  the traces were taken, except one thing that is not MMX's. Seen on hal:
+  - every instruction of an MMX register, one that only reads one too (PMOVMSKB,
+    a store, MOVQ2DQ), makes the stack begin at 0 and all eight tags valid; one
+    that writes sets that register's exponent to FFFFh; EMMS makes all empty;
+  - CVTPI2PS and CVTPI2PD from memory leave the x87 as it was; from an MMX
+    register they do not;
+  - XSAVE says the x87 is in use after EMMS alone and after a load of an MMX
+    register alone, and SSE too after the conversions and the moves between the
+    two kinds of register.
+  - **FNINIT keeps what the registers hold** (only the tags say empty): FXSAVE
+    after it writes the old fractions and exponents. r64m zeroed them. Nothing in
+    the traces before read a register's bytes after FNINIT; a program sees it
+    only through FXSAVE or FNSAVE. Put right.
+- That the cases can fail, by changing r64m and running them: CVTPI2PS from
+  memory made to touch the x87, EMMS not marking the x87 in use, a register that
+  is only read not touching the x87, the exponent 7FFFh for FFFFh, the stack's
+  top kept, PALIGNR's count of 8 for 16, PSHUFB's index of two bits for three,
+  the rows' marks of the x87 and of SSE taken away: each fails a case. (The first
+  `v_mmx` did not see the mark of the x87 taken away, since it ran EMMS first:
+  `v_mmx_first` loads a register first. One change tried was no change, `& 15`
+  and then `% 8` for `& 7`, and failed nothing, rightly.)
+- `cargo xtask ci`: 810 pass.
+- Not done: no block holds an MMX instruction (they end the block, as every
+  instruction outside the JIT's list does). CPUID said MMX before and says it
+  still.
