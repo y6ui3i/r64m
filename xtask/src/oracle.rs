@@ -639,3 +639,93 @@ pub fn strings(args: &[String]) -> bool {
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     fail(format_args!("strings {args:?}: the comparison is the CPU's own, and this is not an x86-64 Linux host"))
 }
+
+// ---- F16C's two conversions (R113) ----------------------------------------------------
+
+#[path = "../../src/cpu/half.rs"]
+#[allow(dead_code)]
+mod half;
+
+#[cfg(target_arch = "x86_64")]
+mod half_cpu {
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "f16c")]
+    pub unsafe fn to_single(h: u16) -> u32 {
+        _mm_cvtsi128_si32(_mm_castps_si128(_mm_cvtph_ps(_mm_cvtsi32_si128(h as i32)))) as u32
+    }
+
+    /// By the byte's value: 0 to 3 a rounding of its own, 4 MXCSR's.
+    #[target_feature(enable = "f16c")]
+    pub unsafe fn to_half(x: u32, byte: u8) -> u16 {
+        let single = _mm_castsi128_ps(_mm_cvtsi32_si128(x as i32));
+        let half = match byte {
+            0 => _mm_cvtps_ph::<0>(single),
+            1 => _mm_cvtps_ph::<1>(single),
+            2 => _mm_cvtps_ph::<2>(single),
+            3 => _mm_cvtps_ph::<3>(single),
+            _ => _mm_cvtps_ph::<4>(single),
+        };
+        _mm_cvtsi128_si32(half) as u16
+    }
+
+    /// MXCSR with everything masked and this rounding.
+    #[allow(deprecated)]
+    pub unsafe fn round_by(mode: u32) {
+        unsafe { _mm_setcsr(0x1f80 | mode << 13) }
+    }
+}
+
+/// `xtask half check`, on an x86-64 host with F16C: `src/cpu/half.rs` against the
+/// CPU's VCVTPH2PS for every half, and against its VCVTPS2PH for every single by
+/// each of the byte's four roundings and by each of MXCSR's four.
+pub fn half(args: &[String]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if args.first().map(String::as_str) != Some("check") {
+            fail("half check");
+        }
+        if !std::arch::is_x86_feature_detected!("f16c") {
+            fail("this CPU has no F16C");
+        }
+        let mut ok = true;
+        let mut wrong = 0u64;
+        let mut first = None;
+        for h in 0..=u16::MAX {
+            let (cpu, model) = (unsafe { half_cpu::to_single(h) }, half::to_single(h));
+            if cpu != model {
+                wrong += 1;
+                first.get_or_insert((h, cpu, model));
+            }
+        }
+        match first {
+            None => println!("to a single: the CPU's for every one of the 65,536 halves"),
+            Some((h, cpu, model)) => println!("to a single: {wrong} differ; the first: {h:04x}, the CPU's {cpu:08x}, the function's {model:08x}"),
+        }
+        ok &= wrong == 0;
+        // The byte's own four roundings, then MXCSR's four by the byte's value 4.
+        for way in 0..8u32 {
+            let (byte, mode) = if way < 4 { (way as u8, way as u8) } else { (4, way as u8 - 4) };
+            unsafe { half_cpu::round_by(if way < 4 { 0 } else { mode as u32 }) };
+            let (mut wrong, mut first) = (0u64, None);
+            for x in 0..=u32::MAX {
+                let (cpu, model) = (unsafe { half_cpu::to_half(x, byte) }, half::to_half(x, mode));
+                if cpu != model {
+                    wrong += 1;
+                    first.get_or_insert((x, cpu, model));
+                }
+            }
+            unsafe { half_cpu::round_by(0) };
+            let how = ["to the nearest", "down", "up", "toward zero"][mode as usize];
+            let by = if way < 4 { "by the byte" } else { "by MXCSR" };
+            match first {
+                None => println!("to a half, {how}, {by}: the CPU's for every one of the 4,294,967,296 singles"),
+                Some((x, cpu, model)) => println!("to a half, {how}, {by}: {wrong} differ; the first: {x:08x}, the CPU's {cpu:04x}, the function's {model:04x}"),
+            }
+            ok &= wrong == 0;
+        }
+        ok
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    fail(format_args!("half {args:?}: the conversions are the CPU's own, and this is not an x86-64 host"))
+}

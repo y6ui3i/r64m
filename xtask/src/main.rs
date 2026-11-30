@@ -789,6 +789,7 @@ fn main() {
         "vectors" => oracle::vectors(args),
         "approx" => oracle::approx(&args),
         "strings" => oracle::strings(&args),
+        "half" => oracle::half(&args),
         "step" => oracle::step(&args),
         "waits" => {
             print!("{}", who_waits());
