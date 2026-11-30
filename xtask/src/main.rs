@@ -15,6 +15,11 @@
 //!                                      the measure: GCC compiling, NetHack built, Python
 //!                                      started, each a number of times, by this tree's r64m
 //!                                      and, in turn with it, another's
+//!   cargo xtask oracle HOST [--write DIR] [NAME ...]
+//!                                      the traces of g64m's cases taken on an x86-64
+//!                                      Linux host (an ssh name) by `xtask step`, which
+//!                                      is the real CPU stepped, and compared with those
+//!                                      kept (xtask/src/oracle.rs)
 //!
 //! The same commands are what the CI runs (.github/workflows/ci.yml): what passes
 //! here passes there.
@@ -24,6 +29,8 @@
 //! container tests start r64m inside an x86-64 image, where there is no C library
 //! of the host's to link to. The primitives and the traces need g64m's checkout
 //! (beside this one, or where `R64M_G64M` says) and, for the traces, `nasm`.
+
+mod oracle;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
@@ -750,7 +757,7 @@ fn changed() {
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        fail("test | guest | changed | images | container | ci | install | uninstall | status | waits | bench (see xtask/src/main.rs)");
+        fail("test | guest | changed | images | container | ci | install | uninstall | status | waits | bench | oracle (see xtask/src/main.rs)");
     }
     let command = args.remove(0);
     let ok = match command.as_str() {
@@ -773,6 +780,8 @@ fn main() {
         "install" => in_the_kernels_world("registers"),
         "uninstall" => in_the_kernels_world("unregisters"),
         "status" => in_the_kernels_world("says"),
+        "oracle" => oracle::oracle(args),
+        "step" => oracle::step(&args),
         "waits" => {
             print!("{}", who_waits());
             true

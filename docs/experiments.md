@@ -8303,3 +8303,56 @@ run, `--interpret`, the Mac, while other work ran on it):
   run with its start). The x87's function is 3,400 bytes and the string
   instructions' 3,880, each one function as `sse` was; whether they pay the same
   way was not looked at.
+
+## R102: the oracle in Rust (2026-11-30)
+
+The second step of 0022. The traces there are (g64m's `tests/expected64`, 39 of
+them) were taken by g64m's `tools/oracle/step64.c`: a program stepped by ptrace on
+an x86-64 Linux host, one line of registers and flags a step. 0012 said that when a
+trace has to be taken again or a new one taken the oracle is written again in Rust.
+New instructions need new traces, so now.
+
+- **Hypothesis**: an oracle in Rust (a command of `xtask`, built for x86-64 Linux,
+  no crate from outside: the C library's calls declared by hand) writes, for every
+  one of the 39 cases on hal, the bytes the C oracle writes there today. And both
+  write the bytes kept in g64m, unless the machine or its kernel is not the one
+  they were taken on: so the C oracle is run on hal first, as it is, to know which
+  of the old traces hal still gives.
+- **What is changed from before**: the language and where it lives. Nothing of
+  what it prints: the line grows YMM and the whole of MXCSR only with the cases
+  that need them (0022, point 4), in a later step.
+- **Next move for each result**:
+  - Rust's = C's on hal for all 39, and = g64m's kept traces → a pull request; new
+    cases are taken with it from here on
+  - C's on hal differs from a kept trace → said which and in what field (another
+    CPU's undefined flag, a kernel's different start): the Rust oracle is held to
+    the C oracle on hal, and what to do about the kept trace is the owner's
+  - Rust's differs from C's → the Rust oracle is wrong: fixed
+  - Two runs of one case differ → that case is no trace; said
+- **Cut-off**: today.
+
+**Result (2026-11-30, hal): the Rust oracle writes what the C oracle writes, and
+both write the traces kept. New traces are taken with it from here on.**
+
+(The card said 53 cases: a miscount, the folder's other files with them. There are
+39: 37 in assembly and 2 in C.)
+
+- The control first: g64m's `step64.c` as it is, built on hal today, each of the 39
+  cases twice. The two runs are the same for every case, and every one is the
+  trace kept in g64m, byte for byte. hal and its kernel (7.0.0-43) give what was
+  kept.
+- `cargo xtask oracle hal`: `xtask` built on the Mac for x86-64 Linux with musl,
+  copied to hal with the cases, `xtask step` run on each twice: 39 of 39 are the
+  trace kept, 123,226 lines in all, the nine with XMM registers among them.
+- What no case reaches, tried by hand with two programs made for it (an invalid
+  opcode, a store to address 0), with and without `-x`: the lines before the
+  signal, the message (`signal 4`, `signal 11`) and the exit code are the C
+  oracle's.
+- As the C oracle, and to be changed when the faults are taken on hal (0022, point
+  4): a program ended by a signal leaves the code 0 and its trace says nothing of
+  the signal but on standard error.
+- No crate from outside: `fork`, `execve`, `waitpid`, `ptrace` and four more of the
+  C library's are declared in `xtask/src/oracle.rs`, with the kernel's layout of
+  the registers.
+- Not done here: the line does not grow (YMM, the whole of MXCSR), and no trace is
+  kept in this repository yet. Both come with the first new cases.
