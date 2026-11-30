@@ -392,6 +392,7 @@ fn main() {
     } else {
         std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "/proc/self/exe".to_string())
     };
+    system.set_auxv(elf::aux_vector(&mem, rsp));
     system.options = own_options;
     system.program = std::fs::canonicalize(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| path.clone());
     let mut lines = std::io::BufWriter::new(std::io::stdout().lock());
