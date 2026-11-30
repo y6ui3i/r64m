@@ -290,6 +290,11 @@ fn main() {
     // interpreter's.
     let asked_jit = option("--jit") || jit_check;
     let interpret = option("--interpret");
+    // The table's rows, for the tests that hold each to the real machine (R103).
+    if args.first().is_some_and(|a| a == "--rows") {
+        print!("{}", cpu::rows());
+        return;
+    }
     let trace_xmm = args.first().is_some_and(|a| a == "--trace-xmm");
     let trace = trace_xmm || args.first().is_some_and(|a| a == "--trace");
     if trace {

@@ -1,0 +1,98 @@
+//! Every row of the instruction table held to the real CPU (ADR 0022, point 4; R103).
+//!
+//! `r64m --rows` lists the rows. For each, `vectors/gen.rs` makes a program that runs
+//! the row's instruction over many operands; `tests/vectors/NAME.trace.gz` is that
+//! program's trace taken on an x86-64 machine by the oracle (`cargo xtask vectors
+//! HOST`). A row is right when `r64m --trace-xmm` prints that trace, byte for byte.
+//! A row with no trace fails: the table is the list of what is to be tested.
+
+#[path = "vectors/gen.rs"]
+mod generator;
+
+use libtest_mimic::{Arguments, Failed, Trial};
+use std::path::Path;
+use std::process::Command;
+
+/// Rows by their case's name that are held another way, and how.
+const BY_HAND: [(&str, &str); 4] = [
+    ("v_0f_0_ae", "group 15: the trace x_fxsave, written by hand"),
+    ("v_0f_1_ae", "group 15: the trace x_fxsave, written by hand"),
+    ("v_0f_2_ae", "group 15: the trace x_fxsave, written by hand"),
+    ("v_0f_3_ae", "group 15: the trace x_fxsave, written by hand"),
+];
+
+/// Rows known not to be the real CPU's yet, and what each waits for.
+const NOT_YET: [(&str, &str); 0] = [];
+
+fn output(cmd: &mut Command) -> Result<Vec<u8>, Failed> {
+    let out = cmd.output().map_err(|e| format!("{cmd:?}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("{cmd:?}: {}\n{}", out.status, String::from_utf8_lossy(&out.stderr).trim_end()).into());
+    }
+    Ok(out.stdout)
+}
+
+fn case(row: &generator::Row) -> Result<(), Failed> {
+    let name = row.case();
+    let program = generator::program(row).ok_or("no program is made for this row")?;
+    let built = Path::new(env!("CARGO_TARGET_TMPDIR")).join(&name);
+    std::fs::write(&built, program).map_err(|e| format!("{}: {e}", built.display()))?;
+    let kept = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors").join(format!("{name}.trace.gz"));
+    if !kept.exists() {
+        return Err(format!("no trace from the real machine for {} ({name}): `cargo xtask vectors HOST` takes it", row.name).into());
+    }
+    let expected = output(Command::new("gzip").arg("-dc").arg(&kept))?;
+    let out = Command::new(env!("CARGO_BIN_EXE_r64m")).arg("--trace-xmm").arg(&built).output().map_err(|e| format!("r64m: {e}"))?;
+    if out.stdout == expected && out.status.code() == Some(0) {
+        return Ok(());
+    }
+    // Where the two part: the line, and the fields that differ.
+    let (expected, got) = (String::from_utf8_lossy(&expected), String::from_utf8_lossy(&out.stdout));
+    let (mut e, mut g) = (expected.lines(), got.lines());
+    let mut line = 1;
+    let mut differ = 0;
+    let mut first = String::new();
+    loop {
+        match (e.next(), g.next()) {
+            (Some(a), Some(b)) if a == b => {}
+            (Some(a), Some(b)) => {
+                differ += 1;
+                if first.is_empty() {
+                    let fields: Vec<String> = a.split(' ').zip(b.split(' ')).filter(|(x, y)| x != y).map(|(x, y)| format!("{x} -> {}", y.split_once('=').map_or(y, |(_, v)| v))).collect();
+                    first = format!("line {line}: {}", if fields.is_empty() { format!("the real machine's `{}`, r64m's `{}`", &a[a.len().min(330)..], &b[b.len().min(330)..]) } else { fields.join(", ") });
+                }
+            }
+            (Some(_), None) => {
+                first = if first.is_empty() { format!("r64m stopped after line {}", line - 1) } else { first };
+                break;
+            }
+            (None, Some(_)) => {
+                first = if first.is_empty() { format!("r64m went on after the trace's last line, {}", line - 1) } else { first };
+                break;
+            }
+            (None, None) => break,
+        }
+        line += 1;
+    }
+    Err(format!("{} (0F map `{}`, prefix {}, opcode {:02X}): {differ} lines differ; {first}\n  r64m ended with {}: {}", row.name, row.map, row.pp, row.op, out.status, String::from_utf8_lossy(&out.stderr).trim_end()).into())
+}
+
+fn main() {
+    let args = Arguments::from_args();
+    let listed = Command::new(env!("CARGO_BIN_EXE_r64m")).arg("--rows").output().expect("r64m --rows");
+    let rows = generator::rows(&String::from_utf8_lossy(&listed.stdout));
+    assert!(!rows.is_empty(), "r64m --rows listed nothing");
+    let mut trials = Vec::new();
+    for row in rows {
+        let name = row.case();
+        let by_hand = BY_HAND.iter().find(|(n, _)| *n == name);
+        let waits = NOT_YET.iter().find(|(n, _)| *n == name);
+        let label = match (by_hand, waits) {
+            (Some((_, how)), _) => format!("{name} {} (held by {how})", row.name),
+            (_, Some((_, what))) => format!("{name} {} (waits for {what})", row.name),
+            _ => format!("{name} {}", row.name),
+        };
+        trials.push(Trial::test(label, move || case(&row)).with_ignored_flag(by_hand.is_some() || waits.is_some()));
+    }
+    libtest_mimic::run(&args, trials).exit();
+}

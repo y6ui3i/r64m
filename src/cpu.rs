@@ -14,6 +14,7 @@
 use std::cell::Cell;
 use crate::mem::{Access, Fault, Mem};
 
+mod approx;
 mod sse;
 mod x87;
 
@@ -112,6 +113,11 @@ impl Cpu {
             kick: 0,
         }
     }
+}
+
+/// The instructions the table holds (`src/cpu/sse.rs`), a line each.
+pub fn rows() -> String {
+    sse::rows()
 }
 
 /// What CPUID says the processor has (leaf 1, EDX): FPU TSC CX8 CMOV CLFLUSH MMX

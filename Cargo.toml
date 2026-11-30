@@ -21,6 +21,10 @@ name = "trace"
 harness = false
 
 [[test]]
+name = "vectors"
+harness = false
+
+[[test]]
 name = "prim"
 harness = false
 
