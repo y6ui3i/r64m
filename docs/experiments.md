@@ -9365,3 +9365,24 @@ register), RDTSCP (`0F 01 F9`), and RDFSBASE, RDGSBASE, WRFSBASE, WRGSBASE
 - **Next move for each result**: hal's lines for FSGSBASE are r64m's → kept; not →
   put right. Said of the other two what is not held.
 - **Cut-off**: today.
+
+**Result (2026-11-30, hal and the Mac): written; FSGSBASE's four are hal's on every
+line.**
+
+- `v_fsgsbase` (a case not made from a row): each base read as the program begins,
+  written from a register at three addresses and read back with REX.W and
+  without, memory read through `fs:` and `gs:`, and the 32-bit write from a
+  register whose upper half is not zero. hal's on every line as first written.
+  The test `vectors`: 286 of 286.
+- RDRAND and RDTSCP, by a unit test, what is theirs: RDRAND writes 16, 32 or 64
+  bits as the operand's size says (the rest of a register of 16 kept, of 32
+  cleared), sets CF and clears the other five flags; two numbers of 64 bits were
+  not the same. RDTSCP gives RDTSC's time and a processor's number in ECX. The
+  numbers themselves are the host's (its source of random bytes; its kernel's
+  number for the processor the thread is on), not an Ivy Bridge's, as they
+  cannot be.
+- Not asked of hal: `0F C7` with a register and another field than /6 (r64m: no
+  instruction, by the manual: RDSEED is not an Ivy Bridge's); a base that is not
+  an address (r64m: a general protection fault, by the manual). Both end in a
+  signal: with the faults.
+- CPUID does not say any of the three yet.
