@@ -152,6 +152,17 @@ pub unsafe extern "C" fn enter(cpu: *mut Cpu, code: *const u8, base: *mut u8, ta
         "ldrb w17, [x19, #{used}]",
         "orr w17, w17, #2",
         "strb w17, [x19, #{used}]",
+        // And what the blocks' float arithmetic raised in the host's flags is added
+        // to MXCSR's (R116): an invalid operation as it is, and a division by zero, a
+        // result too large, one too small, one not exact each one place up. (The
+        // host has no flag for a denormal operand: blocks do not raise that one.)
+        "mrs x17, fpsr",
+        "and w0, w17, #0x1e",
+        "and w17, w17, #1",
+        "orr w17, w17, w0, lsl #1",
+        "ldr w0, [x19, #{mxcsr}]",
+        "orr w0, w0, w17",
+        "str w0, [x19, #{mxcsr}]",
         "ldp d8, d9, [sp, #{kept}]",
         "ldp d10, d11, [sp, #{kept} + 16]",
         "ldp d12, d13, [sp, #{kept} + 32]",
@@ -171,6 +182,7 @@ pub unsafe extern "C" fn enter(cpu: *mut Cpu, code: *const u8, base: *mut u8, ta
         ran = const offset_of!(Cpu, ran),
         xmm = const offset_of!(Cpu, xmm),
         used = const offset_of!(Cpu, in_use),
+        mxcsr = const offset_of!(Cpu, mxcsr),
         out = const offset_of!(Cpu, way_out),
         kick = const offset_of!(Cpu, kick),
         loaded = const XMM_LOADED,

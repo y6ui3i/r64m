@@ -113,16 +113,42 @@ decision changes neither; both are named under "Not yet".
 
 ## Not yet
 
-- **The sticky flags of MXCSR** (inexact and the rest). The interpreter does not raise
-  them. A program that reads them (`fetestexcept`) is wrong in both alike; when one is
-  met, the interpreter is put right first and blocks after, perhaps from the host's
-  FPSR, which keeps the same six.
-- **Rounding other than to nearest** for arithmetic: the same; the host's FPCR has the
-  same four modes.
+- (Done, R116: **the sticky flags of MXCSR**, and **rounding other than to nearest**
+  with MXCSR's two bits for denormals. See below.)
 - **Exceptions that are not masked**: a program that unmasks one gets no signal.
 - **Packed floating point** (ADDPD and the rest): by the count, with the packed
   integers.
 - **Loading only the XMM registers a block uses**: if 1's price shows in the race.
+
+## MXCSR in blocks (R116, 2026-11-30)
+
+The interpreter's floats are done on whole numbers under MXCSR as it is, flags and
+all (`cpu/soft.rs`, held to the real CPU's instructions on a thousand million
+operands). Blocks keep the host's instruction, with three rules:
+
+1. **Where MXCSR is not as a new program has it, a block that uses the XMM
+   registers is the interpreter's.** A block's arithmetic rounds to the nearest and
+   takes denormals as they are. Where MXCSR asks for another rounding, for
+   denormals as zeros or for results flushed to zero, the block leaves at its
+   beginning (the test is where the registers are loaded, once for each way in: MXCSR
+   changes only by instructions the interpreter runs). The host could round the
+   other three ways itself; it has no equal of x86's two bits for denormals, and
+   one rule for all was taken. A program that runs long so is slow in its floats
+   until that is counted and done otherwise.
+2. **The flags are the host's, added to MXCSR on the way out.** The host's FPSR is
+   cleared where the registers are loaded and read where they are stored: invalid,
+   division by zero, too large, too small, not exact. Where x86 raises one that the
+   host's instruction does not, the instruction is the interpreter's: a comparison
+   or a smaller-or-larger of what is not a number, and a conversion to 32 bits
+   whose value does not fit.
+3. **A block does not raise the flag for a denormal operand.** The host has none.
+   The check of a block against the interpreter (`--jit-check`) compares MXCSR
+   without that flag, and says so where it does. A program that asks for it after
+   a block gets less than the real machine gives; none is known that asks.
+
+What is not exact still, and not seen by any test: the host says a result is too
+small before it is rounded and x86 after, which differ for a result that rounds up
+to the smallest normal number; the interpreter has x86's.
 
 ## Consequences
 

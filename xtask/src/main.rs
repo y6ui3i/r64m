@@ -790,6 +790,7 @@ fn main() {
         "approx" => oracle::approx(&args),
         "strings" => oracle::strings(&args),
         "half" => oracle::half(&args),
+        "float" => oracle::float(&args),
         "step" => oracle::step(&args),
         "waits" => {
             print!("{}", who_waits());

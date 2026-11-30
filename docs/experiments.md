@@ -9253,3 +9253,104 @@ interrupted.**
 - Not tried: a frame whose marks a handler has taken away (the kernel then
   restores FXSAVE's part alone, and so does r64m, by reading); a handler that
   clears the upper halves' bit in the header.
+
+## R116: MXCSR: rounding, the denormals' two bits, and the six flags, in arithmetic first (2026-11-30)
+
+Owed since 0015 ("Not yet"): the interpreter's arithmetic rounds to the nearest
+whatever MXCSR says, takes a denormal as it is whatever MXCSR says, and raises none
+of the six sticky flags. A program that rounds another way, or asks afterwards
+whether a result was exact (glibc's `fma` without the FMA instructions does, by the
+flag), is told wrongly. In three steps: (a) addition, subtraction, multiplication,
+division and the square root, of singles and doubles; (b) the rest (comparisons,
+the smaller and the larger, conversions, ROUND, the dot products); (c) blocks.
+
+**(a)**
+
+- **What is built**: the five as a function of their operands and MXCSR, giving
+  the result and the flags (`src/cpu/soft.rs`): the arithmetic done on whole
+  numbers, rounded once, so that it is the same on any host. And `xtask float
+  check` on hal: the CPU's ADDSS, SUBSS, MULSS, DIVSS, SQRTSS and their SD
+  forms, each with MXCSR set to every rounding, with and without each of the
+  denormals' two bits, on operands of every kind (zeros, denormals, the smallest
+  and largest numbers, infinities, quiet and signalling not-numbers, numbers
+  that cancel, any bits), the result and the six flags against the function.
+- **Hypothesis**: written from IEEE 754 and the manual, the function is the
+  CPU's but in what the manual leaves thin: which flags come up together (a
+  denormal operand beside a not-number, beside a division by zero), whether
+  flushing to zero takes an exact tiny result, when exactly underflow is flagged.
+- **Next move for each result**: the function put right from each operand that
+  differs, until none does over a thousand million tried; then the interpreter
+  uses it, the trace's line shows MXCSR whole, and the float rows' cases are
+  taken again (with more not-numbers, and MXCSR set otherwise in some trials).
+- **Cut-off**: today.
+
+**Result of (a), and of (b) and (c) done with it (2026-11-30, hal and the Mac): the
+interpreter's floats are the CPU's under MXCSR, flags and all; blocks keep the
+host's instruction where MXCSR is as a new program has it, and their flags are
+added on the way out.**
+
+- **The model** (`src/cpu/soft.rs`): addition, subtraction, multiplication,
+  division and the square root; the smaller and the larger; the comparisons by
+  all 32 predicates; COMISS and UCOMISS; whole numbers to floats and back, rounded
+  and cut; singles to doubles and back; ROUND; and F16C's two, which are the same
+  conversion with a third format. Every float instruction of the table goes
+  through it.
+- **Held to hal by `xtask float check`**: a thousand million operands for the five
+  of arithmetic and a thousand million for the rest (22 minutes), under every
+  rounding and each of MXCSR's two bits for denormals, singles and doubles: the
+  result and the six flags are the CPU's for all. Written from IEEE 754 and the
+  manual, the model was the CPU's but in three places, each found in the first
+  thirty million and put right:
+  - a denormal divided by zero raises the division's flag alone, not the
+    denormal's with it;
+  - the smaller or the larger of two, where denormals are taken as zeros and the
+    one that comes out is a denormal: a zero of its sign comes out; and so too
+    where the second operand comes out because one is not a number.
+- **F16C's two**, seen by their cases first: a denormal of 16 bits is not flagged
+  and is not taken as a zero whatever MXCSR says; and a single too small for 16
+  bits becomes a denormal of 16 bits whatever MXCSR says of flushing to zero.
+  (`src/cpu/half.rs` of R113 is gone: the model has them. `xtask half check` now
+  holds them with their flags under MXCSR's two bits as well.)
+- **The trace's line** has MXCSR whole with `-y` and `--trace-ymm`. The float rows'
+  cases set MXCSR anew before each instruction (as a new program has it; each
+  other rounding; denormals as zeros; flushing to zero; both) and have operands
+  that are floats of every kind (R105's debt: more not-numbers). 66 traces were
+  taken again; the other 219 are the bytes they were. The test `vectors`: 285 of
+  285.
+- **(c) Blocks** (ADR 0015, a section added): a block that uses the XMM registers
+  leaves at its beginning where MXCSR asks for another rounding or for either of
+  its two bits for denormals; the host's flags are cleared where the registers
+  are loaded and added to MXCSR's on the way out; a comparison or a
+  smaller-or-larger of what is not a number, and a conversion to 32 bits that
+  does not fit, are the interpreter's (x86 raises a flag there that the host's
+  instruction does not, or gives another value). The flag for a denormal operand
+  is not raised by a block: the check of a block against the interpreter compares
+  MXCSR without it.
+- Before this the interpreter raised no flag at all, and rounded to the nearest
+  whatever MXCSR said: a fault of a year's standing, in every program that asks.
+- Everything: 139 unit tests (the blocks against the interpreter, MXCSR with
+  them), 116 traces, 39 primitives, 285 rows; the container suites by the
+  interpreter, the JIT and the checked JIT, 405 pass; `cargo xtask ci` 714 pass, 0
+  fail; the guest's `signals` by the three ways in a Linux container.
+- **Not done, said**:
+  - An exception that is not masked delivers no signal (0015's "Not yet", still).
+  - Blocks: the flag for a denormal operand; and "too small" said by the host
+    before rounding where x86 says it after (a result that rounds up to the
+    smallest normal number): not seen by any test, the interpreter has x86's.
+  - A program that runs long with MXCSR not as a new program has it (the fast-math
+    setting: denormals as zeros and flushing to zero) has its floats by the
+    interpreter: right, and slow. To be counted when the images are measured.
+- **What it costs** (the Mac, the host's count of cycles for a whole run, against
+  the build of R101): by the interpreter alone the float primitives are slower,
+  being done on whole numbers: `p_dbl_arith` 1.27 G cycles before and 1.96 G now,
+  `p_float` 1.32 and 2.05, `p_dbl_conv` 2.01 and 2.70, `p_dbl_cmp` 2.03 and 2.53;
+  `p_loop`, which has no floats, 0.68 and 0.70. By blocks, as programs run:
+  `p_dbl_arith` 0.055 G and 0.055 G, `p_float` 0.051 and 0.052: the same.
+- **Both checks run again in full on hal after the last change** (the zero that
+  comes out of the smaller and the larger, which had been followed by sixty
+  million operands only): `xtask float check 1000`, a thousand million operands,
+  the CPU's result and flags on every one in all 32 of its lines (19 minutes);
+  and `xtask half check`, under each of MXCSR's two bits for denormals and both:
+  every one of the 65,536 to a single, and every one of the 4,294,967,296
+  singles to 16 bits by each of the four roundings, given by the byte and given
+  by MXCSR (36 lines, 44 minutes).

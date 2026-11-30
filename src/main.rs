@@ -174,7 +174,8 @@ fn trace_line(out: &mut impl Write, c: &cpu::Cpu) -> std::io::Result<()> {
     write!(out, " F={:08X}", c.rflags)
 }
 
-/// What `--trace-xmm` adds to a line: MXCSR without its six status bits, and each XMM
+/// What `--trace-xmm` adds to a line: MXCSR without its six status bits (with
+/// `--trace-ymm`, with them), and each XMM
 /// register as `X3=high:low`, each only when it is not what it was on the line before.
 struct SeenXmm {
     mxcsr: u32,
@@ -186,8 +187,10 @@ struct SeenXmm {
 
 impl SeenXmm {
     fn line(&mut self, out: &mut impl Write, c: &cpu::Cpu) -> std::io::Result<()> {
-        if c.mxcsr & 0xffc0 != self.mxcsr {
-            self.mxcsr = c.mxcsr & 0xffc0;
+        // MXCSR without its six flags; with `--trace-ymm`, whole (R116).
+        let shown = c.mxcsr & if self.ymm.is_some() { 0xffff } else { 0xffc0 };
+        if shown != self.mxcsr {
+            self.mxcsr = shown;
             write!(out, " MXCSR={:04X}", self.mxcsr)?;
         }
         for i in 0..16 {

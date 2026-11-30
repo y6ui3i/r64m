@@ -16,7 +16,7 @@ use crate::mem::{Access, Fault, Mem};
 
 mod aes;
 mod approx;
-mod half;
+mod soft;
 mod sse;
 mod strings;
 mod x87;
