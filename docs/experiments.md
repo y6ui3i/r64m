@@ -9340,5 +9340,9 @@ added on the way out.**
   - A program that runs long with MXCSR not as a new program has it (the fast-math
     setting: denormals as zeros and flushing to zero) has its floats by the
     interpreter: right, and slow. To be counted when the images are measured.
-  - How much slower the interpreter's floats are for being done on whole numbers
-    was not measured.
+- **What it costs** (the Mac, the host's count of cycles for a whole run, against
+  the build of R101): by the interpreter alone the float primitives are slower,
+  being done on whole numbers: `p_dbl_arith` 1.27 G cycles before and 1.96 G now,
+  `p_float` 1.32 and 2.05, `p_dbl_conv` 2.01 and 2.70, `p_dbl_cmp` 2.03 and 2.53;
+  `p_loop`, which has no floats, 0.68 and 0.70. By blocks, as programs run:
+  `p_dbl_arith` 0.055 G and 0.055 G, `p_float` 0.051 and 0.052: the same.
