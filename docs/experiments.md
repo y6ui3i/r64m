@@ -8458,3 +8458,29 @@ Their forms with MMX registers (no prefix) are not written, as no MMX form is.
   - hal refuses one (a signal in the oracle) → the row is not Ivy Bridge's: taken
     out, said
 - **Cut-off**: today.
+
+**Result (2026-11-30, hal and the Mac): the sixteen are hal's on every line, as
+first written.**
+
+- The table has three maps (`MAP_0F`, `MAP_0F38`, `MAP_0F3A`); `0F 38` and `0F 3A`
+  are handed to it; `r64m --rows` lists 191 rows. Sixteen new rows, eight
+  functions.
+- `cargo xtask vectors hal`: 187 traces taken (the four of group 15 have none),
+  none ended by a signal. The 171 there were came out the same bytes as before.
+  The test: 187 of 187.
+- Since they passed at once, whether the cases can fail was tried: four faults put
+  in by hand, one at a time. PMULHRSW without its rounding: its row failed (70
+  lines). PSHUFB without the zeroing by the top bit: its row (76). PABS with the
+  most negative element kept within range: its three rows (8, 2 and 2 lines).
+  PALIGNR wrong at byte 31: its row, by 2 lines only.
+- That last showed a weakness of the cases, not of r64m: the byte after the
+  operands was any byte, so a count of bytes was under 32 one time in eight. The
+  generator now gives a small byte (under 40) every third trial. Seven traces
+  that were kept changed with it (SHUFPS, PSHUFD, PSHUFHW, PSHUFLW, the three
+  shifts by a constant) and were taken again; the seven others with a byte are
+  the same lines as before, their byte's low three bits being what they were.
+  PALIGNR's fault is then found by 6 lines.
+- Everything (`cargo xtask ci`, the Mac): 612 pass, 0 fail.
+- Not done: CPUID does not say SSSE3 (0022: raised once, at the end), so no
+  program that asks uses these yet, and no image has run them. The JIT has none
+  of them: a block ends there.

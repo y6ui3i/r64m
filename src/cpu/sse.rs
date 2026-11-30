@@ -636,8 +636,10 @@ pub(super) static MAP_0F: &[Row] = &[
 /// operands, whether a byte follows, and the name.
 pub fn rows() -> String {
     let mut text = String::new();
-    for row in MAP_0F {
-        text += &format!("0f {} {:02x} {:?} {} {}\n", row.pp, row.op, row.ops, (row.after == After::ModrmByte) as u8, row.name);
+    for (map, rows) in MAPS {
+        for row in rows {
+            text += &format!("{map} {} {:02x} {:?} {} {}\n", row.pp, row.op, row.ops, (row.after == After::ModrmByte) as u8, row.name);
+        }
     }
     text
 }
@@ -657,15 +659,70 @@ const fn index(rows: &[Row]) -> [u8; 1024] {
     at
 }
 
-static INDEX_0F: [u8; 1024] = index(MAP_0F);
+/// The map behind 0F 38h. (Its instructions without a prefix are of MMX registers,
+/// and not written: see the head of this file.)
+#[rustfmt::skip]
+pub(super) static MAP_0F38: &[Row] = &[
+    row(1, 0x00, "pshufb", Ops::VW, |r, f| r.pshufb(f)),
+    row(1, 0x01, "phaddw", Ops::VW, |r, f| r.across(f)), row(1, 0x02, "phaddd", Ops::VW, |r, f| r.across(f)),
+    row(1, 0x03, "phaddsw", Ops::VW, |r, f| r.across(f)), row(1, 0x04, "pmaddubsw", Ops::VW, |r, f| r.pmaddubsw(f)),
+    row(1, 0x05, "phsubw", Ops::VW, |r, f| r.across(f)), row(1, 0x06, "phsubd", Ops::VW, |r, f| r.across(f)),
+    row(1, 0x07, "phsubsw", Ops::VW, |r, f| r.across(f)),
+    row(1, 0x08, "psignb", Ops::VW, |r, f| r.psign(f)), row(1, 0x09, "psignw", Ops::VW, |r, f| r.psign(f)),
+    row(1, 0x0a, "psignd", Ops::VW, |r, f| r.psign(f)), row(1, 0x0b, "pmulhrsw", Ops::VW, |r, f| r.pmulhrsw(f)),
+    row(1, 0x1c, "pabsb", Ops::VW, |r, f| r.pabs(f)), row(1, 0x1d, "pabsw", Ops::VW, |r, f| r.pabs(f)),
+    row(1, 0x1e, "pabsd", Ops::VW, |r, f| r.pabs(f)),
+];
 
-/// The row of the map behind 0Fh for this prefix and opcode, if there is one.
+/// The map behind 0F 3Ah: every instruction of it has a byte after its operands.
+#[rustfmt::skip]
+pub(super) static MAP_0F3A: &[Row] = &[
+    byte(1, 0x0f, "palignr", Ops::VW, |r, f| r.palignr(f)),
+];
+
+/// The maps, each with the bytes it is behind as `r64m --rows` writes them.
+static MAPS: [(&str, &[Row]); 3] = [("0f", MAP_0F), ("0f38", MAP_0F38), ("0f3a", MAP_0F3A)];
+
+static INDEX_0F: [u8; 1024] = index(MAP_0F);
+static INDEX_0F38: [u8; 1024] = index(MAP_0F38);
+static INDEX_0F3A: [u8; 1024] = index(MAP_0F3A);
+
+/// The row of a map (0 behind 0Fh, 1 behind 0F 38h, 2 behind 0F 3Ah) for this prefix
+/// and opcode, if there is one.
 #[inline]
-fn find(pp: u8, op: u8) -> Option<&'static Row> {
-    match INDEX_0F[(pp as usize) << 8 | op as usize] {
+fn find(map: usize, pp: u8, op: u8) -> Option<&'static Row> {
+    let (index, rows) = match map {
+        0 => (&INDEX_0F, MAP_0F),
+        1 => (&INDEX_0F38, MAP_0F38),
+        _ => (&INDEX_0F3A, MAP_0F3A),
+    };
+    match index[(pp as usize) << 8 | op as usize] {
         0 => None,
-        n => Some(&MAP_0F[n as usize - 1]),
+        n => Some(&rows[n as usize - 1]),
     }
+}
+
+/// A lane as its sixteen bytes, and back.
+fn bytes_of(x: Lane) -> [u8; 16] {
+    ((x[1] as u128) << 64 | x[0] as u128).to_le_bytes()
+}
+
+fn lane_of(b: [u8; 16]) -> Lane {
+    let x = u128::from_le_bytes(b);
+    [x as u64, (x >> 64) as u64]
+}
+
+/// A lane's elements of `w` bits (8, 16 or 32), each with its sign, lowest first.
+fn elements(x: Lane, w: u32) -> Vec<i64> {
+    let whole = (x[1] as u128) << 64 | x[0] as u128;
+    (0..128 / w).map(|i| sxl((whole >> (i * w)) as u64, w)).collect()
+}
+
+/// And a lane of such elements, each cut to its width.
+fn lane_from(elements: &[i64], w: u32) -> Lane {
+    let mask = (1u128 << w) - 1;
+    let whole = elements.iter().enumerate().fold(0u128, |all, (i, &e)| all | (e as u128 & mask) << (i as u32 * w));
+    [whole as u64, (whole >> 64) as u64]
 }
 
 /// One lane of 128 bits, low word first.
@@ -674,6 +731,15 @@ type Lane = [u64; 2];
 impl Run<'_> {
     /// An instruction behind 0Fh that `is` this file's: its row found and run.
     pub(super) fn sse(&mut self, op: u8) -> R<()> {
+        self.in_map(0, op)
+    }
+
+    /// An instruction behind 0F 38h (`second` 38h) or 0F 3Ah.
+    pub(super) fn sse_behind(&mut self, second: u8, op: u8) -> R<()> {
+        self.in_map(if second == 0x38 { 1 } else { 2 }, op)
+    }
+
+    fn in_map(&mut self, map: usize, op: u8) -> R<()> {
         // Which prefix chose the instruction: 0 none, 1 66h, 2 F3h, 3 F2h.
         let pp = match (self.rep, self.p66) {
             (0xf3, _) => 2,
@@ -681,7 +747,7 @@ impl Run<'_> {
             (_, true) => 1,
             _ => 0,
         };
-        let Some(row) = find(pp, op).filter(|row| row.enc & LEGACY != 0) else {
+        let Some(row) = find(map, pp, op).filter(|row| row.enc & LEGACY != 0) else {
             return Err(self.not_written());
         };
         let f = Form { pp, op, lanes: 1, w: self.rex & 8 != 0, v: None };
@@ -1219,6 +1285,103 @@ impl Run<'_> {
         // (Every row that names this function has an opcode `pint` knows.)
         self.lanewise(f, |a, b| pint(op, a, b).unwrap_or([0; 2]))
     }
+
+    // ---- SSSE3 (R104) -----------------------------------------------------------------
+
+    /// PSHUFB: each byte of the result is the first source's byte that the second's
+    /// byte names by its low four bits, or zero where that byte's top bit is set.
+    fn pshufb(&mut self, f: &Form) -> R<()> {
+        self.lanewise(f, |a, b| {
+            let (from, by) = (bytes_of(a), bytes_of(b));
+            lane_of(std::array::from_fn(|i| if by[i] & 0x80 != 0 { 0 } else { from[(by[i] & 15) as usize] }))
+        })
+    }
+
+    /// PHADDW, PHADDD, PHADDSW, PHSUBW, PHSUBD, PHSUBSW: neighbours added or
+    /// subtracted (the lower less the higher), the first source's pairs into the
+    /// result's low half and the second's into its high half; the two that end in
+    /// SW kept within a word's range.
+    fn across(&mut self, f: &Form) -> R<()> {
+        let (w, sub, kept) = match f.op {
+            0x01 => (16, false, false),
+            0x02 => (32, false, false),
+            0x03 => (16, false, true),
+            0x05 => (16, true, false),
+            0x06 => (32, true, false),
+            _ => (16, true, true),
+        };
+        self.lanewise(f, |a, b| {
+            let mut all = elements(a, w);
+            all.extend(elements(b, w));
+            let pairs: Vec<i64> = all
+                .chunks(2)
+                .map(|p| {
+                    let r = if sub { p[0] - p[1] } else { p[0] + p[1] };
+                    if kept { r.clamp(-0x8000, 0x7fff) } else { r }
+                })
+                .collect();
+            lane_from(&pairs, w)
+        })
+    }
+
+    /// PMADDUBSW: the first source's bytes, as they are, times the second's, with
+    /// their signs; the products added in pairs and kept within a word's range.
+    fn pmaddubsw(&mut self, f: &Form) -> R<()> {
+        self.lanewise(f, |a, b| {
+            let (x, y) = (bytes_of(a), bytes_of(b));
+            let words: Vec<i64> = (0..8).map(|i| (x[2 * i] as i64 * y[2 * i] as i8 as i64 + x[2 * i + 1] as i64 * y[2 * i + 1] as i8 as i64).clamp(-0x8000, 0x7fff)).collect();
+            lane_from(&words, 16)
+        })
+    }
+
+    /// PSIGNB, PSIGNW, PSIGND: the first source's element, made negative where the
+    /// second's is negative and zero where it is zero.
+    fn psign(&mut self, f: &Form) -> R<()> {
+        let w = 8 << (f.op - 0x08);
+        self.lanewise(f, |a, b| {
+            let signed: Vec<i64> = elements(a, w).into_iter().zip(elements(b, w)).map(|(x, y)| x * y.signum()).collect();
+            lane_from(&signed, w)
+        })
+    }
+
+    /// PMULHRSW: the words' product's bits 30 to 15, rounded by bit 14.
+    fn pmulhrsw(&mut self, f: &Form) -> R<()> {
+        self.lanewise(f, |a, b| {
+            let words: Vec<i64> = elements(a, 16).into_iter().zip(elements(b, 16)).map(|(x, y)| ((x * y >> 14) + 1) >> 1).collect();
+            lane_from(&words, 16)
+        })
+    }
+
+    /// PABSB, PABSW, PABSD: the second source's elements without their signs. (The
+    /// most negative stays as it is.)
+    fn pabs(&mut self, f: &Form) -> R<()> {
+        let w = 8 << (f.op - 0x1c);
+        let mut v = self.whole_second(f)?;
+        for lane in v.iter_mut().take(f.lanes) {
+            let without: Vec<i64> = elements(*lane, w).into_iter().map(i64::abs).collect();
+            *lane = lane_from(&without, w);
+        }
+        self.put(f, self.reg, v);
+        Ok(())
+    }
+
+    /// PALIGNR: the first source above the second, as one number of 32 bytes, moved
+    /// right by the constant's count of bytes; its low sixteen.
+    fn palignr(&mut self, f: &Form) -> R<()> {
+        let b = self.whole_second(f)?;
+        let count = self.fb()? as usize;
+        let mut v = [[0; 2]; 2];
+        for k in 0..f.lanes {
+            let (high, low) = (bytes_of(self.first(f, self.reg, k)), bytes_of(b[k]));
+            v[k] = lane_of(std::array::from_fn(|i| match i + count {
+                at @ 0..16 => low[at],
+                at @ 16..32 => high[at - 16],
+                _ => 0,
+            }));
+        }
+        self.put(f, self.reg, v);
+        Ok(())
+    }
 }
 
 /// The first 416 bytes of what FXSAVE writes, from the CPU's state.
@@ -1268,13 +1431,17 @@ mod tests {
 
     #[test]
     fn every_row_of_the_table_is_reached_by_its_prefix_and_opcode() {
-        for row in MAP_0F {
-            assert!(row.pp < 4 && !row.name.is_empty());
-            assert!(is(row.op), "{}: the interpreter does not hand its opcode to this file", row.name);
-            let found = find(row.pp, row.op).expect(row.name);
-            assert!(std::ptr::eq(found, row), "{}: another row is found for it", row.name);
+        for (map, (_, rows)) in MAPS.iter().enumerate() {
+            for row in *rows {
+                assert!(row.pp < 4 && !row.name.is_empty());
+                assert!(map != 0 || is(row.op), "{}: the interpreter does not hand its opcode to this file", row.name);
+                let found = find(map, row.pp, row.op).expect(row.name);
+                assert!(std::ptr::eq(found, row), "{}: another row is found for it", row.name);
+            }
         }
-        // And nothing where there is no row: MOVAPS behind F3h is no instruction.
-        assert!(find(2, 0x28).is_none());
+        // And nothing where there is no row: MOVAPS behind F3h is no instruction,
+        // and PSHUFB without a prefix is of MMX registers.
+        assert!(find(0, 2, 0x28).is_none());
+        assert!(find(1, 0, 0x00).is_none());
     }
 }
