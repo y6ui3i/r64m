@@ -341,27 +341,6 @@ fn i32_double(v: u64) -> u64 {
 }
 
 impl Run<'_> {
-    /// Word `k` (0 low, 1 high) of the XMM register or the 128 bits of memory that r/m
-    /// names.
-    fn xq(&self, k: usize) -> R<u64> {
-        if self.md == 3 {
-            return Ok(self.c.xmm[self.rm * 2 + k]);
-        }
-        self.rd(self.ea.wrapping_add(8 * k as u64), 64)
-    }
-
-    fn xboth(&self) -> R<[u64; 2]> {
-        Ok([self.xq(0)?, self.xq(1)?])
-    }
-
-    /// The low 32 bits of the XMM register, or 32 bits of memory, that r/m names.
-    fn xs(&self) -> R<u64> {
-        if self.md == 3 {
-            return Ok(self.c.xmm[self.rm * 2] & LOW32);
-        }
-        self.rd(self.ea, 32)
-    }
-
     /// A float as a whole number: cut off, or rounded as MXCSR says (to nearest, down,
     /// up, or toward zero).
     fn round_rc(&self, v: f64, cut: bool) -> f64 {
@@ -406,27 +385,6 @@ impl Run<'_> {
         }
     }
 
-    /// The four forms of one arithmetic opcode: packed single, packed double, scalar
-    /// single, scalar double.
-    fn farith(&mut self, op: u8, p: u8, r: usize) -> R<()> {
-        let (a0, a1) = (self.c.xmm[r], self.c.xmm[r + 1]);
-        match p {
-            0 => {
-                let [b0, b1] = self.xboth()?;
-                self.c.xmm[r] = far32(op, a0, b0) | far32(op, a0 >> 32, b0 >> 32) << 32;
-                self.c.xmm[r + 1] = far32(op, a1, b1) | far32(op, a1 >> 32, b1 >> 32) << 32;
-            }
-            1 => {
-                let [b0, b1] = self.xboth()?;
-                self.c.xmm[r] = far64(op, a0, b0);
-                self.c.xmm[r + 1] = far64(op, a1, b1);
-            }
-            2 => self.c.xmm[r] = a0 & !LOW32 | far32(op, a0, self.xs()?),
-            _ => self.c.xmm[r] = far64(op, a0, self.xq(0)?),
-        }
-        Ok(())
-    }
-
     /// FXSAVE: the x87's and SSE's state in 512 bytes of memory, which is how a kernel
     /// keeps it for a program that is not running. The control and status words, a bit
     /// for each x87 register in use, MXCSR and the bits of it that exist, the eight x87
@@ -448,7 +406,7 @@ impl Run<'_> {
     /// 0F AE: FXSAVE, FXRSTOR, LDMXCSR and STMXCSR by the reg field with a memory
     /// operand; the fences with a register one, and CLFLUSH, which have nothing to do
     /// here.
-    fn group15(&mut self) -> R<()> {
+    fn group15(&mut self, _: &Form) -> R<()> {
         self.modrm(0)?;
         let field = self.reg & 7;
         if self.md == 3 {
@@ -464,375 +422,746 @@ impl Run<'_> {
         }
         Ok(())
     }
+}
 
-    /// An instruction behind 0Fh that `is` this file's.
+// ---- The table ------------------------------------------------------------------------
+
+/// An instruction of this file's as decoded: what the legacy encoding and VEX both
+/// come to (ADR 0022, point 3). The legacy prefixes fill it today; the VEX prefix
+/// will fill the same fields.
+pub(super) struct Form {
+    /// The mandatory prefix: 0 none, 1 66h, 2 F3h, 3 F2h.
+    pp: u8,
+    op: u8,
+    /// How many lanes of 128 bits the vector has: 1, or 2 for VEX.256.
+    lanes: usize,
+    /// REX.W, or VEX.W: a general register's operand is 64 bits wide.
+    w: bool,
+    /// The first source register where the encoding names one apart from the
+    /// destination (VEX.vvvv). The legacy encoding names none: the destination is
+    /// the first source. With it, the bits above the vector are zeroed.
+    v: Option<usize>,
+}
+
+/// What follows the opcode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum After {
+    /// ModRM and what it asks for.
+    Modrm,
+    /// The same and then a byte.
+    ModrmByte,
+    /// Read by the instruction's own function.
+    Own,
+}
+
+/// An encoding a row has. (VEX.128 and VEX.256 are the next two bits, when the VEX
+/// prefix is read.)
+const LEGACY: u8 = 1;
+
+type Do = for<'a, 'b, 'c> fn(&'a mut Run<'b>, &'c Form) -> R<()>;
+
+/// One instruction: in which map, behind which prefix, at which opcode; in which
+/// encodings; what follows the opcode; and what does it. A row is an instruction
+/// that exists: a prefix that selects nothing has no row.
+pub(super) struct Row {
+    pp: u8,
+    op: u8,
+    enc: u8,
+    after: After,
+    /// (Read by the tests so far: the rows are the list of what is to be tested.)
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) name: &'static str,
+    run: Do,
+}
+
+const fn row(pp: u8, op: u8, name: &'static str, run: Do) -> Row {
+    Row { pp, op, enc: LEGACY, after: After::Modrm, name, run }
+}
+
+const fn byte(pp: u8, op: u8, name: &'static str, run: Do) -> Row {
+    Row { pp, op, enc: LEGACY, after: After::ModrmByte, name, run }
+}
+
+const fn own(pp: u8, op: u8, name: &'static str, run: Do) -> Row {
+    Row { pp, op, enc: LEGACY, after: After::Own, name, run }
+}
+
+/// The map behind 0Fh.
+#[rustfmt::skip]
+pub(super) static MAP_0F: &[Row] = &[
+    row(0, 0x10, "movups", |r, f| r.mov_in(f)), row(1, 0x10, "movupd", |r, f| r.mov_in(f)),
+    row(2, 0x10, "movss", |r, f| r.mov_in(f)), row(3, 0x10, "movsd", |r, f| r.mov_in(f)),
+    row(0, 0x11, "movups", |r, f| r.mov_out(f)), row(1, 0x11, "movupd", |r, f| r.mov_out(f)),
+    row(2, 0x11, "movss", |r, f| r.mov_out(f)), row(3, 0x11, "movsd", |r, f| r.mov_out(f)),
+    row(0, 0x12, "movlps, movhlps", |r, f| r.movl_in(f)), row(1, 0x12, "movlpd", |r, f| r.movl_in(f)),
+    row(0, 0x13, "movlps", |r, f| r.movl_out(f)), row(1, 0x13, "movlpd", |r, f| r.movl_out(f)),
+    row(0, 0x14, "unpcklps", |r, f| r.unpck(f)), row(1, 0x14, "unpcklpd", |r, f| r.unpck(f)),
+    row(0, 0x15, "unpckhps", |r, f| r.unpck(f)), row(1, 0x15, "unpckhpd", |r, f| r.unpck(f)),
+    row(0, 0x16, "movhps, movlhps", |r, f| r.movh_in(f)), row(1, 0x16, "movhpd", |r, f| r.movh_in(f)),
+    row(0, 0x17, "movhps", |r, f| r.movh_out(f)), row(1, 0x17, "movhpd", |r, f| r.movh_out(f)),
+    row(0, 0x28, "movaps", |r, f| r.mov_whole_in(f)), row(1, 0x28, "movapd", |r, f| r.mov_whole_in(f)),
+    row(0, 0x29, "movaps", |r, f| r.mov_whole_out(f)), row(1, 0x29, "movapd", |r, f| r.mov_whole_out(f)),
+    row(2, 0x2a, "cvtsi2ss", |r, f| r.cvtsi2(f)), row(3, 0x2a, "cvtsi2sd", |r, f| r.cvtsi2(f)),
+    row(0, 0x2b, "movntps", |r, f| r.mov_past_cache(f)), row(1, 0x2b, "movntpd", |r, f| r.mov_past_cache(f)),
+    row(2, 0x2c, "cvttss2si", |r, f| r.cvt2si(f)), row(3, 0x2c, "cvttsd2si", |r, f| r.cvt2si(f)),
+    row(2, 0x2d, "cvtss2si", |r, f| r.cvt2si(f)), row(3, 0x2d, "cvtsd2si", |r, f| r.cvt2si(f)),
+    row(0, 0x2e, "ucomiss", |r, f| r.comi(f)), row(1, 0x2e, "ucomisd", |r, f| r.comi(f)),
+    row(0, 0x2f, "comiss", |r, f| r.comi(f)), row(1, 0x2f, "comisd", |r, f| r.comi(f)),
+    row(0, 0x50, "movmskps", |r, f| r.movmsk(f)), row(1, 0x50, "movmskpd", |r, f| r.movmsk(f)),
+    row(0, 0x51, "sqrtps", |r, f| r.arith(f)), row(1, 0x51, "sqrtpd", |r, f| r.arith(f)),
+    row(2, 0x51, "sqrtss", |r, f| r.arith(f)), row(3, 0x51, "sqrtsd", |r, f| r.arith(f)),
+    row(0, 0x52, "rsqrtps", |r, f| r.arith(f)), row(2, 0x52, "rsqrtss", |r, f| r.arith(f)),
+    row(0, 0x53, "rcpps", |r, f| r.arith(f)), row(2, 0x53, "rcpss", |r, f| r.arith(f)),
+    row(0, 0x54, "andps", |r, f| r.logic(f)), row(1, 0x54, "andpd", |r, f| r.logic(f)),
+    row(0, 0x55, "andnps", |r, f| r.logic(f)), row(1, 0x55, "andnpd", |r, f| r.logic(f)),
+    row(0, 0x56, "orps", |r, f| r.logic(f)), row(1, 0x56, "orpd", |r, f| r.logic(f)),
+    row(0, 0x57, "xorps", |r, f| r.logic(f)), row(1, 0x57, "xorpd", |r, f| r.logic(f)),
+    row(0, 0x58, "addps", |r, f| r.arith(f)), row(1, 0x58, "addpd", |r, f| r.arith(f)),
+    row(2, 0x58, "addss", |r, f| r.arith(f)), row(3, 0x58, "addsd", |r, f| r.arith(f)),
+    row(0, 0x59, "mulps", |r, f| r.arith(f)), row(1, 0x59, "mulpd", |r, f| r.arith(f)),
+    row(2, 0x59, "mulss", |r, f| r.arith(f)), row(3, 0x59, "mulsd", |r, f| r.arith(f)),
+    row(0, 0x5a, "cvtps2pd", |r, f| r.cvt_floats(f)), row(1, 0x5a, "cvtpd2ps", |r, f| r.cvt_floats(f)),
+    row(2, 0x5a, "cvtss2sd", |r, f| r.cvt_floats(f)), row(3, 0x5a, "cvtsd2ss", |r, f| r.cvt_floats(f)),
+    row(0, 0x5b, "cvtdq2ps", |r, f| r.cvt_dq_ps(f)), row(1, 0x5b, "cvtps2dq", |r, f| r.cvt_dq_ps(f)),
+    row(2, 0x5b, "cvttps2dq", |r, f| r.cvt_dq_ps(f)),
+    row(0, 0x5c, "subps", |r, f| r.arith(f)), row(1, 0x5c, "subpd", |r, f| r.arith(f)),
+    row(2, 0x5c, "subss", |r, f| r.arith(f)), row(3, 0x5c, "subsd", |r, f| r.arith(f)),
+    row(0, 0x5d, "minps", |r, f| r.arith(f)), row(1, 0x5d, "minpd", |r, f| r.arith(f)),
+    row(2, 0x5d, "minss", |r, f| r.arith(f)), row(3, 0x5d, "minsd", |r, f| r.arith(f)),
+    row(0, 0x5e, "divps", |r, f| r.arith(f)), row(1, 0x5e, "divpd", |r, f| r.arith(f)),
+    row(2, 0x5e, "divss", |r, f| r.arith(f)), row(3, 0x5e, "divsd", |r, f| r.arith(f)),
+    row(0, 0x5f, "maxps", |r, f| r.arith(f)), row(1, 0x5f, "maxpd", |r, f| r.arith(f)),
+    row(2, 0x5f, "maxss", |r, f| r.arith(f)), row(3, 0x5f, "maxsd", |r, f| r.arith(f)),
+    row(1, 0x60, "punpcklbw", |r, f| r.packed(f)), row(1, 0x61, "punpcklwd", |r, f| r.packed(f)),
+    row(1, 0x62, "punpckldq", |r, f| r.packed(f)), row(1, 0x63, "packsswb", |r, f| r.packed(f)),
+    row(1, 0x64, "pcmpgtb", |r, f| r.packed(f)), row(1, 0x65, "pcmpgtw", |r, f| r.packed(f)),
+    row(1, 0x66, "pcmpgtd", |r, f| r.packed(f)), row(1, 0x67, "packuswb", |r, f| r.packed(f)),
+    row(1, 0x68, "punpckhbw", |r, f| r.packed(f)), row(1, 0x69, "punpckhwd", |r, f| r.packed(f)),
+    row(1, 0x6a, "punpckhdq", |r, f| r.packed(f)), row(1, 0x6b, "packssdw", |r, f| r.packed(f)),
+    row(1, 0x6c, "punpcklqdq", |r, f| r.packed(f)), row(1, 0x6d, "punpckhqdq", |r, f| r.packed(f)),
+    row(1, 0x6e, "movd, movq", |r, f| r.mov_from_general(f)),
+    row(1, 0x6f, "movdqa", |r, f| r.mov_whole_in(f)), row(2, 0x6f, "movdqu", |r, f| r.mov_whole_in(f)),
+    byte(1, 0x70, "pshufd", |r, f| r.pshuf(f)), byte(2, 0x70, "pshufhw", |r, f| r.pshuf(f)),
+    byte(3, 0x70, "pshuflw", |r, f| r.pshuf(f)),
+    byte(1, 0x71, "psrlw, psraw, psllw by a constant", |r, f| r.shift_by_constant(f)),
+    byte(1, 0x72, "psrld, psrad, pslld by a constant", |r, f| r.shift_by_constant(f)),
+    byte(1, 0x73, "psrlq, psrldq, psllq, pslldq by a constant", |r, f| r.shift_by_constant(f)),
+    row(1, 0x74, "pcmpeqb", |r, f| r.packed(f)), row(1, 0x75, "pcmpeqw", |r, f| r.packed(f)),
+    row(1, 0x76, "pcmpeqd", |r, f| r.packed(f)),
+    row(1, 0x7e, "movd, movq", |r, f| r.mov_to_general(f)), row(2, 0x7e, "movq", |r, f| r.movq_in(f)),
+    row(1, 0x7f, "movdqa", |r, f| r.mov_whole_out(f)), row(2, 0x7f, "movdqu", |r, f| r.mov_whole_out(f)),
+    own(0, 0xae, "fxsave, fxrstor, ldmxcsr, stmxcsr, the fences, clflush", |r, f| r.group15(f)),
+    own(1, 0xae, "clflush behind 66h", |r, f| r.group15(f)),
+    own(2, 0xae, "group 15 behind F3h", |r, f| r.group15(f)),
+    own(3, 0xae, "group 15 behind F2h", |r, f| r.group15(f)),
+    byte(0, 0xc2, "cmpps", |r, f| r.cmp(f)), byte(1, 0xc2, "cmppd", |r, f| r.cmp(f)),
+    byte(2, 0xc2, "cmpss", |r, f| r.cmp(f)), byte(3, 0xc2, "cmpsd", |r, f| r.cmp(f)),
+    row(0, 0xc3, "movnti", |r, f| r.movnti(f)),
+    byte(1, 0xc4, "pinsrw", |r, f| r.pinsrw(f)), byte(1, 0xc5, "pextrw", |r, f| r.pextrw(f)),
+    byte(0, 0xc6, "shufps", |r, f| r.shuf(f)), byte(1, 0xc6, "shufpd", |r, f| r.shuf(f)),
+    row(1, 0xd1, "psrlw", |r, f| r.packed(f)), row(1, 0xd2, "psrld", |r, f| r.packed(f)),
+    row(1, 0xd3, "psrlq", |r, f| r.packed(f)), row(1, 0xd4, "paddq", |r, f| r.packed(f)),
+    row(1, 0xd5, "pmullw", |r, f| r.packed(f)), row(1, 0xd6, "movq", |r, f| r.movq_out(f)),
+    row(1, 0xd7, "pmovmskb", |r, f| r.pmovmskb(f)), row(1, 0xd8, "psubusb", |r, f| r.packed(f)),
+    row(1, 0xd9, "psubusw", |r, f| r.packed(f)), row(1, 0xda, "pminub", |r, f| r.packed(f)),
+    row(1, 0xdb, "pand", |r, f| r.packed(f)), row(1, 0xdc, "paddusb", |r, f| r.packed(f)),
+    row(1, 0xdd, "paddusw", |r, f| r.packed(f)), row(1, 0xde, "pmaxub", |r, f| r.packed(f)),
+    row(1, 0xdf, "pandn", |r, f| r.packed(f)), row(1, 0xe0, "pavgb", |r, f| r.packed(f)),
+    row(1, 0xe1, "psraw", |r, f| r.packed(f)), row(1, 0xe2, "psrad", |r, f| r.packed(f)),
+    row(1, 0xe3, "pavgw", |r, f| r.packed(f)), row(1, 0xe4, "pmulhuw", |r, f| r.packed(f)),
+    row(1, 0xe5, "pmulhw", |r, f| r.packed(f)),
+    row(1, 0xe6, "cvttpd2dq", |r, f| r.cvt_dq_pd(f)), row(2, 0xe6, "cvtdq2pd", |r, f| r.cvt_dq_pd(f)),
+    row(3, 0xe6, "cvtpd2dq", |r, f| r.cvt_dq_pd(f)),
+    row(1, 0xe7, "movntdq", |r, f| r.mov_past_cache(f)), row(1, 0xe8, "psubsb", |r, f| r.packed(f)),
+    row(1, 0xe9, "psubsw", |r, f| r.packed(f)), row(1, 0xea, "pminsw", |r, f| r.packed(f)),
+    row(1, 0xeb, "por", |r, f| r.packed(f)), row(1, 0xec, "paddsb", |r, f| r.packed(f)),
+    row(1, 0xed, "paddsw", |r, f| r.packed(f)), row(1, 0xee, "pmaxsw", |r, f| r.packed(f)),
+    row(1, 0xef, "pxor", |r, f| r.packed(f)), row(1, 0xf1, "psllw", |r, f| r.packed(f)),
+    row(1, 0xf2, "pslld", |r, f| r.packed(f)), row(1, 0xf3, "psllq", |r, f| r.packed(f)),
+    row(1, 0xf4, "pmuludq", |r, f| r.packed(f)), row(1, 0xf5, "pmaddwd", |r, f| r.packed(f)),
+    row(1, 0xf6, "psadbw", |r, f| r.packed(f)), row(1, 0xf7, "maskmovdqu", |r, f| r.maskmov(f)),
+    row(1, 0xf8, "psubb", |r, f| r.packed(f)), row(1, 0xf9, "psubw", |r, f| r.packed(f)),
+    row(1, 0xfa, "psubd", |r, f| r.packed(f)), row(1, 0xfb, "psubq", |r, f| r.packed(f)),
+    row(1, 0xfc, "paddb", |r, f| r.packed(f)), row(1, 0xfd, "paddw", |r, f| r.packed(f)),
+    row(1, 0xfe, "paddd", |r, f| r.packed(f)),
+];
+
+/// Where each (prefix, opcode) is in a map's rows, one more than its place; 0 for
+/// none. Made when r64m is built.
+const fn index(rows: &[Row]) -> [u8; 1024] {
+    let mut at = [0u8; 1024];
+    let mut i = 0;
+    while i < rows.len() {
+        let key = (rows[i].pp as usize) << 8 | rows[i].op as usize;
+        assert!(at[key] == 0, "two rows for one instruction");
+        assert!(i < 255);
+        at[key] = i as u8 + 1;
+        i += 1;
+    }
+    at
+}
+
+static INDEX_0F: [u8; 1024] = index(MAP_0F);
+
+/// The row of the map behind 0Fh for this prefix and opcode, if there is one.
+#[inline]
+fn find(pp: u8, op: u8) -> Option<&'static Row> {
+    match INDEX_0F[(pp as usize) << 8 | op as usize] {
+        0 => None,
+        n => Some(&MAP_0F[n as usize - 1]),
+    }
+}
+
+/// One lane of 128 bits, low word first.
+type Lane = [u64; 2];
+
+impl Run<'_> {
+    /// An instruction behind 0Fh that `is` this file's: its row found and run.
     pub(super) fn sse(&mut self, op: u8) -> R<()> {
         // Which prefix chose the instruction: 0 none, 1 66h, 2 F3h, 3 F2h.
-        let p = match (self.rep, self.p66) {
+        let pp = match (self.rep, self.p66) {
             (0xf3, _) => 2,
             (0xf2, _) => 3,
             (_, true) => 1,
             _ => 0,
         };
-        if op == 0xae {
-            return self.group15();
+        let Some(row) = find(pp, op).filter(|row| row.enc & LEGACY != 0) else {
+            return Err(self.not_written());
+        };
+        let f = Form { pp, op, lanes: 1, w: self.rex & 8 != 0, v: None };
+        match row.after {
+            After::Modrm => self.modrm(0)?,
+            After::ModrmByte => self.modrm(1)?,
+            After::Own => {}
         }
-        if op == 0x77 {
+        (row.run)(self, &f)
+    }
+
+    // ---- What every function reads and writes through ---------------------------------
+
+    /// Lane `k` of register `i`. (There is one lane until there are YMM registers.)
+    #[inline(always)]
+    fn lane(&self, i: usize, k: usize) -> Lane {
+        debug_assert!(k == 0);
+        [self.c.xmm[i * 2], self.c.xmm[i * 2 + 1]]
+    }
+
+    /// The first source's lane `k`: the register VEX names, or the destination.
+    #[inline(always)]
+    fn first(&self, f: &Form, dst: usize, k: usize) -> Lane {
+        self.lane(f.v.unwrap_or(dst), k)
+    }
+
+    /// Lane `k` of the register or of the memory that r/m names.
+    #[inline(always)]
+    fn second(&self, k: usize) -> R<Lane> {
+        if self.md == 3 {
+            return Ok(self.lane(self.rm, k));
+        }
+        let at = self.ea.wrapping_add(16 * k as u64);
+        Ok([self.rd(at, 64)?, self.rd(at.wrapping_add(8), 64)?])
+    }
+
+    /// The low 64 bits of the register or of the memory that r/m names.
+    #[inline(always)]
+    fn second64(&self) -> R<u64> {
+        if self.md == 3 { Ok(self.c.xmm[self.rm * 2]) } else { self.rd(self.ea, 64) }
+    }
+
+    /// Its low 32 bits.
+    #[inline(always)]
+    fn second32(&self) -> R<u64> {
+        if self.md == 3 { Ok(self.c.xmm[self.rm * 2] & LOW32) } else { self.rd(self.ea, 32) }
+    }
+
+    /// Writes the vector's lanes to register `i`. The one place that knows what
+    /// becomes of the bits above the vector: the legacy encoding leaves them, VEX
+    /// zeroes them. (Nothing to do for either until there are YMM registers.)
+    #[inline(always)]
+    fn put(&mut self, f: &Form, i: usize, v: [Lane; 2]) {
+        debug_assert!(f.lanes == 1);
+        self.c.xmm[i * 2] = v[0][0];
+        self.c.xmm[i * 2 + 1] = v[0][1];
+    }
+
+    /// Writes one lane, the vector being one lane whatever its length says: what a
+    /// scalar instruction and a move of less than a register write.
+    #[inline(always)]
+    fn put128(&mut self, f: &Form, i: usize, v: Lane) {
+        let one = Form { lanes: 1, ..*f };
+        self.put(&one, i, [v, [0; 2]]);
+    }
+
+    /// The vector to the register or the memory that r/m names.
+    fn store(&mut self, f: &Form, v: [Lane; 2]) -> R<()> {
+        if self.md == 3 {
+            self.put(f, self.rm, v);
+            return Ok(());
+        }
+        for (k, lane) in v.iter().enumerate().take(f.lanes) {
+            let at = self.ea.wrapping_add(16 * k as u64);
+            self.wr(at, 64, lane[0])?;
+            self.wr(at.wrapping_add(8), 64, lane[1])?;
+        }
+        Ok(())
+    }
+
+    /// The whole of register `i`, as long as the vector is.
+    #[inline(always)]
+    fn whole(&self, f: &Form, i: usize) -> [Lane; 2] {
+        let mut v = [[0; 2]; 2];
+        for (k, lane) in v.iter_mut().enumerate().take(f.lanes) {
+            *lane = self.lane(i, k);
+        }
+        v
+    }
+
+    /// The whole of what r/m names.
+    #[inline(always)]
+    fn whole_second(&self, f: &Form) -> R<[Lane; 2]> {
+        let mut v = [[0; 2]; 2];
+        for (k, lane) in v.iter_mut().enumerate().take(f.lanes) {
+            *lane = self.second(k)?;
+        }
+        Ok(v)
+    }
+
+    /// An instruction that is the same in every lane: the first source's and the
+    /// second's lane give the destination's. Everything is read before anything is
+    /// written.
+    #[inline(always)]
+    fn lanewise(&mut self, f: &Form, each: impl Fn(Lane, Lane) -> Lane) -> R<()> {
+        let mut v = [[0; 2]; 2];
+        for (k, lane) in v.iter_mut().enumerate().take(f.lanes) {
+            *lane = each(self.first(f, self.reg, k), self.second(k)?);
+        }
+        self.put(f, self.reg, v);
+        Ok(())
+    }
+
+    /// A general register's width here.
+    fn gw(f: &Form) -> u32 {
+        if f.w { 64 } else { 32 }
+    }
+
+    // ---- The instructions -------------------------------------------------------------
+
+    /// MOVUPS, MOVUPD, MOVSS, MOVSD to the register. From memory the scalar ones
+    /// clear the rest of it; from a register they leave what the first source has.
+    fn mov_in(&mut self, f: &Form) -> R<()> {
+        if f.pp < 2 {
+            let v = self.whole_second(f)?;
+            self.put(f, self.reg, v);
+        } else if self.md == 3 {
+            let (a, s) = (self.first(f, self.reg, 0), self.lane(self.rm, 0));
+            let keep = if f.pp == 2 { !LOW32 } else { 0 };
+            self.put128(f, self.reg, [a[0] & keep | s[0] & !keep, a[1]]);
+        } else {
+            let low = self.rd(self.ea, if f.pp == 2 { 32 } else { 64 })?;
+            self.put128(f, self.reg, [low, 0]);
+        }
+        Ok(())
+    }
+
+    /// And from it.
+    fn mov_out(&mut self, f: &Form) -> R<()> {
+        if f.pp < 2 {
+            self.store(f, self.whole(f, self.reg))
+        } else if self.md == 3 {
+            let (a, s) = (self.first(f, self.rm, 0), self.lane(self.reg, 0));
+            let keep = if f.pp == 2 { !LOW32 } else { 0 };
+            self.put128(f, self.rm, [a[0] & keep | s[0] & !keep, a[1]]);
+            Ok(())
+        } else {
+            self.wr(self.ea, if f.pp == 2 { 32 } else { 64 }, self.c.xmm[self.reg * 2])
+        }
+    }
+
+    /// MOVLPS and MOVLPD from memory; between registers MOVHLPS, the source's high
+    /// word.
+    fn movl_in(&mut self, f: &Form) -> R<()> {
+        let a = self.first(f, self.reg, 0);
+        let low = if self.md == 3 { self.c.xmm[self.rm * 2 + 1] } else { self.rd(self.ea, 64)? };
+        self.put128(f, self.reg, [low, a[1]]);
+        Ok(())
+    }
+
+    fn movl_out(&mut self, _: &Form) -> R<()> {
+        if self.md == 3 {
             return Err(self.not_written());
         }
-        let has_imm = matches!(op, 0x70..=0x73 | 0xc2 | 0xc4..=0xc6);
-        self.modrm(has_imm as u64)?;
-        let (r, b) = (self.reg * 2, self.rm * 2);
-        let direct = self.md == 3;
-        // A general register's width here.
-        let gw = if self.rex & 8 != 0 { 64 } else { 32 };
-        // What is refused by `no` is a form with a prefix that gives no instruction
-        // here, or one that names an MMX register.
-        let no = |refused: bool, run: &Self| if refused { Err(run.not_written()) } else { Ok(()) };
-        match op {
-            0x10 => {
-                // MOVUPS, MOVUPD, MOVSS, MOVSD: to the register. From memory the scalar
-                // ones clear the rest of it; from a register they leave it.
-                if p < 2 {
-                    [self.c.xmm[r], self.c.xmm[r + 1]] = self.xboth()?;
-                } else if direct {
-                    let keep = if p == 2 { !LOW32 } else { 0 };
-                    self.c.xmm[r] = self.c.xmm[r] & keep | self.c.xmm[b] & !keep;
-                } else {
-                    self.c.xmm[r] = self.rd(self.ea, if p == 2 { 32 } else { 64 })?;
-                    self.c.xmm[r + 1] = 0;
-                }
-            }
-            0x11 => {
-                // And from it.
-                if p < 2 {
-                    self.xput(r)?;
-                } else if direct {
-                    let keep = if p == 2 { !LOW32 } else { 0 };
-                    self.c.xmm[b] = self.c.xmm[b] & keep | self.c.xmm[r] & !keep;
-                } else {
-                    self.wr(self.ea, if p == 2 { 32 } else { 64 }, self.c.xmm[r])?;
-                }
-            }
-            0x12 => {
-                // MOVLPS and MOVLPD from memory; between registers MOVHLPS, the
-                // source's high word.
-                no(p > 1, self)?;
-                self.c.xmm[r] = if direct { self.c.xmm[b + 1] } else { self.rd(self.ea, 64)? };
-            }
-            0x13 => {
-                no(direct || p > 1, self)?;
-                self.wr(self.ea, 64, self.c.xmm[r])?;
-            }
-            0x16 => {
-                // MOVHPS, MOVHPD, MOVLHPS.
-                no(p > 1, self)?;
-                self.c.xmm[r + 1] = self.xq(0)?;
-            }
-            0x17 => {
-                no(direct || p > 1, self)?;
-                self.wr(self.ea, 64, self.c.xmm[r + 1])?;
-            }
-            0x14 | 0x15 => {
-                // UNPCKLPS, UNPCKLPD and the high ones.
-                no(p > 1, self)?;
-                let k = (op - 0x14) as usize;
-                let (x, y) = (self.c.xmm[r + k], self.xq(k)?);
-                [self.c.xmm[r], self.c.xmm[r + 1]] = if p == 1 { [x, y] } else { weave(x, y, 32).into() };
-            }
-            // MOVAPS, MOVAPD.
-            0x28 => [self.c.xmm[r], self.c.xmm[r + 1]] = self.xboth()?,
-            0x29 => self.xput(r)?,
-            0x2b | 0xe7 => {
-                // MOVNTPS, MOVNTPD, MOVNTDQ.
-                no(direct || if op == 0x2b { p > 1 } else { p != 1 }, self)?;
-                self.xput(r)?;
-            }
-            0x2a => {
-                // An integer in a general register or memory, 32 or 64 bits, to a float.
-                no(p < 2, self)?;
-                let v = self.rm_get(gw)?;
-                let wide = if gw == 64 { v as i64 } else { v as i32 as i64 };
-                if p == 2 {
-                    self.c.xmm[r] = self.c.xmm[r] & !LOW32 | (wide as f32).to_bits() as u64;
-                } else {
-                    self.c.xmm[r] = (wide as f64).to_bits();
-                }
-            }
-            0x2c | 0x2d => {
-                // A float to an integer in a general register, cut off (2Ch) or rounded.
-                no(p < 2, self)?;
-                let cut = op == 0x2c;
-                let v = if p == 2 { fs(self.xs()?) as f64 } else { fd(self.xq(0)?) };
-                if gw == 64 {
-                    self.c.reg[self.reg] = self.to_i64(v, cut);
-                } else {
-                    self.sr(self.reg, 32, self.to_i32(v, cut));
-                }
-            }
-            0x2e | 0x2f => {
-                // UCOMISS, UCOMISD and COMISS, COMISD.
-                no(p > 1, self)?;
-                if p == 0 {
-                    self.comis(fs(self.c.xmm[r]) as f64, fs(self.xs()?) as f64);
-                } else {
-                    self.comis(fd(self.c.xmm[r]), fd(self.xq(0)?));
-                }
-            }
-            0x50 => {
-                // MOVMSKPS, MOVMSKPD: the signs.
-                no(!direct || p > 1, self)?;
-                let (lo, hi) = (self.c.xmm[b], self.c.xmm[b + 1]);
-                let signs = if p == 1 {
-                    lo >> 63 | hi >> 63 << 1
-                } else {
-                    lo >> 31 & 1 | lo >> 63 << 1 | (hi >> 31 & 1) << 2 | hi >> 63 << 3
-                };
-                self.sr(self.reg, 32, signs);
-            }
-            0x51 | 0x58 | 0x59 | 0x5c..=0x5f => self.farith(op, p, r)?,
-            0x52 | 0x53 => {
-                no(p == 1 || p == 3, self)?;
-                self.farith(op, p, r)?;
-            }
-            0x54..=0x57 => {
-                // ANDPS, ANDNPS, ORPS, XORPS and the PD ones: the same bits.
-                no(p > 1, self)?;
-                let s = self.xboth()?;
-                for k in 0..2 {
-                    let x = &mut self.c.xmm[r + k];
-                    *x = match op {
-                        0x54 => *x & s[k],
-                        0x55 => !*x & s[k],
-                        0x56 => *x | s[k],
-                        _ => *x ^ s[k],
-                    };
-                }
-            }
-            0x5a => {
-                // Between single and double.
-                match p {
-                    0 => {
-                        let s = self.xq(0)?;
-                        self.c.xmm[r] = cvt_sd(s);
-                        self.c.xmm[r + 1] = cvt_sd(s >> 32);
-                    }
-                    1 => {
-                        let [s0, s1] = self.xboth()?;
-                        self.c.xmm[r] = cvt_ds(s0) | cvt_ds(s1) << 32;
-                        self.c.xmm[r + 1] = 0;
-                    }
-                    2 => self.c.xmm[r] = cvt_sd(self.xs()?),
-                    _ => self.c.xmm[r] = self.c.xmm[r] & !LOW32 | cvt_ds(self.xq(0)?),
-                }
-            }
-            0x5b => {
-                // Four integers to singles, and back, rounded or cut off.
-                no(p == 3, self)?;
-                let s = self.xboth()?;
-                for k in 0..2 {
-                    let (lo, hi) = (s[k] & LOW32, s[k] >> 32);
-                    self.c.xmm[r + k] = if p == 0 {
-                        i32_single(lo) | i32_single(hi) << 32
-                    } else {
-                        self.to_i32(fs(lo) as f64, p == 2) | self.to_i32(fs(hi) as f64, p == 2) << 32
-                    };
-                }
-            }
-            0x6e => {
-                // MOVD and MOVQ from a general register or memory.
-                no(p != 1, self)?;
-                self.c.xmm[r] = self.rm_get(gw)?;
-                self.c.xmm[r + 1] = 0;
-            }
-            0x7e => {
-                // MOVD and MOVQ to one; with F3h, MOVQ to an XMM register.
-                if p == 2 {
-                    self.c.xmm[r] = self.xq(0)?;
-                    self.c.xmm[r + 1] = 0;
-                } else {
-                    no(p != 1, self)?;
-                    self.rm_set(gw, self.c.xmm[r])?;
-                }
-            }
-            0x6f => {
-                // MOVDQA, MOVDQU.
-                no(p == 0 || p == 3, self)?;
-                [self.c.xmm[r], self.c.xmm[r + 1]] = self.xboth()?;
-            }
-            0x7f => {
-                no(p == 0 || p == 3, self)?;
-                self.xput(r)?;
-            }
-            0xd6 => {
-                // MOVQ from an XMM register.
-                no(p != 1, self)?;
-                if direct {
-                    self.c.xmm[b] = self.c.xmm[r];
-                    self.c.xmm[b + 1] = 0;
-                } else {
-                    self.wr(self.ea, 64, self.c.xmm[r])?;
-                }
-            }
-            0xc3 => {
-                // MOVNTI.
-                no(direct || p != 0, self)?;
-                self.wr(self.ea, gw, self.c.reg[self.reg])?;
-            }
-            0xe6 => {
-                // Two integers to doubles, and two doubles to integers.
-                no(p == 0, self)?;
-                if p == 2 {
-                    let s = self.xq(0)?;
-                    self.c.xmm[r] = i32_double(s);
-                    self.c.xmm[r + 1] = i32_double(s >> 32);
-                } else {
-                    let [s0, s1] = self.xboth()?;
-                    self.c.xmm[r] = self.to_i32(fd(s0), p == 1) | self.to_i32(fd(s1), p == 1) << 32;
-                    self.c.xmm[r + 1] = 0;
-                }
-            }
-            0xc2 => {
-                // CMPPS and the others: all ones where the predicate holds.
-                let x = [self.c.xmm[r], self.c.xmm[r + 1]];
-                let y = match p {
-                    2 => [self.xs()?, 0],
-                    3 => [self.xq(0)?, 0],
-                    _ => self.xboth()?,
-                };
-                let pred = self.fb()?;
-                let single = |a: u64, b: u64| if fcmp(pred, fs(a) as f64, fs(b) as f64) { LOW32 } else { 0 };
-                let double = |a: u64, b: u64| if fcmp(pred, fd(a), fd(b)) { !0 } else { 0 };
-                match p {
-                    0 => {
-                        for k in 0..2 {
-                            self.c.xmm[r + k] = single(x[k], y[k]) | single(x[k] >> 32, y[k] >> 32) << 32;
-                        }
-                    }
-                    1 => {
-                        self.c.xmm[r] = double(x[0], y[0]);
-                        self.c.xmm[r + 1] = double(x[1], y[1]);
-                    }
-                    2 => self.c.xmm[r] = x[0] & !LOW32 | single(x[0], y[0]),
-                    _ => self.c.xmm[r] = double(x[0], y[0]),
-                }
-            }
-            0xc6 => {
-                // SHUFPS: two lanes from the destination, two from the source. SHUFPD:
-                // one each.
-                no(p > 1, self)?;
-                let x = [self.c.xmm[r], self.c.xmm[r + 1]];
-                let y = self.xboth()?;
-                let imm = self.fb()?;
-                [self.c.xmm[r], self.c.xmm[r + 1]] = if p == 1 {
-                    [x[(imm & 1) as usize], y[(imm >> 1 & 1) as usize]]
-                } else {
-                    pick4(x, y, imm)
-                };
-            }
-            0xc4 => {
-                // PINSRW: a word from a general register or memory into a lane.
-                no(p != 1, self)?;
-                let v = self.rm_get(16)?;
-                let imm = self.fb()?;
-                let at = (imm & 3) * 16;
-                let x = &mut self.c.xmm[r + (imm >> 2 & 1) as usize];
-                *x = *x & !(0xffff << at) | v << at;
-            }
-            0xc5 => {
-                // PEXTRW: a lane into a general register.
-                no(!direct || p != 1, self)?;
-                let imm = self.fb()?;
-                let x = self.c.xmm[b + (imm >> 2 & 1) as usize];
-                self.sr(self.reg, 32, x >> ((imm & 3) * 16) & 0xffff);
-            }
-            0xd7 => {
-                // PMOVMSKB: the bytes' top bits.
-                no(!direct || p != 1, self)?;
-                let (lo, hi) = (self.c.xmm[b], self.c.xmm[b + 1]);
-                let mut bits = 0;
-                for i in 0..8 {
-                    bits |= (lo >> (i * 8 + 7) & 1) << i | (hi >> (i * 8 + 7) & 1) << (i + 8);
-                }
-                self.sr(self.reg, 32, bits);
-            }
-            0xf7 => {
-                // MASKMOVDQU: the bytes of the register whose byte in the mask has its
-                // top bit set go to memory at RDI.
-                no(!direct || p != 1, self)?;
-                let am = if self.asz32 { LOW32 } else { !0 };
-                let at = (self.c.reg[RDI] & am).wrapping_add(self.seg_base());
-                for i in 0..16u64 {
-                    let (k, sh) = ((i / 8) as usize, i % 8 * 8);
-                    if self.c.xmm[b + k] >> (sh + 7) & 1 != 0 {
-                        self.wr(at.wrapping_add(i), 8, self.c.xmm[r + k] >> sh & 0xff)?;
-                    }
-                }
-            }
-            0x70 => {
-                // PSHUFD, PSHUFHW, PSHUFLW.
-                no(p == 0, self)?;
-                let s = self.xboth()?;
-                let imm = self.fb()?;
-                [self.c.xmm[r], self.c.xmm[r + 1]] = match p {
-                    1 => pick4(s, s, imm),
-                    2 => [s[0], shuf4(s[1], imm)],
-                    _ => [shuf4(s[0], imm), s[1]],
-                };
-            }
-            0x71..=0x73 => {
-                // The shifts by a constant, of the register r/m names: /2 right, /4
-                // right keeping the sign, /6 left; and of the whole register by bytes,
-                // /3 right and /7 left.
-                no(!direct || p != 1, self)?;
-                let n = self.fb()?;
-                let w = 16 << (op - 0x71);
-                let field = self.reg & 7;
-                if op == 0x73 && (field == 3 || field == 7) {
-                    let whole = (self.c.xmm[b + 1] as u128) << 64 | self.c.xmm[b] as u128;
-                    let whole = match (n > 15, field) {
-                        (true, _) => 0,
-                        (false, 3) => whole >> (n * 8),
-                        (false, _) => whole << (n * 8),
-                    };
-                    self.c.xmm[b] = whole as u64;
-                    self.c.xmm[b + 1] = (whole >> 64) as u64;
-                    return Ok(());
-                }
-                let kind = match field {
-                    2 => 0,
-                    4 if op != 0x73 => 1,
-                    6 => 2,
-                    _ => return Err(Stop::Undefined),
-                };
-                self.c.xmm[b] = pshift(kind, w, self.c.xmm[b], n);
-                self.c.xmm[b + 1] = pshift(kind, w, self.c.xmm[b + 1], n);
+        self.wr(self.ea, 64, self.c.xmm[self.reg * 2])
+    }
+
+    /// MOVHPS, MOVHPD, MOVLHPS.
+    fn movh_in(&mut self, f: &Form) -> R<()> {
+        let a = self.first(f, self.reg, 0);
+        let high = self.second64()?;
+        self.put128(f, self.reg, [a[0], high]);
+        Ok(())
+    }
+
+    fn movh_out(&mut self, _: &Form) -> R<()> {
+        if self.md == 3 {
+            return Err(self.not_written());
+        }
+        self.wr(self.ea, 64, self.c.xmm[self.reg * 2 + 1])
+    }
+
+    /// UNPCKLPS, UNPCKLPD and the high ones.
+    fn unpck(&mut self, f: &Form) -> R<()> {
+        let (k, double) = ((f.op - 0x14) as usize, f.pp == 1);
+        self.lanewise(f, |a, b| if double { [a[k], b[k]] } else { weave(a[k], b[k], 32).into() })
+    }
+
+    /// MOVAPS, MOVAPD, MOVDQA, MOVDQU to the register.
+    fn mov_whole_in(&mut self, f: &Form) -> R<()> {
+        let v = self.whole_second(f)?;
+        self.put(f, self.reg, v);
+        Ok(())
+    }
+
+    /// And from it.
+    fn mov_whole_out(&mut self, f: &Form) -> R<()> {
+        self.store(f, self.whole(f, self.reg))
+    }
+
+    /// MOVNTPS, MOVNTPD, MOVNTDQ: to memory only.
+    fn mov_past_cache(&mut self, f: &Form) -> R<()> {
+        if self.md == 3 {
+            return Err(self.not_written());
+        }
+        self.store(f, self.whole(f, self.reg))
+    }
+
+    /// An integer in a general register or memory, 32 or 64 bits, to a float.
+    fn cvtsi2(&mut self, f: &Form) -> R<()> {
+        let v = self.rm_get(Self::gw(f))?;
+        let wide = if f.w { v as i64 } else { v as i32 as i64 };
+        let a = self.first(f, self.reg, 0);
+        let low = if f.pp == 2 { a[0] & !LOW32 | (wide as f32).to_bits() as u64 } else { (wide as f64).to_bits() };
+        self.put128(f, self.reg, [low, a[1]]);
+        Ok(())
+    }
+
+    /// A float to an integer in a general register, cut off (2Ch) or rounded.
+    fn cvt2si(&mut self, f: &Form) -> R<()> {
+        let cut = f.op == 0x2c;
+        let v = if f.pp == 2 { fs(self.second32()?) as f64 } else { fd(self.second64()?) };
+        if f.w {
+            self.c.reg[self.reg] = self.to_i64(v, cut);
+        } else {
+            self.sr(self.reg, 32, self.to_i32(v, cut));
+        }
+        Ok(())
+    }
+
+    /// UCOMISS, UCOMISD and COMISS, COMISD.
+    fn comi(&mut self, f: &Form) -> R<()> {
+        let x = self.c.xmm[self.reg * 2];
+        if f.pp == 0 {
+            self.comis(fs(x) as f64, fs(self.second32()?) as f64);
+        } else {
+            self.comis(fd(x), fd(self.second64()?));
+        }
+        Ok(())
+    }
+
+    /// MOVMSKPS, MOVMSKPD: the signs.
+    fn movmsk(&mut self, f: &Form) -> R<()> {
+        if self.md != 3 {
+            return Err(self.not_written());
+        }
+        let [lo, hi] = self.lane(self.rm, 0);
+        let signs = if f.pp == 1 {
+            lo >> 63 | hi >> 63 << 1
+        } else {
+            lo >> 31 & 1 | lo >> 63 << 1 | (hi >> 31 & 1) << 2 | hi >> 63 << 3
+        };
+        self.sr(self.reg, 32, signs);
+        Ok(())
+    }
+
+    /// The four forms of one arithmetic opcode: packed single, packed double, scalar
+    /// single, scalar double.
+    fn arith(&mut self, f: &Form) -> R<()> {
+        let op = f.op;
+        match f.pp {
+            0 => self.lanewise(f, |a, b| {
+                [far32(op, a[0], b[0]) | far32(op, a[0] >> 32, b[0] >> 32) << 32, far32(op, a[1], b[1]) | far32(op, a[1] >> 32, b[1] >> 32) << 32]
+            }),
+            1 => self.lanewise(f, |a, b| [far64(op, a[0], b[0]), far64(op, a[1], b[1])]),
+            2 => {
+                let (a, b) = (self.first(f, self.reg, 0), self.second32()?);
+                self.put128(f, self.reg, [a[0] & !LOW32 | far32(op, a[0], b), a[1]]);
+                Ok(())
             }
             _ => {
-                // Everything else is a packed integer instruction of two operands, or
-                // nothing.
-                no(p != 1, self)?;
-                let s = self.xboth()?;
-                let Some(v) = pint(op, [self.c.xmm[r], self.c.xmm[r + 1]], s) else {
-                    return Err(self.not_written());
+                let (a, b) = (self.first(f, self.reg, 0), self.second64()?);
+                self.put128(f, self.reg, [far64(op, a[0], b), a[1]]);
+                Ok(())
+            }
+        }
+    }
+
+    /// ANDPS, ANDNPS, ORPS, XORPS and the PD ones: the same bits.
+    fn logic(&mut self, f: &Form) -> R<()> {
+        let op = f.op;
+        let word = move |x: u64, s: u64| match op {
+            0x54 => x & s,
+            0x55 => !x & s,
+            0x56 => x | s,
+            _ => x ^ s,
+        };
+        self.lanewise(f, |a, b| [word(a[0], b[0]), word(a[1], b[1])])
+    }
+
+    /// Between single and double.
+    fn cvt_floats(&mut self, f: &Form) -> R<()> {
+        let a = self.first(f, self.reg, 0);
+        let v = match f.pp {
+            0 => {
+                let s = self.second64()?;
+                [cvt_sd(s), cvt_sd(s >> 32)]
+            }
+            1 => {
+                let [s0, s1] = self.second(0)?;
+                [cvt_ds(s0) | cvt_ds(s1) << 32, 0]
+            }
+            2 => [cvt_sd(self.second32()?), a[1]],
+            _ => [a[0] & !LOW32 | cvt_ds(self.second64()?), a[1]],
+        };
+        self.put128(f, self.reg, v);
+        Ok(())
+    }
+
+    /// Four integers to singles, and back, rounded or cut off.
+    fn cvt_dq_ps(&mut self, f: &Form) -> R<()> {
+        let mut v = self.whole_second(f)?;
+        for lane in v.iter_mut().take(f.lanes) {
+            for word in lane.iter_mut() {
+                let (lo, hi) = (*word & LOW32, *word >> 32);
+                *word = if f.pp == 0 {
+                    i32_single(lo) | i32_single(hi) << 32
+                } else {
+                    self.to_i32(fs(lo) as f64, f.pp == 2) | self.to_i32(fs(hi) as f64, f.pp == 2) << 32
                 };
-                [self.c.xmm[r], self.c.xmm[r + 1]] = v;
+            }
+        }
+        self.put(f, self.reg, v);
+        Ok(())
+    }
+
+    /// MOVD and MOVQ from a general register or memory.
+    fn mov_from_general(&mut self, f: &Form) -> R<()> {
+        let low = self.rm_get(Self::gw(f))?;
+        self.put128(f, self.reg, [low, 0]);
+        Ok(())
+    }
+
+    /// MOVD and MOVQ to one.
+    fn mov_to_general(&mut self, f: &Form) -> R<()> {
+        self.rm_set(Self::gw(f), self.c.xmm[self.reg * 2])
+    }
+
+    /// MOVQ to an XMM register, from one or from memory.
+    fn movq_in(&mut self, f: &Form) -> R<()> {
+        let low = self.second64()?;
+        self.put128(f, self.reg, [low, 0]);
+        Ok(())
+    }
+
+    /// MOVQ from an XMM register.
+    fn movq_out(&mut self, f: &Form) -> R<()> {
+        let low = self.c.xmm[self.reg * 2];
+        if self.md == 3 {
+            self.put128(f, self.rm, [low, 0]);
+            return Ok(());
+        }
+        self.wr(self.ea, 64, low)
+    }
+
+    /// MOVNTI.
+    fn movnti(&mut self, f: &Form) -> R<()> {
+        if self.md == 3 {
+            return Err(self.not_written());
+        }
+        self.wr(self.ea, Self::gw(f), self.c.reg[self.reg])
+    }
+
+    /// Two integers to doubles, and two doubles to integers.
+    fn cvt_dq_pd(&mut self, f: &Form) -> R<()> {
+        let v = if f.pp == 2 {
+            let s = self.second64()?;
+            [i32_double(s), i32_double(s >> 32)]
+        } else {
+            let [s0, s1] = self.second(0)?;
+            [self.to_i32(fd(s0), f.pp == 1) | self.to_i32(fd(s1), f.pp == 1) << 32, 0]
+        };
+        self.put128(f, self.reg, v);
+        Ok(())
+    }
+
+    /// CMPPS and the others: all ones where the predicate holds.
+    fn cmp(&mut self, f: &Form) -> R<()> {
+        let single = |pred: u64, a: u64, b: u64| if fcmp(pred, fs(a) as f64, fs(b) as f64) { LOW32 } else { 0 };
+        let double = |pred: u64, a: u64, b: u64| if fcmp(pred, fd(a), fd(b)) { !0 } else { 0 };
+        match f.pp {
+            2 => {
+                let (x, y) = (self.first(f, self.reg, 0), self.second32()?);
+                let pred = self.fb()?;
+                self.put128(f, self.reg, [x[0] & !LOW32 | single(pred, x[0], y), x[1]]);
+            }
+            3 => {
+                let (x, y) = (self.first(f, self.reg, 0), self.second64()?);
+                let pred = self.fb()?;
+                self.put128(f, self.reg, [double(pred, x[0], y), x[1]]);
+            }
+            pp => {
+                let y = self.whole_second(f)?;
+                let pred = self.fb()?;
+                let mut v = [[0; 2]; 2];
+                for k in 0..f.lanes {
+                    let x = self.first(f, self.reg, k);
+                    for w in 0..2 {
+                        v[k][w] = if pp == 0 {
+                            single(pred, x[w], y[k][w]) | single(pred, x[w] >> 32, y[k][w] >> 32) << 32
+                        } else {
+                            double(pred, x[w], y[k][w])
+                        };
+                    }
+                }
+                self.put(f, self.reg, v);
             }
         }
         Ok(())
     }
 
-    /// The whole register at `r` to the XMM register or the 128 bits of memory that
-    /// r/m names.
-    fn xput(&mut self, r: usize) -> R<()> {
-        let v = [self.c.xmm[r], self.c.xmm[r + 1]];
-        if self.md == 3 {
-            self.c.xmm[self.rm * 2] = v[0];
-            self.c.xmm[self.rm * 2 + 1] = v[1];
-            return Ok(());
+    /// SHUFPS: two lanes from the first source, two from the second. SHUFPD: one
+    /// each.
+    fn shuf(&mut self, f: &Form) -> R<()> {
+        let y = self.whole_second(f)?;
+        let imm = self.fb()?;
+        let mut v = [[0; 2]; 2];
+        for k in 0..f.lanes {
+            let x = self.first(f, self.reg, k);
+            v[k] = if f.pp == 1 { [x[(imm & 1) as usize], y[k][(imm >> 1 & 1) as usize]] } else { pick4(x, y[k], imm) };
         }
-        self.wr(self.ea, 64, v[0])?;
-        self.wr(self.ea.wrapping_add(8), 64, v[1])
+        self.put(f, self.reg, v);
+        Ok(())
+    }
+
+    /// PINSRW: a word from a general register or memory into a lane.
+    fn pinsrw(&mut self, f: &Form) -> R<()> {
+        let v = self.rm_get(16)?;
+        let imm = self.fb()?;
+        let at = (imm & 3) * 16;
+        let mut x = self.first(f, self.reg, 0);
+        let word = &mut x[(imm >> 2 & 1) as usize];
+        *word = *word & !(0xffff << at) | v << at;
+        self.put128(f, self.reg, x);
+        Ok(())
+    }
+
+    /// PEXTRW: a lane into a general register.
+    fn pextrw(&mut self, _: &Form) -> R<()> {
+        if self.md != 3 {
+            return Err(self.not_written());
+        }
+        let imm = self.fb()?;
+        let x = self.c.xmm[self.rm * 2 + (imm >> 2 & 1) as usize];
+        self.sr(self.reg, 32, x >> ((imm & 3) * 16) & 0xffff);
+        Ok(())
+    }
+
+    /// PMOVMSKB: the bytes' top bits.
+    fn pmovmskb(&mut self, _: &Form) -> R<()> {
+        if self.md != 3 {
+            return Err(self.not_written());
+        }
+        let [lo, hi] = self.lane(self.rm, 0);
+        let mut bits = 0;
+        for i in 0..8 {
+            bits |= (lo >> (i * 8 + 7) & 1) << i | (hi >> (i * 8 + 7) & 1) << (i + 8);
+        }
+        self.sr(self.reg, 32, bits);
+        Ok(())
+    }
+
+    /// MASKMOVDQU: the bytes of the register whose byte in the mask has its top bit
+    /// set go to memory at RDI.
+    fn maskmov(&mut self, _: &Form) -> R<()> {
+        if self.md != 3 {
+            return Err(self.not_written());
+        }
+        let am = if self.asz32 { LOW32 } else { !0 };
+        let at = (self.c.reg[RDI] & am).wrapping_add(self.seg_base());
+        let (bytes, mask) = (self.lane(self.reg, 0), self.lane(self.rm, 0));
+        for i in 0..16u64 {
+            let (k, sh) = ((i / 8) as usize, i % 8 * 8);
+            if mask[k] >> (sh + 7) & 1 != 0 {
+                self.wr(at.wrapping_add(i), 8, bytes[k] >> sh & 0xff)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// PSHUFD, PSHUFHW, PSHUFLW.
+    fn pshuf(&mut self, f: &Form) -> R<()> {
+        let mut v = self.whole_second(f)?;
+        let imm = self.fb()?;
+        for s in v.iter_mut().take(f.lanes) {
+            *s = match f.pp {
+                1 => pick4(*s, *s, imm),
+                2 => [s[0], shuf4(s[1], imm)],
+                _ => [shuf4(s[0], imm), s[1]],
+            };
+        }
+        self.put(f, self.reg, v);
+        Ok(())
+    }
+
+    /// The shifts by a constant, of the register r/m names: /2 right, /4 right
+    /// keeping the sign, /6 left; and of the whole register by bytes, /3 right and /7
+    /// left. The result goes to the register VEX names, or back where it came from.
+    fn shift_by_constant(&mut self, f: &Form) -> R<()> {
+        if self.md != 3 {
+            return Err(self.not_written());
+        }
+        let n = self.fb()?;
+        let w = 16 << (f.op - 0x71);
+        let field = self.reg & 7;
+        let to = f.v.unwrap_or(self.rm);
+        let mut v = self.whole(f, self.rm);
+        let kind = match field {
+            3 | 7 if f.op == 0x73 => 3,
+            2 => 0,
+            4 if f.op != 0x73 => 1,
+            6 => 2,
+            _ => return Err(Stop::Undefined),
+        };
+        for x in v.iter_mut().take(f.lanes) {
+            if kind == 3 {
+                let whole = (x[1] as u128) << 64 | x[0] as u128;
+                let whole = match (n > 15, field) {
+                    (true, _) => 0,
+                    (false, 3) => whole >> (n * 8),
+                    (false, _) => whole << (n * 8),
+                };
+                *x = [whole as u64, (whole >> 64) as u64];
+            } else {
+                *x = [pshift(kind, w, x[0], n), pshift(kind, w, x[1], n)];
+            }
+        }
+        self.put(f, to, v);
+        Ok(())
+    }
+
+    /// The packed integer instructions of two operands.
+    fn packed(&mut self, f: &Form) -> R<()> {
+        let op = f.op;
+        // (Every row that names this function has an opcode `pint` knows.)
+        self.lanewise(f, |a, b| pint(op, a, b).unwrap_or([0; 2]))
     }
 }
 
@@ -875,4 +1204,21 @@ pub(super) fn fx_take(c: &mut super::Cpu, b: &[u8; 416]) -> bool {
         c.xmm[i] = get(160 + i * 8, 8);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_row_of_the_table_is_reached_by_its_prefix_and_opcode() {
+        for row in MAP_0F {
+            assert!(row.pp < 4 && !row.name.is_empty());
+            assert!(is(row.op), "{}: the interpreter does not hand its opcode to this file", row.name);
+            let found = find(row.pp, row.op).expect(row.name);
+            assert!(std::ptr::eq(found, row), "{}: another row is found for it", row.name);
+        }
+        // And nothing where there is no row: MOVAPS behind F3h is no instruction.
+        assert!(find(2, 0x28).is_none());
+    }
 }
