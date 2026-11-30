@@ -8685,3 +8685,43 @@ is to be right before CPUID says otherwise.
   - (c) hal faults → r64m is to fault the same; hal does not → r64m takes the
     operand where it is, as now, and the host's exchange is not used there
 - **Cut-off**: today.
+
+**Result (2026-11-30, hal and the Mac): CMPXCHG16B lost two additions in three
+between threads, and is one act now; both instructions are hal's on every line of
+their cases. With them every instruction of x86-64-v2 is in the interpreter.**
+
+- (a) As it stood: four threads, 50,000 additions each to a number of 128 bits by
+  `lock cmpxchg16b`: of 200,000, 53,407, 47,169 and 50,481 were there at the end,
+  three runs. With the exchange one act (`Mem::swap_pair_if`: the host's CASPAL,
+  as `swap_if` is the host's exchange for eight bytes and less): all 200,000,
+  three runs. The test is kept
+  (`an_exchange_of_sixteen_bytes_is_atomic_between_threads`). The instruction's
+  number was written as a number (`.inst`), and read back from the built r64m as
+  `caspal x0, x1, x2, x3, [x4]`.
+- CMPXCHG8B had the same two acts and is given the same care: it is `swap_if` of
+  eight bytes, tried again if the memory changed between its read and its
+  exchange. No test of threads was written for it.
+- (b) Cases that are not made from rows (`gen.rs`: `others`): `v_cmpxchg16b` and
+  `v_cmpxchg8b` (the memory equal, half equal and not; with LOCK and without;
+  all six flags set before every fourth, of which ZF alone is the instruction's),
+  `v_fisttp` (eighty doubles, each stored as 16, 32 and 64 bits). All three are
+  hal's on every line. `cargo xtask vectors hal`: 254 traces; the test is 254 of
+  254. FISTTP was right as it had been written.
+- (c) An operand of CMPXCHG16B not at a multiple of sixteen, by a program made
+  for it by hand: on hal two lines and then signal 11 (run freely: ended by
+  SIGSEGV). r64m: the same two lines, then "an instruction the CPU refuses",
+  which is its general protection fault. Before this change r64m exchanged there.
+  Not kept as a case: the test has no way yet to hold a trace that ends in a
+  signal (0022, point 4: the faults).
+- Everything (`cargo xtask ci`, the Mac): 681 pass, 0 fail.
+- Not done: the JIT does not translate CMPXCHG16B (a block ends there); CPUID
+  does not say CX16, SSE3, SSSE3, SSE4.1 or SSE4.2.
+
+**Where 0022 stands after R101 to R108.** In the interpreter and held to hal: SSE
+and SSE2 (R103), SSSE3 (R104), SSE4.1 (R105), SSE3 and PCMPGTQ (R106), the string
+comparisons and CRC32 (R107), CMPXCHG16B and FISTTP (R108); POPCNT and LAHF/SAHF
+were there. That is x86-64-v2. Owed from these steps: MXCSR's rounding in
+arithmetic and its six status bits, with more not-numbers in the float rows'
+cases (R105); the faults, and traces that end in one; MMX's own instructions.
+Still to come: AES-NI and PCLMULQDQ; AVX (the VEX prefix, YMM, XSAVE, the signal's
+frame); F16C; then CPUID and `--cpu`, the images, and `--jit-why`.

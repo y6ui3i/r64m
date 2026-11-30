@@ -314,6 +314,7 @@ pub fn oracle(mut args: Vec<String>) -> bool {
 }
 
 #[path = "../../tests/vectors/gen.rs"]
+#[allow(dead_code)]
 mod generator;
 
 /// `cargo xtask vectors HOST [NAME ...]`: a case for each row of r64m's instruction
@@ -339,6 +340,13 @@ pub fn vectors(mut args: Vec<String>) -> bool {
         let Some(program) = generator::program(row) else { continue };
         std::fs::write(staged.join("t").join(&name), program).unwrap_or_else(|e| fail(format_args!("{name}: {e}")));
         names.push(name);
+    }
+    for other in generator::others() {
+        if !args.is_empty() && !args.iter().any(|a| a == other.name) {
+            continue;
+        }
+        std::fs::write(staged.join("t").join(other.name), other.program).unwrap_or_else(|e| fail(format_args!("{}: {e}", other.name)));
+        names.push(other.name.to_string());
     }
     if names.is_empty() {
         fail("no row of that name");

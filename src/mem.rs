@@ -99,6 +99,18 @@ unsafe extern "C" fn may_store(at: *mut u8) -> u64 {
     core::arch::naked_asm!(".inst 0x383f0003", "mov x0, #1", "ret", "mov x0, #0", "ret")
 }
 
+/// Sixteen bytes compared and exchanged as one act: `caspal x0, x1, x2, x3, [x4]`,
+/// which leaves in x0 and x1 what was there. (Written as its number: the assembler
+/// is not told that the host has it, as it is not for `may_store`'s.)
+#[cfg(target_arch = "aarch64")]
+unsafe fn swap_pair(at: *mut u8, old: [u64; 2], new: [u64; 2]) -> [u64; 2] {
+    let (mut low, mut high) = (old[0], old[1]);
+    unsafe {
+        core::arch::asm!(".inst 0x4860fc82", inout("x0") low, inout("x1") high, in("x2") new[0], in("x3") new[1], in("x4") at, options(nostack));
+    }
+    [low, high]
+}
+
 /// For the handler of faults: if the host's program counter is in one of the two
 /// routines above, where the thread is to go on (the ending that answers 0).
 pub fn refused_store(pc: usize) -> Option<usize> {
@@ -623,6 +635,24 @@ impl Mem {
                 _ => (*(at as *const AtomicU64)).compare_exchange(old, new, ORDER, ORDER).is_ok(),
             }
         })
+    }
+
+    /// The same for sixteen bytes at a multiple of sixteen (CMPXCHG16B, R108): writes
+    /// `new` if what is there is still `old`, as one act, and gives back what was
+    /// there, which is `old` if and only if it was written.
+    pub fn swap_pair_if(&mut self, addr: u64, old: [u64; 2], new: [u64; 2]) -> Result<[u64; 2], Fault> {
+        debug_assert!(addr % 16 == 0);
+        self.check(addr, 16, Access::Write)?;
+        if self.log.is_some() {
+            self.note(addr, 16);
+        }
+        let at = self.host(addr);
+        if self.shared.is_some() && unsafe { may_store(at) } == 0 {
+            self.renew();
+            self.check(addr, 16, Access::Write)?;
+            return Err(Fault { addr, access: Access::Write });
+        }
+        Ok(unsafe { swap_pair(at, old, new) })
     }
 
     #[cold]

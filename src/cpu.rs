@@ -1566,17 +1566,38 @@ impl Run<'_> {
                         if self.reg & 7 != 1 || self.md == 3 {
                             return Err(self.not_written());
                         }
-                        let h = if osz == 64 { 64 } else { 32 };
-                        let second = self.ea.wrapping_add(h as u64 / 8);
-                        let (lo, hi) = (self.rd(self.ea, h)?, self.rd(second, h)?);
-                        if lo == self.gr(RAX, h) && hi == self.gr(RDX, h) {
-                            self.wr(self.ea, h, self.c.reg[RBX])?;
-                            self.wr(second, h, self.c.reg[RCX])?;
-                            self.c.rflags |= ZF;
+                        if osz == 64 {
+                            // Sixteen bytes, at a multiple of sixteen or it is a
+                            // general protection fault; compared and exchanged as
+                            // one act, with LOCK or without (R108).
+                            if self.ea % 16 != 0 {
+                                return Err(Stop::Protection);
+                            }
+                            let old = [self.c.reg[RAX], self.c.reg[RDX]];
+                            let was = self.m.swap_pair_if(self.ea, old, [self.c.reg[RBX], self.c.reg[RCX]])?;
+                            if was == old {
+                                self.c.rflags |= ZF;
+                            } else {
+                                [self.c.reg[RAX], self.c.reg[RDX]] = was;
+                                self.c.rflags &= !ZF;
+                            }
                         } else {
-                            self.sr(RAX, h, lo);
-                            self.sr(RDX, h, hi);
-                            self.c.rflags &= !ZF;
+                            // Eight bytes: EDX:EAX with the memory, ECX:EBX into it.
+                            let old = self.gr(RAX, 32) | self.gr(RDX, 32) << 32;
+                            let new = self.gr(RBX, 32) | self.gr(RCX, 32) << 32;
+                            loop {
+                                let was = self.rd(self.ea, 64)?;
+                                if was != old {
+                                    self.sr(RAX, 32, was & 0xffff_ffff);
+                                    self.sr(RDX, 32, was >> 32);
+                                    self.c.rflags &= !ZF;
+                                    break;
+                                }
+                                if self.m.swap_if(self.ea, 64, old, new)? {
+                                    self.c.rflags |= ZF;
+                                    break;
+                                }
+                            }
                         }
                     }
                     0xc8..=0xcf => {
@@ -1728,6 +1749,47 @@ mod tests {
             assert_eq!(m.read_u64(DATA + 4096 - 8), Ok(0x55));
         }
     }
+    #[test]
+    fn an_exchange_of_sixteen_bytes_is_atomic_between_threads() {
+        // again: mov rax, [rdi]; mov rdx, [rdi + 8]
+        // retry: mov rbx, rax; mov rcx, rdx; add rbx, 1; adc rcx, 0;
+        //        lock cmpxchg16b [rdi]; jnz retry; sub rsi, 1; jnz again; ud2
+        // Four threads add one to a number of 128 bits (which begins just under a
+        // carry into its upper half): every addition is there at the end (R108).
+        let code = [
+            0x48, 0x8b, 0x07, 0x48, 0x8b, 0x57, 0x08, 0x48, 0x89, 0xc3, 0x48, 0x89, 0xd1, 0x48, 0x83, 0xc3, 0x01, 0x48, 0x83, 0xd1, 0x00, 0xf0, 0x48, 0x0f, 0xc7, 0x0f,
+            0x75, 0xeb, 0x48, 0x83, 0xee, 0x01, 0x75, 0xde, 0x0f, 0x0b,
+        ];
+        let rounds = 50_000u64;
+        let mut first = Mem::reserve().unwrap();
+        first.map(CODE, 4096, READ | W).unwrap();
+        first.write_bytes(CODE, &code).unwrap();
+        first.protect(CODE, 4096, READ | X).unwrap();
+        first.map(DATA, 4096, READ | W).unwrap();
+        first.write_u64(DATA, u64::MAX - rounds).unwrap();
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let mut m = first.view();
+                std::thread::spawn(move || {
+                    let mut c = Cpu::new(CODE, DATA + 4096);
+                    (c.reg[RDI], c.reg[RSI]) = (DATA, rounds);
+                    loop {
+                        match step(&mut c, &mut m) {
+                            Ok(_) => {}
+                            Err(Stop::Undefined) => break,
+                            Err(other) => panic!("the program stopped: {other:?}"),
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let sum = (u64::MAX - rounds) as u128 + 4 * rounds as u128;
+        assert_eq!((first.read_u64(DATA), first.read_u64(DATA + 8)), (Ok(sum as u64), Ok((sum >> 64) as u64)));
+    }
+
     #[test]
     fn an_instruction_with_lock_is_atomic_between_threads() {
         // again: lock add dword [rsi], 1; lock inc qword [rsi + 8]; lock sub dword
