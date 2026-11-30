@@ -315,6 +315,10 @@ fn enter(c: &mut Cpu, m: &mut Mem, s: &mut Sys, signal: u64, info: &[u8; 128], a
     if m.write_bytes(fp, &image).is_err() || m.write_bytes(sp, &bytes).is_err() || m.write_bytes(about, info).is_err() {
         return false;
     }
+    // The handler begins with floating point's state as a new program has it: the
+    // kernel keeps what was there in the frame and clears the registers (every XMM
+    // register is zero at a handler's first instruction on hal, R119).
+    c.floats_as_new();
     c.reg[RDI] = signal;
     c.reg[RSI] = about;
     c.reg[RDX] = context;

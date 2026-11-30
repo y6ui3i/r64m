@@ -1276,9 +1276,333 @@ fn mmx(emms_first: bool) -> Vec<u8> {
     file(data, code)
 }
 
-/// The cases that are not made from rows.
-pub fn others() -> Vec<Other> {
+// ---- What the CPU refuses (R119) -----------------------------------------------------
+
+/// The forms of operands that have no memory operand, and those that have no other.
+const REGISTERS_ONLY: [&str; 8] = ["GU", "VU", "U", "GN", "PN", "N", "VN", "PU"];
+const MEMORY_ONLY: [&str; 6] = ["VM", "VMd", "MV", "MVd", "MP", "MG"];
+
+/// A program of probes: instructions the CPU may refuse, each in a program that
+/// goes on after it either way. A handler for SIGSEGV, SIGILL, SIGBUS and SIGFPE
+/// reads the signal's number, its code and its address and the instruction's
+/// address (from the context) into EAX, ECX, RBX and RBP, sets RSP and RSI as the
+/// program began, and jumps to R15, which each probe sets to where it ends. It
+/// does not return.
+///
+/// The data: the handler's description for `rt_sigaction` at 0; operands at 64
+/// (`P_A`), 128 (`P_B`) and 192 (`P_G`); `P_DATA` bytes in all.
+struct Probes {
+    code: Vec<u8>,
+}
+
+const P_A: usize = 64;
+const P_B: usize = 128;
+const P_G: usize = 192;
+const P_DATA: usize = 320;
+
+impl Probes {
+    fn new(seed: u64) -> (Vec<u8>, Probes) {
+        let mut code = begun();
+        let handler = DATA + P_DATA as u64 + code.len() as u64 + 2;
+        // jmp over the handler
+        code.extend([0xeb, 31]);
+        // mov eax, [rsi]; mov ecx, [rsi + 8]; mov rbx, [rsi + 16]; mov rbp, [rdx + A8h]
+        code.extend([0x8b, 0x06, 0x8b, 0x4e, 0x08, 0x48, 0x8b, 0x5e, 0x10, 0x48, 0x8b, 0xaa, 0xa8, 0, 0, 0]);
+        // mov rsp, TOP - 100h; mov esi, DATA; jmp r15
+        code.extend([0x48, 0xc7, 0xc4]);
+        code.extend(((TOP - 0x100) as u32).to_le_bytes());
+        code.push(0xbe);
+        code.extend((DATA as u32).to_le_bytes());
+        code.extend([0x41, 0xff, 0xe7]);
+        assert_eq!(DATA + P_DATA as u64 + code.len() as u64, handler + 31);
+        // rt_sigaction(signal, RSI, 0, 8) for each of the four.
+        for signal in [11u8, 4, 7, 8] {
+            code.extend([0xb8, 13, 0, 0, 0, 0xbf, signal, 0, 0, 0, 0x31, 0xd2, 0x41, 0xba, 8, 0, 0, 0, 0x0f, 0x05]);
+        }
+        // The handler; SA_SIGINFO, SA_RESTORER (which the kernel asks for; the
+        // handler never returns through it) and SA_NODEFER, so that the next
+        // signal of the same number is not held back; no signal blocked.
+        let mut data = Vec::new();
+        data.extend(handler.to_le_bytes());
+        data.extend(0x4400_0004u64.to_le_bytes());
+        data.extend(handler.to_le_bytes());
+        data.resize(P_A, 0);
+        let mut random = Random(seed);
+        while data.len() < P_DATA {
+            data.extend(random.next().to_le_bytes());
+        }
+        (data, Probes { code })
+    }
+
+    /// One probe: R15 where it ends, XMM0, XMM1 and RAX loaded, RDI at `P_B`; then
+    /// the bytes.
+    fn probe(&mut self, body: &[u8]) {
+        self.code.extend([0x41, 0xbf]);
+        let hole = self.code.len();
+        self.code.extend([0; 4]);
+        for (x, at) in [(0u8, P_A), (1, P_B)] {
+            self.code.extend([0xf3, 0x0f, 0x6f]);
+            self.code.extend(mem(x, at));
+        }
+        general(&mut self.code, 0, P_G);
+        self.code.extend([0x48, 0x8d]);
+        self.code.extend(mem(7, P_B));
+        self.code.extend(body);
+        let next = (DATA + P_DATA as u64 + self.code.len() as u64) as u32;
+        self.code[hole..hole + 4].copy_from_slice(&next.to_le_bytes());
+    }
+
+    fn done(mut self, data: Vec<u8>) -> Vec<u8> {
+        assert_eq!(data.len(), P_DATA);
+        self.code.extend(ENDED);
+        file(data, self.code)
+    }
+}
+
+/// The bytes of a row's instruction as `write` puts them.
+fn bytes_of(row: &Row, write: impl FnOnce(&mut Code)) -> Vec<u8> {
+    let mut c = Code { bytes: Vec::new(), row: row.clone(), mxcsr: None, trial: 0 };
+    write(&mut c);
+    c.bytes
+}
+
+/// ModRM's middle field for a probe of the row: a kind that the opcode has, where
+/// the field is the opcode's.
+fn field(row: &Row) -> u8 {
+    if row.ops == "U" || row.ops == "N" { 2 } else { 0 }
+}
+
+/// Each row's legacy form with its memory operand at an address that is not a
+/// multiple of 16 (for a row that has no memory operand, a form it has not), and
+/// each row of memory only with a register.
+fn refused_legacy(rows: &[Row]) -> Vec<u8> {
+    let (data, mut p) = Probes::new(0x119);
+    for row in rows.iter().filter(|r| r.ops != "Own" && r.enc & 1 != 0) {
+        let reg = field(row);
+        p.probe(&bytes_of(row, |c| c.row(false, &mem(reg, P_B + 1), Some(1))));
+        if MEMORY_ONLY.contains(&row.ops.as_str()) {
+            p.probe(&bytes_of(row, |c| c.row(false, &regs(reg, 1), Some(1))));
+        }
+    }
+    p.done(data)
+}
+
+/// Each row behind VEX: its memory operand at an address that is not a multiple
+/// of 16 or 32, by each length it has; the kind of ModRM it has not; the length it
+/// has not; a register in vvvv where it names none; W set. And a row that has no
+/// VEX form, behind VEX.
+fn refused_vex(rows: &[Row]) -> Vec<u8> {
+    const X: u8 = 2;
+    const Y: u8 = 4;
+    const N: u8 = 8;
+    let (data, mut p) = Probes::new(0x11a);
+    for row in rows.iter().filter(|r| r.ops != "Own") {
+        let reg = field(row);
+        let memory_only = MEMORY_ONLY.contains(&row.ops.as_str());
+        let registers_only = REGISTERS_ONLY.contains(&row.ops.as_str());
+        let named = (row.enc & N != 0).then_some(2);
+        // The form the row has, of registers or of memory at a multiple of 32.
+        let usual = if memory_only { mem(reg, P_B) } else { regs(reg, 1).to_vec() };
+        if row.enc & (X | Y) == 0 {
+            p.probe(&bytes_of(row, |c| c.row_vex(false, false, false, None, &usual, Some(1))));
+            continue;
+        }
+        for long in [false, true] {
+            if row.enc & if long { Y } else { X } == 0 {
+                p.probe(&bytes_of(row, |c| c.row_vex(false, long, false, named, &usual, Some(1))));
+                continue;
+            }
+            p.probe(&bytes_of(row, |c| c.row_vex(false, long, false, named, &mem(reg, P_B + 1), Some(1))));
+            if !registers_only {
+                p.probe(&bytes_of(row, |c| c.row_vex(false, long, false, named, &mem(reg, P_B + 16), Some(1))));
+            }
+            if memory_only {
+                p.probe(&bytes_of(row, |c| c.row_vex(false, long, false, named, &regs(reg, 1), Some(1))));
+            }
+            if named.is_none() {
+                p.probe(&bytes_of(row, |c| c.row_vex(false, long, false, Some(2), &usual, Some(1))));
+                if !memory_only && !registers_only {
+                    p.probe(&bytes_of(row, |c| c.row_vex(false, long, false, Some(2), &mem(reg, P_B), Some(1))));
+                }
+            }
+            p.probe(&bytes_of(row, |c| c.row_vex(true, long, true, named, &usual, Some(1))));
+        }
+    }
+    p.done(data)
+}
+
+/// Each opcode of the table behind each prefix it has no row for, with two
+/// registers and with memory.
+fn refused_prefixes(rows: &[Row]) -> Vec<u8> {
+    let (data, mut p) = Probes::new(0x11b);
+    let mut seen: Vec<(&str, u8)> = Vec::new();
+    for row in rows {
+        if seen.contains(&(row.map.as_str(), row.op)) {
+            continue;
+        }
+        seen.push((row.map.as_str(), row.op));
+        let same: Vec<&Row> = rows.iter().filter(|r| r.map == row.map && r.op == row.op).collect();
+        // Group 15 is the case x_fxsave's, and R117's.
+        if same.iter().any(|r| r.ops == "Own" && r.op == 0xae) {
+            continue;
+        }
+        let byte = same.iter().any(|r| r.byte);
+        for pp in 0..4u8 {
+            if same.iter().any(|r| r.pp == pp && r.enc & 1 != 0) {
+                continue;
+            }
+            let other = Row { pp, byte, ..row.clone() };
+            p.probe(&bytes_of(&other, |c| c.row(false, &regs(0, 1), Some(1))));
+            p.probe(&bytes_of(&other, |c| c.row(false, &mem(0, P_B), Some(1))));
+        }
+    }
+    p.done(data)
+}
+
+/// Every opcode behind VEX that the table has no form for: each of the three maps,
+/// each prefix, each length, with two registers. (Behind 0F 3Ah with a byte after,
+/// as every instruction there has.)
+fn refused_vex_others(rows: &[Row]) -> Vec<u8> {
+    let (data, mut p) = Probes::new(0x11d);
+    for map in ["0f", "0f38", "0f3a"] {
+        for pp in 0..4u8 {
+            for op in 0..=255u8 {
+                let row = rows.iter().find(|r| r.map == map && r.pp == pp && r.op == op);
+                for long in [false, true] {
+                    if row.is_some_and(|r| r.enc & if long { 4 } else { 2 } != 0) {
+                        continue;
+                    }
+                    // The rows' own probes ask about a row that has one length.
+                    if row.is_some_and(|r| r.enc & 6 != 0) {
+                        continue;
+                    }
+                    let other = Row { map: map.to_string(), pp, op, ops: String::new(), byte: map == "0f3a", enc: 0, name: String::new() };
+                    p.probe(&bytes_of(&other, |c| c.row_vex(false, long, false, None, &regs(0, 1), Some(1))));
+                }
+            }
+        }
+    }
+    p.done(data)
+}
+
+/// Every opcode behind 0F 38h and 0F 3Ah that the table has no row for, behind
+/// each prefix, with two registers.
+fn refused_maps(rows: &[Row]) -> Vec<u8> {
+    let (data, mut p) = Probes::new(0x11e);
+    for map in ["0f38", "0f3a"] {
+        for pp in 0..4u8 {
+            for op in 0..=255u8 {
+                if rows.iter().any(|r| r.map == map && r.op == op) {
+                    continue;
+                }
+                let other = Row { map: map.to_string(), pp, op, ops: String::new(), byte: map == "0f3a", enc: 1, name: String::new() };
+                p.probe(&bytes_of(&other, |c| c.row(false, &regs(0, 1), Some(1))));
+            }
+        }
+    }
+    p.done(data)
+}
+
+/// By hand: the faults that are not an instruction's form.
+fn refused_own(rows: &[Row]) -> Vec<u8> {
+    let (mut data, mut p) = Probes::new(0x11c);
+    // Masks for VMASKMOVPS at P_G + 32: the two low elements; all four; none; and
+    // the third alone, the fourth alone, the first and the third.
+    let masks = P_G + 32;
+    for (i, mask) in [[!0u32, !0, 0, 0], [!0; 4], [0; 4], [0, 0, !0, 0], [0, 0, 0, !0], [!0, 0, !0, 0]].iter().enumerate() {
+        for (k, m) in mask.iter().enumerate() {
+            data[masks + 16 * i + 4 * k..][..4].copy_from_slice(&m.to_le_bytes());
+        }
+    }
+    // What a program can do wrong without the table: UD2, HLT, a division by zero,
+    // a read of what is not mapped, a read that begins where memory is and ends
+    // where none is.
+    let end = (TOP - DATA) as usize;
+    p.probe(&[0x0f, 0x0b]);
+    p.probe(&[0xf4]);
+    p.probe(&[0x31, 0xc9, 0xf7, 0xf1]); // xor ecx, ecx; div ecx
+    let mut read = vec![0x48, 0x8b];
+    read.extend(mem(2, end));
+    p.probe(&read);
+    let mut read = vec![0x48, 0x8b];
+    read.extend(mem(2, end - 4));
+    p.probe(&read);
+    let mut read = vec![0xf3, 0x0f, 0x6f]; // movdqu xmm2, [the last 8 bytes]
+    read.extend(mem(2, end - 8));
+    p.probe(&read);
+    // And writes that do: mov [the last 4 bytes], rax; movdqu [the last 8], xmm0.
+    let mut write = vec![0x48, 0x89];
+    write.extend(mem(0, end - 4));
+    p.probe(&write);
+    let mut write = vec![0xf3, 0x0f, 0x7f];
+    write.extend(mem(0, end - 8));
+    p.probe(&write);
+    // 0F C7 with a register and each field but RDRAND's, and with memory and each
+    // but CMPXCHG8B's; RDRAND behind F3h and F2h.
+    for kind in (0..8u8).filter(|k| *k != 6) {
+        p.probe(&[0x0f, 0xc7, 0xc0 | kind << 3 | 1]);
+    }
+    // (/6 and /7 with memory are VMX's: what hal does with them, a general
+    // protection fault, is its kernel's doing, which has VMX switched on for KVM.
+    // Not asked.)
+    for kind in (0..6u8).filter(|k| *k != 1) {
+        let mut b = vec![0x0f, 0xc7];
+        b.extend(mem(kind, P_B));
+        p.probe(&b);
+    }
+    p.probe(&[0xf3, 0x0f, 0xc7, 0xf1]);
+    p.probe(&[0xf2, 0x0f, 0xc7, 0xf1]);
+    // WRFSBASE and WRGSBASE of what is not an address: mov rax, 8000000000000000h.
+    for kind in [2u8, 3] {
+        let mut b = vec![0x48, 0xb8];
+        b.extend(0x8000_0000_0000_0000u64.to_le_bytes());
+        b.extend([0xf3, 0x48, 0x0f, 0xae, 0xc0 | kind << 3]);
+        p.probe(&b);
+    }
+    // Group 15 with a register and no prefix: /0 to /4 are of memory only.
+    for kind in 0..5u8 {
+        p.probe(&[0x0f, 0xae, 0xc0 | kind << 3 | 1]);
+    }
+    // VEX after another prefix, and LOCK before a legacy row: vaddps xmm0, xmm0,
+    // xmm1; addps xmm0, xmm1 and addps xmm0, [P_B].
+    for before in [0x66u8, 0xf2, 0xf3, 0xf0, 0x48] {
+        p.probe(&[before, 0xc5, 0xf8, 0x58, 0xc1]);
+    }
+    // The same by the prefix of three bytes, and with a map VEX has not: 0, 4, 31.
+    for map in [1u8, 0, 4, 31] {
+        p.probe(&[0xc4, 0xe0 | map, 0x78, 0x58, 0xc1]);
+    }
+    p.probe(&[0xf0, 0x0f, 0x58, 0xc1]);
+    let mut b = vec![0xf0, 0x0f, 0x58];
+    b.extend(mem(0, P_B));
+    p.probe(&b);
+    // VMASKMOVPS, a load and a store, of the 16 bytes that begin 8 before the end
+    // of what is mapped: with the elements past the end masked, with none masked;
+    // and of 16 bytes past the end with every element masked.
+    for op in [0x2cu8, 0x2e] {
+        let row = rows.iter().find(|r| r.map == "0f38" && r.pp == 1 && r.op == op).expect("vmaskmovps");
+        for (mask, at) in [(0, end - 8), (1, end - 8), (2, end + 4096), (3, end - 8), (4, end - 8), (5, end - 8)] {
+            // movdqu xmm2, [the mask]; the instruction with XMM2 in vvvv.
+            let mut b = vec![0xf3, 0x0f, 0x6f];
+            b.extend(mem(2, masks + 16 * mask));
+            b.extend(bytes_of(row, |c| c.row_vex(true, false, false, Some(2), &mem(0, at), None)));
+            p.probe(&b);
+        }
+    }
+    p.done(data)
+}
+
+/// The cases that are not made from rows one by one. (The four of R119 are made
+/// from all the rows: a row added or taken away changes them, and their traces are
+/// to be taken again.)
+pub fn others(rows: &[Row]) -> Vec<Other> {
     vec![
+        Other { name: "v_refused_legacy", what: "what the CPU refuses: memory not aligned, the wrong kind of operand", program: refused_legacy(rows) },
+        Other { name: "v_refused_vex", what: "what the CPU refuses behind VEX", program: refused_vex(rows) },
+        Other { name: "v_refused_prefixes", what: "the table's opcodes behind the prefixes they have no row for", program: refused_prefixes(rows) },
+        Other { name: "v_refused_vex_others", what: "every opcode behind VEX that the table has no form for", program: refused_vex_others(rows) },
+        Other { name: "v_refused_maps", what: "every opcode behind 0F 38h and 0F 3Ah that the table has no row for", program: refused_maps(rows) },
+        Other { name: "v_refused_own", what: "faults that are not an instruction's form", program: refused_own(rows) },
         Other { name: "v_mmx", what: "emms, and the x87 after instructions of MMX registers", program: mmx(true) },
         Other { name: "v_mmx_first", what: "the same, an MMX register loaded before the first emms", program: mmx(false) },
         Other { name: "v_fsgsbase", what: "rdfsbase, rdgsbase, wrfsbase, wrgsbase", program: fsgsbase() },

@@ -6,7 +6,9 @@
 //! - Floats are `soft`'s: whole-number arithmetic under MXCSR as it is (its rounding,
 //!   its two bits for denormals), raising its six flags (R116). No exception is
 //!   delivered: the masks are taken to be set.
-//! - Nothing checks that the memory operand of an aligned move is aligned.
+//! - A whole vector in memory is at a multiple of 16 for every legacy form but the
+//!   few that say otherwise, and at any address behind VEX but for the aligned
+//!   moves: `Run::at_a_multiple` (R119).
 //!
 //! All of it is as g64m has it, which is as the real CPU's traces have it.
 
@@ -602,6 +604,14 @@ const N: u8 = 8;
 const LIG: u8 = 16;
 /// VEX.vvvv names the first source only where r/m is a register (MOVSS and MOVSD).
 const NR: u8 = 32;
+/// The legacy form takes a whole vector in memory at any address: the moves that
+/// say so, and the comparisons of strings. (Every other legacy form whose operand
+/// in memory is a whole vector is refused, with a general protection fault, where
+/// the address is not a multiple of 16: R119.)
+const U: u8 = 64;
+/// The VEX forms too ask for an address that is a multiple of the vector's length:
+/// the aligned moves. (No other VEX form does.)
+const A: u8 = 128;
 
 type Do = for<'a, 'b, 'c> fn(&'a mut Run<'b>, &'c Form) -> R<()>;
 
@@ -630,6 +640,18 @@ impl Row {
     /// The same row with VEX forms and no legacy one: an instruction of AVX's own.
     const fn only(mut self, forms: u8) -> Row {
         self.enc = forms;
+        self
+    }
+
+    /// The same row, its memory operand at any address.
+    const fn unaligned(mut self) -> Row {
+        self.enc |= U;
+        self
+    }
+
+    /// The same row, its memory operand at a multiple of its length behind VEX too.
+    const fn aligned(mut self) -> Row {
+        self.enc |= A;
         self
     }
 }
@@ -735,10 +757,10 @@ pub(super) static MAP_0F: &[Row] = &[
     row(1, 0x7c, "haddpd", Ops::VW, |r, f| r.sse3(f)).vex(X | Y | N), row(3, 0x7c, "haddps", Ops::VW, |r, f| r.sse3(f)).vex(X | Y | N),
     row(1, 0x7d, "hsubpd", Ops::VW, |r, f| r.sse3(f)).vex(X | Y | N), row(3, 0x7d, "hsubps", Ops::VW, |r, f| r.sse3(f)).vex(X | Y | N),
     row(1, 0xd0, "addsubpd", Ops::VW, |r, f| r.sse3(f)).vex(X | Y | N), row(3, 0xd0, "addsubps", Ops::VW, |r, f| r.sse3(f)).vex(X | Y | N),
-    row(3, 0xf0, "lddqu", Ops::VM, |r, f| r.movntdqa(f)).vex(X | Y),
-    row(0, 0x10, "movups", Ops::VW, |r, f| r.mov_in(f)).vex(X | Y), row(1, 0x10, "movupd", Ops::VW, |r, f| r.mov_in(f)).vex(X | Y),
+    row(3, 0xf0, "lddqu", Ops::VM, |r, f| r.movntdqa(f)).vex(X | Y).unaligned(),
+    row(0, 0x10, "movups", Ops::VW, |r, f| r.mov_in(f)).vex(X | Y).unaligned(), row(1, 0x10, "movupd", Ops::VW, |r, f| r.mov_in(f)).vex(X | Y).unaligned(),
     row(2, 0x10, "movss", Ops::VWs, |r, f| r.mov_in(f)).vex(X | NR | LIG), row(3, 0x10, "movsd", Ops::VWd, |r, f| r.mov_in(f)).vex(X | NR | LIG),
-    row(0, 0x11, "movups", Ops::WV, |r, f| r.mov_out(f)).vex(X | Y), row(1, 0x11, "movupd", Ops::WV, |r, f| r.mov_out(f)).vex(X | Y),
+    row(0, 0x11, "movups", Ops::WV, |r, f| r.mov_out(f)).vex(X | Y).unaligned(), row(1, 0x11, "movupd", Ops::WV, |r, f| r.mov_out(f)).vex(X | Y).unaligned(),
     row(2, 0x11, "movss", Ops::WVs, |r, f| r.mov_out(f)).vex(X | NR | LIG), row(3, 0x11, "movsd", Ops::WVd, |r, f| r.mov_out(f)).vex(X | NR | LIG),
     row(0, 0x12, "movlps, movhlps", Ops::VWd, |r, f| r.movl_in(f)).vex(X | N), row(1, 0x12, "movlpd", Ops::VMd, |r, f| r.movl_in(f)).vex(X | N),
     row(0, 0x13, "movlps", Ops::MVd, |r, f| r.movl_out(f)).vex(X), row(1, 0x13, "movlpd", Ops::MVd, |r, f| r.movl_out(f)).vex(X),
@@ -746,10 +768,10 @@ pub(super) static MAP_0F: &[Row] = &[
     row(0, 0x15, "unpckhps", Ops::VW, |r, f| r.unpck(f)).vex(X | Y | N), row(1, 0x15, "unpckhpd", Ops::VW, |r, f| r.unpck(f)).vex(X | Y | N),
     row(0, 0x16, "movhps, movlhps", Ops::VWd, |r, f| r.movh_in(f)).vex(X | N), row(1, 0x16, "movhpd", Ops::VMd, |r, f| r.movh_in(f)).vex(X | N),
     row(0, 0x17, "movhps", Ops::MVd, |r, f| r.movh_out(f)).vex(X), row(1, 0x17, "movhpd", Ops::MVd, |r, f| r.movh_out(f)).vex(X),
-    row(0, 0x28, "movaps", Ops::VW, |r, f| r.mov_whole_in(f)).vex(X | Y), row(1, 0x28, "movapd", Ops::VW, |r, f| r.mov_whole_in(f)).vex(X | Y),
-    row(0, 0x29, "movaps", Ops::WV, |r, f| r.mov_whole_out(f)).vex(X | Y), row(1, 0x29, "movapd", Ops::WV, |r, f| r.mov_whole_out(f)).vex(X | Y),
+    row(0, 0x28, "movaps", Ops::VW, |r, f| r.mov_whole_in(f)).vex(X | Y).aligned(), row(1, 0x28, "movapd", Ops::VW, |r, f| r.mov_whole_in(f)).vex(X | Y).aligned(),
+    row(0, 0x29, "movaps", Ops::WV, |r, f| r.mov_whole_out(f)).vex(X | Y).aligned(), row(1, 0x29, "movapd", Ops::WV, |r, f| r.mov_whole_out(f)).vex(X | Y).aligned(),
     row(2, 0x2a, "cvtsi2ss", Ops::VE, |r, f| r.cvtsi2(f)).vex(X | N | LIG), row(3, 0x2a, "cvtsi2sd", Ops::VE, |r, f| r.cvtsi2(f)).vex(X | N | LIG),
-    row(0, 0x2b, "movntps", Ops::MV, |r, f| r.mov_past_cache(f)).vex(X | Y), row(1, 0x2b, "movntpd", Ops::MV, |r, f| r.mov_past_cache(f)).vex(X | Y),
+    row(0, 0x2b, "movntps", Ops::MV, |r, f| r.mov_past_cache(f)).vex(X | Y).aligned(), row(1, 0x2b, "movntpd", Ops::MV, |r, f| r.mov_past_cache(f)).vex(X | Y).aligned(),
     row(2, 0x2c, "cvttss2si", Ops::GWs, |r, f| r.cvt2si(f)).vex(X), row(3, 0x2c, "cvttsd2si", Ops::GWd, |r, f| r.cvt2si(f)).vex(X),
     row(2, 0x2d, "cvtss2si", Ops::GWs, |r, f| r.cvt2si(f)).vex(X), row(3, 0x2d, "cvtsd2si", Ops::GWd, |r, f| r.cvt2si(f)).vex(X),
     row(0, 0x2e, "ucomiss", Ops::VWs, |r, f| r.comi(f)).vex(X | LIG), row(1, 0x2e, "ucomisd", Ops::VWd, |r, f| r.comi(f)).vex(X | LIG),
@@ -787,7 +809,7 @@ pub(super) static MAP_0F: &[Row] = &[
     row(1, 0x6a, "punpckhdq", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0x6b, "packssdw", Ops::VW, |r, f| r.packed(f)).vex(X | N),
     row(1, 0x6c, "punpcklqdq", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0x6d, "punpckhqdq", Ops::VW, |r, f| r.packed(f)).vex(X | N),
     row(1, 0x6e, "movd, movq", Ops::VE, |r, f| r.mov_from_general(f)).vex(X),
-    row(1, 0x6f, "movdqa", Ops::VW, |r, f| r.mov_whole_in(f)).vex(X | Y), row(2, 0x6f, "movdqu", Ops::VW, |r, f| r.mov_whole_in(f)).vex(X | Y),
+    row(1, 0x6f, "movdqa", Ops::VW, |r, f| r.mov_whole_in(f)).vex(X | Y).aligned(), row(2, 0x6f, "movdqu", Ops::VW, |r, f| r.mov_whole_in(f)).vex(X | Y).unaligned(),
     byte(1, 0x70, "pshufd", Ops::VW, |r, f| r.pshuf(f)).vex(X), byte(2, 0x70, "pshufhw", Ops::VW, |r, f| r.pshuf(f)).vex(X),
     byte(3, 0x70, "pshuflw", Ops::VW, |r, f| r.pshuf(f)).vex(X),
     byte(1, 0x71, "psrlw, psraw, psllw by a constant", Ops::U, |r, f| r.shift_by_constant(f)).vex(X | N),
@@ -796,7 +818,7 @@ pub(super) static MAP_0F: &[Row] = &[
     row(1, 0x74, "pcmpeqb", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0x75, "pcmpeqw", Ops::VW, |r, f| r.packed(f)).vex(X | N),
     row(1, 0x76, "pcmpeqd", Ops::VW, |r, f| r.packed(f)).vex(X | N),
     row(1, 0x7e, "movd, movq", Ops::EV, |r, f| r.mov_to_general(f)).vex(X), row(2, 0x7e, "movq", Ops::VWd, |r, f| r.movq_in(f)).vex(X),
-    row(1, 0x7f, "movdqa", Ops::WV, |r, f| r.mov_whole_out(f)).vex(X | Y), row(2, 0x7f, "movdqu", Ops::WV, |r, f| r.mov_whole_out(f)).vex(X | Y),
+    row(1, 0x7f, "movdqa", Ops::WV, |r, f| r.mov_whole_out(f)).vex(X | Y).aligned(), row(2, 0x7f, "movdqu", Ops::WV, |r, f| r.mov_whole_out(f)).vex(X | Y).unaligned(),
     own(0, 0xae, "fxsave, fxrstor, ldmxcsr, stmxcsr, the fences, clflush", |r, f| r.group15(f)).vex(X),
     own(1, 0xae, "clflush behind 66h", |r, f| r.group15(f)),
     own(2, 0xae, "group 15 behind F3h", |r, f| r.group15(f)),
@@ -819,7 +841,7 @@ pub(super) static MAP_0F: &[Row] = &[
     row(1, 0xe5, "pmulhw", Ops::VW, |r, f| r.packed(f)).vex(X | N),
     row(1, 0xe6, "cvttpd2dq", Ops::VW, |r, f| r.cvt_dq_pd(f)).vex(X | Y), row(2, 0xe6, "cvtdq2pd", Ops::VWd, |r, f| r.cvt_dq_pd(f)).vex(X | Y),
     row(3, 0xe6, "cvtpd2dq", Ops::VW, |r, f| r.cvt_dq_pd(f)).vex(X | Y),
-    row(1, 0xe7, "movntdq", Ops::MV, |r, f| r.mov_past_cache(f)).vex(X | Y), row(1, 0xe8, "psubsb", Ops::VW, |r, f| r.packed(f)).vex(X | N),
+    row(1, 0xe7, "movntdq", Ops::MV, |r, f| r.mov_past_cache(f)).vex(X | Y).aligned(), row(1, 0xe8, "psubsb", Ops::VW, |r, f| r.packed(f)).vex(X | N),
     row(1, 0xe9, "psubsw", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0xea, "pminsw", Ops::VW, |r, f| r.packed(f)).vex(X | N),
     row(1, 0xeb, "por", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0xec, "paddsb", Ops::VW, |r, f| r.packed(f)).vex(X | N),
     row(1, 0xed, "paddsw", Ops::VW, |r, f| r.packed(f)).vex(X | N), row(1, 0xee, "pmaxsw", Ops::VW, |r, f| r.packed(f)).vex(X | N),
@@ -895,7 +917,7 @@ pub(super) static MAP_0F38: &[Row] = &[
     row(1, 0x22, "pmovsxbq", Ops::VWw, |r, f| r.pmovx(f)).vex(X), row(1, 0x23, "pmovsxwd", Ops::VWd, |r, f| r.pmovx(f)).vex(X),
     row(1, 0x24, "pmovsxwq", Ops::VWs, |r, f| r.pmovx(f)).vex(X), row(1, 0x25, "pmovsxdq", Ops::VWd, |r, f| r.pmovx(f)).vex(X),
     row(1, 0x28, "pmuldq", Ops::VW, |r, f| r.sse41(f)).vex(X | N), row(1, 0x29, "pcmpeqq", Ops::VW, |r, f| r.sse41(f)).vex(X | N),
-    row(1, 0x2a, "movntdqa", Ops::VM, |r, f| r.movntdqa(f)).vex(X), row(1, 0x2b, "packusdw", Ops::VW, |r, f| r.sse41(f)).vex(X | N),
+    row(1, 0x2a, "movntdqa", Ops::VM, |r, f| r.movntdqa(f)).vex(X).aligned(), row(1, 0x2b, "packusdw", Ops::VW, |r, f| r.sse41(f)).vex(X | N),
     row(1, 0x30, "pmovzxbw", Ops::VWd, |r, f| r.pmovx(f)).vex(X), row(1, 0x31, "pmovzxbd", Ops::VWs, |r, f| r.pmovx(f)).vex(X),
     row(1, 0x32, "pmovzxbq", Ops::VWw, |r, f| r.pmovx(f)).vex(X), row(1, 0x33, "pmovzxwd", Ops::VWd, |r, f| r.pmovx(f)).vex(X),
     row(1, 0x34, "pmovzxwq", Ops::VWs, |r, f| r.pmovx(f)).vex(X), row(1, 0x35, "pmovzxdq", Ops::VWd, |r, f| r.pmovx(f)).vex(X),
@@ -959,8 +981,8 @@ pub(super) static MAP_0F3A: &[Row] = &[
     // PCLMULQDQ and AES-NI's last (R109).
     byte(1, 0x44, "pclmulqdq", Ops::VW, |r, f| r.pclmulqdq(f)).vex(X | N), byte(1, 0xdf, "aeskeygenassist", Ops::VW, |r, f| r.aeskeygenassist(f)).vex(X),
     // SSE4.2's comparisons of strings (R107).
-    byte(1, 0x60, "pcmpestrm", Ops::Str, |r, f| r.pcmpstr(f)).vex(X), byte(1, 0x61, "pcmpestri", Ops::Str, |r, f| r.pcmpstr(f)).vex(X),
-    byte(1, 0x62, "pcmpistrm", Ops::Str, |r, f| r.pcmpstr(f)).vex(X), byte(1, 0x63, "pcmpistri", Ops::Str, |r, f| r.pcmpstr(f)).vex(X),
+    byte(1, 0x60, "pcmpestrm", Ops::Str, |r, f| r.pcmpstr(f)).vex(X).unaligned(), byte(1, 0x61, "pcmpestri", Ops::Str, |r, f| r.pcmpstr(f)).vex(X).unaligned(),
+    byte(1, 0x62, "pcmpistrm", Ops::Str, |r, f| r.pcmpstr(f)).vex(X).unaligned(), byte(1, 0x63, "pcmpistri", Ops::Str, |r, f| r.pcmpstr(f)).vex(X).unaligned(),
 ];
 
 /// The maps, each with the bytes it is behind as `r64m --rows` writes them.
@@ -1079,8 +1101,20 @@ impl Run<'_> {
             _ => 0,
         };
         let Some(row) = find(map, pp, op).filter(|row| row.enc & LEGACY != 0) else {
+            // An opcode of the table behind a prefix it has no row for: no
+            // instruction (each asked of hal, with registers and with memory: R119).
+            // And behind 0F 38h and 0F 3Ah every opcode the table has not at all
+            // is none either (each asked of hal behind each prefix, R119).
+            if map != 0 || (0..4).any(|other| find(map, other, op).is_some()) {
+                return Err(Stop::Undefined);
+            }
             return Err(self.not_written());
         };
+        // LOCK before any of them: no instruction.
+        if self.lock {
+            return Err(Stop::Undefined);
+        }
+        self.align = if row.enc & U != 0 { 0 } else { 15 };
         let f = Form { pp, op, lanes: 1, w: self.rex & 8 != 0, v: None, vex: false };
         self.c.in_use |= Self::marks(row, &f);
         self.under_mxcsr(|run| run.run_row(row, &f))
@@ -1090,11 +1124,14 @@ impl Run<'_> {
     /// 0Fh, 2 behind 0F 38h, 3 behind 0F 3Ah), the prefix it stands for, the vector's
     /// length, W, and the register in vvvv.
     pub(super) fn vex(&mut self, map: u8, pp: u8, op: u8, long: bool, w: bool, vvvv: usize) -> R<()> {
+        // A map VEX has not on an Ivy Bridge, or an opcode with no row: no
+        // instruction. (Every opcode of the three maps, behind each prefix and of
+        // each length, was asked of hal: R119. What it runs is in the table.)
         if !(1..=3).contains(&map) {
-            return Err(self.not_written());
+            return Err(Stop::Undefined);
         }
         let Some(row) = find(map as usize - 1, pp, op) else {
-            return Err(self.not_written());
+            return Err(Stop::Undefined);
         };
         // The row has a VEX form of this length, or does not look at the length.
         let lanes = match (long, row.enc) {
@@ -1106,8 +1143,7 @@ impl Run<'_> {
             // conversions of a scalar to a general register, which the manual says
             // do not look at the length: an Ivy Bridge refuses them with L set,
             // R111. For the other rows it is the manual's word.)
-            (_, enc) if enc & (X | Y) != 0 => return Err(Stop::Undefined),
-            _ => return Err(self.not_written()),
+            _ => return Err(Stop::Undefined),
         };
         match row.after {
             After::Modrm => self.modrm(0)?,
@@ -1121,6 +1157,12 @@ impl Run<'_> {
         if !named && vvvv != 0 {
             return Err(Stop::Undefined);
         }
+        // W set on an instruction that has no legacy form (AVX's own, and F16C's
+        // two): no instruction. (All 21 of them on hal, and no other row: R119.)
+        if w && row.enc & LEGACY == 0 {
+            return Err(Stop::Undefined);
+        }
+        self.align = if row.enc & A != 0 { 16 * lanes as u64 - 1 } else { 0 };
         let f = Form { pp, op, lanes, w, v: named.then_some(vvvv), vex: true };
         self.c.in_use |= Self::marks(row, &f);
         self.under_mxcsr(|run| (row.run)(run, &f))
@@ -1182,8 +1224,16 @@ impl Run<'_> {
         if self.md == 3 {
             return Ok(self.lane(self.rm, k));
         }
+        self.at_a_multiple()?;
         let at = self.ea.wrapping_add(16 * k as u64);
         Ok([self.rd(at, 64)?, self.rd(at.wrapping_add(8), 64)?])
+    }
+
+    /// A whole vector in memory is where the instruction asks it to be, or the
+    /// instruction is refused: a general protection fault, before memory is touched.
+    #[inline(always)]
+    fn at_a_multiple(&self) -> R<()> {
+        if self.ea & self.align != 0 { Err(Stop::Protection) } else { Ok(()) }
     }
 
     /// The low 64 bits of the register or of the memory that r/m names.
@@ -1228,6 +1278,10 @@ impl Run<'_> {
             self.put(f, self.rm, v);
             return Ok(());
         }
+        self.at_a_multiple()?;
+        // All of it can be written, or none of it is (a store across the end of
+        // what is mapped left nothing behind on hal, R119).
+        self.m.check(self.ea, 16 * f.lanes as u64, crate::mem::Access::Write)?;
         for (k, lane) in v.iter().enumerate().take(f.lanes) {
             let at = self.ea.wrapping_add(16 * k as u64);
             self.wr(at, 64, lane[0])?;
@@ -1310,6 +1364,10 @@ impl Run<'_> {
     /// MOVLPS and MOVLPD from memory; between registers MOVHLPS, the source's high
     /// word.
     fn movl_in(&mut self, f: &Form) -> R<()> {
+        // Behind 66h there is the form from memory alone.
+        if self.md == 3 && f.pp == 1 {
+            return Err(Stop::Undefined);
+        }
         let a = self.first(f, self.reg, 0);
         let low = if self.md == 3 { self.c.xmm[self.rm * 2 + 1] } else { self.rd(self.ea, 64)? };
         self.put128(f, self.reg, [low, a[1]]);
@@ -1318,13 +1376,16 @@ impl Run<'_> {
 
     fn movl_out(&mut self, _: &Form) -> R<()> {
         if self.md == 3 {
-            return Err(self.not_written());
+            return Err(Stop::Undefined);
         }
         self.wr(self.ea, 64, self.c.xmm[self.reg * 2])
     }
 
     /// MOVHPS, MOVHPD, MOVLHPS.
     fn movh_in(&mut self, f: &Form) -> R<()> {
+        if self.md == 3 && f.pp == 1 {
+            return Err(Stop::Undefined);
+        }
         let a = self.first(f, self.reg, 0);
         let high = self.second64()?;
         self.put128(f, self.reg, [a[0], high]);
@@ -1333,7 +1394,7 @@ impl Run<'_> {
 
     fn movh_out(&mut self, _: &Form) -> R<()> {
         if self.md == 3 {
-            return Err(self.not_written());
+            return Err(Stop::Undefined);
         }
         self.wr(self.ea, 64, self.c.xmm[self.reg * 2 + 1])
     }
@@ -1359,7 +1420,7 @@ impl Run<'_> {
     /// MOVNTPS, MOVNTPD, MOVNTDQ: to memory only.
     fn mov_past_cache(&mut self, f: &Form) -> R<()> {
         if self.md == 3 {
-            return Err(self.not_written());
+            return Err(Stop::Undefined);
         }
         self.store(f, self.whole(f, self.reg))
     }
@@ -1399,7 +1460,7 @@ impl Run<'_> {
     /// MOVMSKPS, MOVMSKPD: the signs.
     fn movmsk(&mut self, f: &Form) -> R<()> {
         if self.md != 3 {
-            return Err(self.not_written());
+            return Err(Stop::Undefined);
         }
         let mut signs = 0;
         for k in 0..f.lanes {
@@ -1524,7 +1585,7 @@ impl Run<'_> {
     /// MOVNTI.
     fn movnti(&mut self, f: &Form) -> R<()> {
         if self.md == 3 {
-            return Err(self.not_written());
+            return Err(Stop::Undefined);
         }
         self.wr(self.ea, Self::gw(f), self.c.reg[self.reg])
     }
@@ -1622,7 +1683,7 @@ impl Run<'_> {
     /// PEXTRW: a lane into a general register.
     fn pextrw(&mut self, _: &Form) -> R<()> {
         if self.md != 3 {
-            return Err(self.not_written());
+            return Err(Stop::Undefined);
         }
         let imm = self.fb()?;
         let x = self.c.xmm[self.rm * 2 + (imm >> 2 & 1) as usize];
@@ -1633,7 +1694,7 @@ impl Run<'_> {
     /// PMOVMSKB: the bytes' top bits.
     fn pmovmskb(&mut self, _: &Form) -> R<()> {
         if self.md != 3 {
-            return Err(self.not_written());
+            return Err(Stop::Undefined);
         }
         let [lo, hi] = self.lane(self.rm, 0);
         let mut bits = 0;
@@ -1648,7 +1709,7 @@ impl Run<'_> {
     /// set go to memory at RDI.
     fn maskmov(&mut self, _: &Form) -> R<()> {
         if self.md != 3 {
-            return Err(self.not_written());
+            return Err(Stop::Undefined);
         }
         let am = if self.asz32 { LOW32 } else { !0 };
         let at = (self.c.reg[RDI] & am).wrapping_add(self.seg_base());
@@ -1682,7 +1743,7 @@ impl Run<'_> {
     /// left. The result goes to the register VEX names, or back where it came from.
     fn shift_by_constant(&mut self, f: &Form) -> R<()> {
         if self.md != 3 {
-            return Err(self.not_written());
+            return Err(Stop::Undefined);
         }
         let n = self.fb()?;
         let w = 16 << (f.op - 0x71);
@@ -1968,8 +2029,13 @@ impl Run<'_> {
 
     /// ROUNDPS, ROUNDPD, ROUNDSS, ROUNDSD. What is not a number comes out quiet.
     fn round(&mut self, f: &Form) -> R<()> {
-        let b = self.whole_second(f)?;
-        let low = if f.op == 0x0a { self.second32()? } else { self.second64()? };
+        // The whole of the second operand for the packed two; a single or a double
+        // of it for the scalar two, which read no more of memory than that.
+        let (b, low) = match f.op {
+            0x08 | 0x09 => (self.whole_second(f)?, 0),
+            0x0a => ([[0; 2]; 2], self.second32()?),
+            _ => ([[0; 2]; 2], self.second64()?),
+        };
         let byte = self.fb()?;
         let single = |_: &Self, x: u64| raised(super::soft::round(32, x & LOW32, byte as u32, mxcsr()));
         let double = |_: &Self, x: u64| raised(super::soft::round(64, x, byte as u32, mxcsr()));
@@ -2510,6 +2576,23 @@ impl Run<'_> {
         }
         let w = if f.op & 1 == 0 { 32u32 } else { 64 };
         let count = (128 / w) as usize;
+        // A store that cannot be made writes nothing, and the address it is
+        // refused for is not the first that cannot be written: on hal (R119, four
+        // masks at the end of what is mapped) it is the first byte of the lowest
+        // element that is to be written, if that cannot be; else the last byte of
+        // the highest. (A load is refused for the first byte it cannot read.)
+        if f.op >= 0x2e {
+            let step = w as u64 / 8;
+            let wanted: Vec<u64> = (0..f.lanes)
+                .flat_map(|k| elements(self.first(f, self.reg, k), w).into_iter().enumerate().map(move |(i, m)| (k, i, m)))
+                .filter(|&(_, _, m)| m < 0)
+                .map(|(k, i, _)| self.ea.wrapping_add(16 * k as u64 + i as u64 * step))
+                .collect();
+            if let (Some(&low), Some(&high)) = (wanted.first(), wanted.last()) {
+                self.m.check(low, 1, crate::mem::Access::Write)?;
+                self.m.check(high.wrapping_add(step - 1), 1, crate::mem::Access::Write)?;
+            }
+        }
         let mut v = [[0; 2]; 2];
         for k in 0..f.lanes {
             let mask = elements(self.first(f, self.reg, k), w);

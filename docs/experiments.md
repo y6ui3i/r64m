@@ -9460,3 +9460,179 @@ SSSE3's forms without a prefix, and EMMS.
 - Not done: no block holds an MMX instruction (they end the block, as every
   instruction outside the JIT's list does). CPUID said MMX before and says it
   still.
+
+## R119: what the CPU refuses: alignment, encodings, and the signals they are (2026-11-30)
+
+ADR 0022's point 4 has faults as the third kind of evidence. Until now a case
+could not end in a signal: the oracle killed the program at the first one. And
+r64m checks nothing of an aligned operand's address (the head of `sse.rs` says
+so), and what it does with an encoding the table has no row for is its own end
+("not written"), which is right only where the CPU does run those bytes.
+
+- **How it is seen**: the oracle hands a signal on to the program it steps
+  instead of ending it. A case sets a handler for SIGSEGV, SIGILL, SIGBUS and
+  SIGFPE that reads the signal's number, code and address and the instruction's
+  address into registers, and jumps to where the probe said to go on (it does
+  not return). A trace's lines then say for each probe whether the CPU ran it
+  or refused it and how, and the line at the handler's first instruction says
+  what the kernel made of the registers (RSP too: where the frame is).
+- **The probes**, from the table's rows where they can be:
+  - each row's memory operand at an address that is not a multiple of 16, by the
+    legacy form and by each VEX form;
+  - each row with the other kind of ModRM than it has (a register where it is of
+    memory only, memory where it is of registers only);
+  - each row behind VEX with the length it has not, with a register in vvvv it
+    does not name, with W set; a row without a VEX form behind VEX; VEX after
+    66h, F2h, F3h, LOCK and REX; LOCK before a legacy row;
+  - each opcode of the table with each prefix it has no row for;
+  - by hand: the fields of `0F C7` with a register, WRFSBASE of what is not an
+    address, VMASKMOVPS across the end of what is mapped with the elements there
+    masked and not.
+- **Hypothesis**: r64m's lines are hal's. Where they are not it is one of: an
+  alignment check that is missing (expected for every aligned row: none is
+  there), a refusal r64m does not make or makes where the CPU does not, an
+  instruction the CPU runs that has no row, or the handler's entry (the frame's
+  place, what the kernel resets).
+- **What is changed from before**: the oracle (a signal is passed on); cases that
+  fault; in r64m whatever the lines say is wrong.
+- **Next move for each result**: a difference of the kinds above → r64m put right
+  from hal's lines, the probe kept. A difference at the handler's entry that
+  r64m cannot have as the machine does (the frame's size, if it is the
+  machine's and not a rule) → said, and that register kept out of the probe by
+  the handler setting it before anything is compared (not by loosening the
+  test). The CPU runs bytes whose meaning cannot be told from the lines →
+  written down as not known, the probe taken out, r64m left ending with its own
+  words there.
+- **Cut-off**: today and tomorrow.
+
+**Result (2026-11-30): six cases of probes, 9,925 of them, and r64m's lines are hal's in all six; twelve things in r64m were not as the CPU has them, and are.**
+
+The six (`tests/vectors/v_refused_*.trace.gz`, 125,434 lines, 872 KB), and what hal
+did with each probe:
+
+| case | probes | ran | no instruction (SIGILL, code 2) | general protection (SIGSEGV, code 80h) | other |
+|---|---|---|---|---|---|
+| `v_refused_legacy` | 363 | 167 | 29 | 167 | |
+| `v_refused_vex` | 1,643 | 1,035 | 580 | 28 | |
+| `v_refused_prefixes` | 978 | 0 | 978 | 0 | |
+| `v_refused_vex_others` | 5,594 | 0 | 5,594 | 0 | |
+| `v_refused_maps` | 1,656 | 0 | 1,656 | 0 | |
+| `v_refused_own` | 52 | 5 | 30 | 3 | 13 page faults, 1 division |
+
+(Two cases were added to the card's four when the first traces were read: every
+opcode behind VEX that has no form in the table, and every opcode behind 0F 38h
+and 0F 3Ah that has no row, so that "no row" could be made "no instruction"
+from what the machine said and not from the manual.)
+
+What the machine said:
+
+- **Alignment**: a legacy form whose memory operand is a whole vector is refused
+  at an address that is not a multiple of 16, all 167 of them, but MOVUPS,
+  MOVUPD, MOVDQU, LDDQU and the four comparisons of strings. Behind VEX none is
+  refused but the aligned moves (MOVAPS, MOVAPD, MOVDQA, MOVNTPS, MOVNTPD,
+  MOVNTDQ, MOVNTDQA), which ask for a multiple of 16 or, of 256 bits, of 32: 28
+  probes. The fault is before memory is touched (its address is 0, its code
+  80h).
+- **An opcode of the table behind a prefix it has no row for is no instruction**:
+  978 of 978, with registers and with memory. So is every opcode behind 0F 38h
+  and 0F 3Ah that the table has not (1,656 of 1,656) and every opcode behind VEX
+  it has no form for, of each map, prefix and length (5,594 of 5,594), and VEX
+  with a map other than 1, 2, 3 (0, 4 and 31 tried).
+- **VEX.W set is no instruction for the 21 rows that have no legacy form**
+  (AVX's own and F16C's two), and makes no difference to any other.
+- LOCK before a legacy row, VEX after 66h, F2h, F3h, LOCK or REX: no
+  instruction. A register where the row is of memory only, memory where it is
+  of registers only: no instruction, each one. MOVLPD and MOVHPD with a
+  register: none (without 66h those bytes are MOVHLPS and MOVLHPS).
+- `0F C7`: with a register every field but /6 is no instruction, and /6 (RDRAND)
+  behind F3h or F2h is none; with memory /0 and /2 to /5 are none.
+- **A handler begins with floating point's state cleared**: every XMM register
+  zero at the handler's first instruction, at each of the 9,074 entries. And
+  **RSP, RSI, RDX and RDI there are r64m's at every one of them**: the frame is
+  where the kernel puts it (R115 laid it out from one frame's bytes; this is its
+  place 9,074 times).
+- **A store that faults writes nothing**: MOVDQU to the 16 bytes that begin 8
+  before the end of what is mapped left the 8 that could be written as they
+  were.
+- **VMASKMOVPS**: elements that are masked do not fault (a load and a store
+  across the end with the elements past it masked ran; of 16 bytes wholly past
+  it with every element masked, ran). A load that faults is refused for the
+  first byte it cannot read. A store is not: with all four elements written the
+  address is the last byte of the last (600007h, the end being 600000h), with
+  the first and third 600003h, with the third alone 600000h, with the fourth
+  alone 600004h. r64m's rule from these four: the first byte of the lowest
+  element to be written if that cannot be written, else the last byte of the
+  highest. It is a rule made to fit four observations, and VMASKMOVPD and the
+  forms of 256 bits were not asked.
+
+What was wrong in r64m, each seen as a line that differed:
+
+1. No address was checked for alignment (195 probes).
+2. A handler was entered with the vector registers as the program had them.
+3. ROUNDSS and ROUNDSD read 16 bytes of memory for an operand of 4 or 8: seen as
+   a refusal for alignment where hal ran, and it was also a read past the
+   operand.
+4. Nine functions ended r64m with "not written" for a register or memory where
+   the instruction has only the other; MOVLPD and MOVHPD with a register ran as
+   MOVHLPS and MOVLHPS.
+5. An opcode of the table behind another prefix, an opcode behind 0F 38h or
+   0F 3Ah without a row, and anything behind VEX without a row, ended r64m with
+   "not written". They are the guest's SIGILL now, as ADR 0022's point 6 has it:
+   the machine was asked about every one.
+6. W set on AVX's own instructions ran.
+7. LOCK before a legacy row ran, as if not there.
+8. `0F C7` with memory and a field other than /1 ended r64m; RDRAND behind F3h
+   and F2h ran.
+9. A store of a whole vector across the end wrote its first half before the
+   fault.
+10. VMASKMOVPS's store wrote the elements before the one that faulted, and gave
+    the first address that could not be written.
+11. FNINIT (R118) is of this kind too, found a step earlier.
+12. **Blocks did not check alignment either**: MOVAPS, MOVDQA, PXOR, PADDD and
+    the rest ran in a block at an address the interpreter refuses. A block now
+    leaves an instruction whose aligned operand is not at a multiple of 16 to the
+    interpreter (two instructions of the host's before each such load or store,
+    which do not touch the flags). What that costs is not measured: with the
+    speed, after CPUID.
+
+What was right before: the signal, its code and its address for UD2, HLT, a
+division by zero and a read or a write of what is not mapped (the first byte
+that is not, for an access across the end); WRFSBASE and WRGSBASE of what is
+not an address; group 15 with a register; the refusals of vvvv and of the
+vector's length (R110 to R112).
+
+That the cases can fail, by changing r64m and running them (in the container):
+the check of alignment taken away; MOVUPS made to ask for it; the aligned moves
+behind VEX not asked; a multiple of 16 enough for 256 bits; W let through; LOCK
+let through; the handler entered with the registers kept; VMASKMOVPS's store
+address the first that fails; the whole vector's store written in halves;
+RDRAND behind F3h let through; ROUNDSS reading 16 bytes. Each fails at least one
+case, the registers kept in a handler all six.
+
+By the three ways: the number of instructions each case runs (`--count`) is the
+same by the interpreter, by blocks and by blocks made at once (a probe that
+faults runs seven more than one that does not), and it is the number of the
+trace's lines less the handlers' entries.
+
+Not asked, or not as the machine has it, and said:
+
+- `0F C7 /6` and `/7` with memory are VMX's. hal refuses them with a general
+  protection fault, which is its kernel's doing (KVM has VMX switched on); r64m
+  is a processor without VMX and says no instruction. The two probes were taken
+  out of the case.
+- What XSAVE says is in use inside a handler: r64m says nothing, with the rest
+  cleared; not asked. Nor what the x87 holds there.
+- Two prefixes at once (66h with F3h); the sweeps' opcodes with memory (asked
+  with registers only); opcodes behind 0Fh that are not the table's; an
+  instruction that faults after the table marked its part of the state in use
+  (r64m marks it; not asked).
+- The six cases are run where r64m gives the guest signals, on Linux: by CI's
+  `tests`, and here by hand in the container. On macOS they are ignored.
+- They are made from all the rows: when a row is added they change, and their
+  traces are to be taken again.
+
+The oracle, which now hands a signal on to the program, takes the traces there
+were as it took them: all 386 taken again on hal by it, and none changed by a
+byte. Everything: `cargo xtask ci` 810 pass (the six new cases ignored on this
+machine); the container suites by the interpreter, the JIT and the checked JIT,
+405 pass; the six cases in a Linux container. They have not yet run in CI.

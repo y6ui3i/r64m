@@ -1320,10 +1320,27 @@ impl Emit<'_> {
             Rm::Reg(s) => s,
             Rm::Mem { base, index, disp } => {
                 let a = self.address(base, index, disp);
+                // A whole register's worth from memory is a legacy instruction's
+                // aligned operand (the moves that take any address do not come
+                // this way).
+                if size == FpSize::Q {
+                    self.at_a_multiple(a);
+                }
                 self.fmem(size, true, V1, a);
                 V1
             }
         }
+    }
+
+    /// The instruction being translated is the interpreter's if the address in `a`
+    /// is not a multiple of 16: it has the general protection fault that x86 makes
+    /// of that (R119). Nothing is changed before, and the host's flags are not
+    /// touched.
+    fn at_a_multiple(&mut self, a: u8) {
+        let (at, n) = self.now;
+        self.put(a64::ubfx(T5, a, 0, 4));
+        self.bails.push((self.w.len(), at, n));
+        self.put(a64::cbz(true, true, T5, 0));
     }
 
     /// One SSE instruction (ADR 0015). `at` is where it is and `n` how many of the
@@ -1343,6 +1360,10 @@ impl Emit<'_> {
                 (Rm::Reg(s), true) => self.put(a64::ins_low(double, reg, s)),
                 (Rm::Mem { base, index, disp }, scalar) => {
                     let a = self.address(base, index, disp);
+                    // MOVAPS, MOVAPD and MOVDQA ask for a multiple of 16.
+                    if ins.op == 0x128 || (ins.op == 0x16f && pre == 1) {
+                        self.at_a_multiple(a);
+                    }
                     self.fmem(if scalar { low } else { FpSize::Q }, true, reg, a);
                 }
             },
@@ -1352,6 +1373,9 @@ impl Emit<'_> {
                 (Rm::Reg(d), true) => self.put(a64::ins_low(double, d, reg)),
                 (Rm::Mem { base, index, disp }, scalar) => {
                     let a = self.address(base, index, disp);
+                    if ins.op == 0x129 || (ins.op == 0x17f && pre == 1) {
+                        self.at_a_multiple(a);
+                    }
                     self.fmem(if scalar { low } else { FpSize::Q }, false, reg, a);
                 }
             },

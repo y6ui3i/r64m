@@ -160,6 +160,7 @@ mod step {
             ptrace(SETOPTIONS, pid, nothing, O_EXITKILL);
             ptrace(GETREGS, pid, nothing, r.as_mut_ptr());
             let mut out = std::io::BufWriter::with_capacity(1 << 16, std::io::stdout().lock());
+            let mut pending: c_int = 0;
             loop {
                 // The first bytes of the instruction about to run, to know a PUSHF
                 // or a SYSCALL.
@@ -169,18 +170,22 @@ mod step {
                     b0 = b1;
                     b1 = (code >> 16) as u8;
                 }
-                ptrace(SINGLESTEP, pid, nothing, nothing);
+                // A signal that stopped the program before this step is handed to
+                // it now: its handler is entered, or it ends (R119).
+                ptrace(SINGLESTEP, pid, nothing, pending as usize as *mut c_void);
+                pending = 0;
                 waitpid(pid, &mut status, 0);
                 // Ended, by itself or by a signal.
                 if status & 0x7f == 0 || ((status & 0x7f) + 1) as i8 >> 1 > 0 {
                     break;
                 }
+                // A signal of the program's own, not the step's: the instruction did
+                // not end, and there is no line for it. The next step delivers it,
+                // and its line is the handler's first instruction about to run.
                 let signal = status >> 8 & 0xff;
                 if signal != SIGTRAP {
-                    let _ = out.flush();
-                    eprintln!("xtask step: signal {signal}");
-                    kill(pid, SIGKILL);
-                    break;
+                    pending = signal;
+                    continue;
                 }
                 ptrace(GETREGS, pid, nothing, r.as_mut_ptr());
                 if b0 == 0x9c {
@@ -380,7 +385,7 @@ pub fn vectors(mut args: Vec<String>) -> bool {
         std::fs::write(staged.join("t").join(&name), program).unwrap_or_else(|e| fail(format_args!("{name}: {e}")));
         names.push(name);
     }
-    for other in generator::others() {
+    for other in generator::others(&rows) {
         if !args.is_empty() && !args.iter().any(|a| a == other.name) {
             continue;
         }
