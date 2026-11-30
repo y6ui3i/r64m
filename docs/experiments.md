@@ -8623,3 +8623,37 @@ ways for forty trials to say anything.
   - CRC32: a row of general registers; its case is hal's or its function is put
     right
 - **Cut-off**: today.
+
+**Result (2026-11-30, hal and the Mac): the comparison as written from the manual
+is the CPU's on twenty million operands; the four rows and CRC32's two are hal's
+on every line.**
+
+- `src/cpu/strings.rs`: the comparison as a function. `xtask strings check` on hal
+  (12 seconds for twenty million): each of the four instructions, every byte,
+  with and without REX.W, strings of a few values with and without zeros, lengths
+  from -18 to 18 and the edges of 32 and 64 bits: RCX or XMM0 and the six flags
+  are the function's for every one.
+- What the manual leaves unsaid, as the CPU has it and the function had it at
+  once: a length is its size without its sign and at most the string's count, the
+  most negative number too (its size is past any count); with REX.W the lengths
+  are RAX and RDX whole; RCX's upper half is zero after an index, with REX.W and
+  without (ten million times each, never otherwise).
+- Since it passed as first written, three faults were put into the function, one
+  at a time, two million operands each: REX.W's lengths taken as 32 bits (30,279
+  and 30,096 differ for the two with E); the search for a whole string off by one
+  at the second string's end (262 and 154; none for the two with I, rightly: there
+  the element at the end is the zero, which nothing looked for equals); the last
+  polarity turned over within the first string's length (33,693 to 89,229 for all
+  four).
+- The rows: four in the third map (`Ops::Str`), CRC32's two in the second
+  (`Ops::GE`; a row behind F2h of general registers, the first such in the table).
+  Their cases: 120 trials for a comparison (its byte any byte), CRC32 with REX.W,
+  with 66h and with neither. `cargo xtask vectors hal`: 251 traces; the test is
+  251 of 251. CRC32 was hal's as first written.
+- A mistake in the generator, Claude's: a length made by subtracting from an
+  unsigned number, which stopped the debug build where it went below zero. Put
+  right before any trace was kept.
+- Everything (`cargo xtask ci`, the Mac): 677 pass, 0 fail.
+- The traces are now 1.0 MB in all.
+- Not done: CPUID does not say SSE4.2; the JIT has none of these. Left of
+  x86-64-v2: CMPXCHG16B and FISTTP.

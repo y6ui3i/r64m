@@ -49,8 +49,10 @@ pub fn rows(text: &str) -> Vec<Row> {
         .collect()
 }
 
-/// How often each form of a row's instruction is tried.
+/// How often each form of a row's instruction is tried; and how often for the
+/// comparisons of strings, whose byte chooses among many ways.
 const TRIALS: usize = 40;
+const TRIALS_OF_STRINGS: usize = 120;
 /// Where the program is loaded, as g64m's cases are: one segment that can be read,
 /// written and run, 2 MB of it.
 const BASE: u64 = 0x40_0000;
@@ -164,10 +166,25 @@ fn mem(reg: u8, at: usize) -> Vec<u8> {
 /// (`Own`: held by a case written by hand).
 pub fn program(row: &Row) -> Option<Vec<u8>> {
     let mut random = Random(0x9e37_79b9_7f4a_7c15 ^ (row.pp as u64) << 8 ^ row.op as u64 ^ (row.map.len() as u64) << 16);
-    let mut data = Vec::with_capacity(TRIALS * SLOT);
-    for trial in 0..TRIALS {
+    let strings = row.ops == "Str";
+    let trials = if strings { TRIALS_OF_STRINGS } else { TRIALS };
+    let mut data = Vec::with_capacity(trials * SLOT);
+    for trial in 0..trials {
         for word in 0..SLOT / 8 {
             let mut w = random.word();
+            if strings {
+                // Strings of a few values, so that elements are equal and ranges are
+                // met, with zeros now and then; lengths about the strings' ends.
+                const FEW: [u8; 8] = [0x61, 0x62, 0x63, 0x7f, 0x80, 0xff, 0x01, 0x00];
+                let r = random.next();
+                w = if word < 4 {
+                    u64::from_le_bytes(std::array::from_fn(|i| FEW[(r >> (8 * i)) as usize % if trial % 3 == 0 { 7 } else { 8 }]))
+                } else if trial % 8 == 7 {
+                    r
+                } else {
+                    ((r % 37) as i64 - 18) as u64
+                };
+            }
             // A count for a shift, a small number, a quarter of the time: the second
             // operand's low word and the general register's.
             if trial % 4 == 3 && (word == 2 || word == 4) {
@@ -182,7 +199,7 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
     c.bytes.extend(((TOP - 0x100) as u32).to_le_bytes());
     c.bytes.push(0xbe);
     c.bytes.extend((DATA as u32).to_le_bytes());
-    for trial in 0..TRIALS {
+    for trial in 0..trials {
         let (a, b, g) = (trial * SLOT, trial * SLOT + 16, trial * SLOT + 32);
         // The byte after the operands: any, and every third time a small one, where a
         // count of bytes or a predicate has its edges.
@@ -273,6 +290,29 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
                 for &kind in kinds {
                     c.load(1, b);
                     c.row(false, &regs(kind, 1), count);
+                }
+            }
+            "Str" => {
+                // RAX and RDX the lengths; XMM2 the first string, XMM1 or memory the
+                // second; any byte.
+                c.load_general(0, g);
+                c.load_general(2, g + 8);
+                c.load(2, a);
+                c.load(1, b);
+                c.row(wide, &regs(2, 1), Some(any as u8));
+                c.row(wide, &mem(2, b), Some(any as u8));
+            }
+            "GE" => {
+                // The sum in RAX, the operand in RCX and then in memory; with REX.W,
+                // with 66h, and with neither.
+                let (wide, small) = (trial % 4 == 1, trial % 4 == 2);
+                for form in 0..2 {
+                    c.load_general(0, g);
+                    c.load_general(1, b);
+                    if small {
+                        c.bytes.push(0x66);
+                    }
+                    c.row(wide, &if form == 0 { regs(0, 1).to_vec() } else { mem(0, b) }, byte);
                 }
             }
             "Own" => return None,
