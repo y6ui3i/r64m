@@ -2544,6 +2544,31 @@ mod tests {
     }
 
     #[test]
+    fn stores_that_go_round_the_cache_in_a_block() {
+        // movntdq [rsi], xmm1; vmovntdq [rsi+16], xmm2; movntps [rsi+32], xmm3;
+        // vmovntpd [rsi+48], xmm4; syscall (R127). And to a register: not read.
+        let code = [0x66, 0x0f, 0xe7, 0x0e, 0xc5, 0xf9, 0xe7, 0x56, 0x10, 0x0f, 0x2b, 0x5e, 0x20, 0xc5, 0xf9, 0x2b, 0x66, 0x30, 0x0f, 0x05];
+        let data = [0u8; 64];
+        let m = guest(&code, &data);
+        assert_eq!(translate(&m, CODE, false).map(|b| b.starts.len()), Some(4));
+        let (c, m) = checked(&code, &data, &|c| {
+            c.reg[RSI] = DATA;
+            for i in 0..16 {
+                c.xmm[2 * i] = 0x0101_0101_0101_0101 * i as u64;
+                c.xmm[2 * i + 1] = 0xa0a0_0000_0000_0000 | i as u64;
+            }
+            c.ymm = [0x1111_2222_3333_4444; 32];
+        });
+        for i in 1..=4u64 {
+            let at = DATA + 16 * (i - 1);
+            assert_eq!((m.read_u64(at).unwrap(), m.read_u64(at + 8).unwrap()), (0x0101_0101_0101_0101 * i, 0xa0a0_0000_0000_0000 | i));
+        }
+        // No register is written: no upper half is made zero.
+        assert_eq!(c.ymm, [0x1111_2222_3333_4444; 32]);
+        assert!(translate(&guest(&[0x66, 0x0f, 0xe7, 0xc1, 0x0f, 0x05], &[]), CODE, false).is_none());
+    }
+
+    #[test]
     fn a_block_that_runs_sse_marks_it_as_in_use() {
         // movaps xmm0, xmm1; syscall: an instruction of SSE's marks SSE's part of the
         // state as in use, by a block as by the interpreter (R114). And one of

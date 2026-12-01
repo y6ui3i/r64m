@@ -48,9 +48,10 @@ now, and where they are in a loop far slower: SHA-256 by OpenSSL took 51 s where
 had taken 0.35 s, and QEMU 1.1 s (R122, on a Mac), until its twelve instructions
 were put into blocks (R123: 0.42 s). AES, the carry-less multiplication and SHA-1's
 rows followed (R125: AES and TLS are faster now than they were before CPUID was
-raised), and the scalar floats behind VEX (R126: glibc's `sin`, `exp` and their kin
-were 13 times slower and are about 1.4 times now, as SHA-256 is). The vectors of 256
-bits have not been, and the rows above over TLS were not measured again. Until those
+raised), and the scalar floats behind VEX (R126). The five works found slower are
+none of them slower than before now (R127). The vectors of 256 bits are not in
+blocks, other work that chooses by CPUID may still be found slow, and the rows above
+over TLS were not measured again. Until those
 instructions are in blocks, `--cpu=v1` (or `R64M_CPU=v1`) gives the CPU the table was
 measured with. Compilation and Python's start are unchanged (R121).
 

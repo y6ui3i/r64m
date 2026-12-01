@@ -213,7 +213,7 @@ struct Ins {
 /// moves, the scalar arithmetic, the conversions, the comparisons that set the
 /// flags, and the logic.
 fn is_vex(op: u16) -> bool {
-    matches!(op, 0x16f | 0x17f | 0x1db | 0x1df | 0x1eb | 0x1ef) || is_three(op) || is_packed(op) && op != 0x1c6 || is_vex_float(op)
+    matches!(op, 0x16f | 0x17f | 0x1db | 0x1df | 0x1eb | 0x1ef | 0x12b | 0x1e7) || is_three(op) || is_packed(op) && op != 0x1c6 || is_vex_float(op)
 }
 
 fn is_vex_float(op: u16) -> bool {
@@ -227,6 +227,8 @@ fn is_sse(op: u16) -> bool {
         0x110 | 0x111 | 0x116 | 0x128 | 0x129 | 0x12a | 0x12c | 0x12e | 0x12f | 0x151 | 0x154..=0x15a | 0x15c..=0x15f
             | 0x16e | 0x16f | 0x17e | 0x17f | 0x1d6 | 0x1db | 0x1df | 0x1eb | 0x1ef
             | 0x112 | 0x1d7
+            // The stores that go round the cache (R127): MOVNTPS, MOVNTPD, MOVNTDQ.
+            | 0x12b | 0x1e7
     ) || is_packed(op)
 }
 
@@ -244,12 +246,12 @@ fn sse_with(op: u16, pre: u8) -> bool {
         0x110 | 0x111 => pre < 4,
         // MOVAPS and MOVAPD, UCOMIS and COMIS, and the logic of the whole register;
         // MOVHPS and MOVHPD from memory, MOVLHPS between registers.
-        0x116 | 0x128 | 0x129 | 0x12e | 0x12f | 0x154..=0x157 => pre < 2,
+        0x116 | 0x128 | 0x129 | 0x12b | 0x12e | 0x12f | 0x154..=0x157 => pre < 2,
         // MOVDQA and MOVDQU; MOVD and MOVQ out of a register (66h), MOVQ into one
         // (F3h).
         0x16f | 0x17f | 0x17e => pre == 1 || pre == 2,
         // MOVD and MOVQ into a register, MOVQ out of one, PAND, PANDN, POR, PXOR.
-        0x16e | 0x1d6 | 0x1db | 0x1df | 0x1eb | 0x1ef => pre == 1,
+        0x16e | 0x1d6 | 0x1db | 0x1df | 0x1eb | 0x1ef | 0x1e7 => pre == 1,
         // PMOVMSKB; MOVLPS and MOVLPD from memory.
         0x1d7 => pre == 1,
         0x112 => pre < 2,
@@ -495,7 +497,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             // (With 66h and a register it is no instruction.)
             0x116 => pre == 0 || matches!(ins.rm, Rm::Mem { .. }),
             // (Of two registers it is MOVHLPS, or no instruction.)
-            0x112 => matches!(ins.rm, Rm::Mem { .. }),
+            0x112 | 0x12b | 0x1e7 => matches!(ins.rm, Rm::Mem { .. }),
             0x1d7 => matches!(ins.rm, Rm::Reg(_)),
             _ => true,
         };
@@ -505,7 +507,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             let scalar_of_registers = matches!(op, 0x110 | 0x111) && pre >= 2 && matches!(ins.rm, Rm::Reg(_));
             let named = match op {
                 0x110 | 0x111 => scalar_of_registers,
-                0x128 | 0x129 | 0x12c | 0x12e | 0x12f | 0x16e | 0x16f | 0x170 | 0x17e | 0x17f | 0x1d6 => false,
+                0x128 | 0x129 | 0x12b | 0x12c | 0x12e | 0x12f | 0x16e | 0x16f | 0x170 | 0x17e | 0x17f | 0x1d6 | 0x1e7 => false,
                 _ => true,
             };
             let pre_ok = if op >= 0x200 { pre == 1 } else { sse_with(op, pre) };
@@ -1524,6 +1526,16 @@ impl Emit<'_> {
                     self.fmem(if scalar { low } else { FpSize::Q }, false, reg, a);
                 }
             },
+            // The stores that go round the cache (R127): all 128 bits to memory at
+            // a multiple of 16, behind VEX too. What they say of the cache is
+            // nothing to r64m.
+            0x12b | 0x1e7 => {
+                let Rm::Mem { base, index, disp } = ins.rm else { unreachable!("a store round the cache to a register was read") };
+                written = None;
+                let a = self.address(base, index, disp);
+                self.at_a_multiple(a);
+                self.fmem(FpSize::Q, false, reg, a);
+            }
             // Into the upper half, the lower kept: from memory, or another's lower.
             0x116 => {
                 let b = self.fsrc(ins.rm, FpSize::D);
