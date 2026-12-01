@@ -60,7 +60,8 @@ fn host_aes() -> bool {
 /// their legacy forms and behind VEX (R123, R125): PSHUFB, PALIGNR, AESENC,
 /// AESENCLAST, AESDEC, AESDECLAST, PCLMULQDQ.
 fn is_three(op: u16) -> bool {
-    matches!(op, 0x200 | 0x30f) || matches!(op, 0x2dc..=0x2df | 0x344) && host_aes()
+    // (And PABSB, PABSW, PABSD, and those of `one_of_the_hosts`: R129.)
+    matches!(op, 0x200 | 0x30f | 0x21c..=0x21e) || op >= 0x200 && one_of_the_hosts(op).is_some() || matches!(op, 0x2dc..=0x2df | 0x344) && host_aes()
 }
 
 /// A block as translated: its code, and for the instruction at each place in it where
@@ -213,7 +214,7 @@ struct Ins {
 /// moves, the scalar arithmetic, the conversions, the comparisons that set the
 /// flags, and the logic.
 fn is_vex(op: u16) -> bool {
-    matches!(op, 0x16f | 0x17f | 0x1db | 0x1df | 0x1eb | 0x1ef | 0x12b | 0x1e7) || is_three(op) || is_packed(op) && op != 0x1c6 || is_vex_float(op)
+    matches!(op, 0x16f | 0x17f | 0x1db | 0x1df | 0x1eb | 0x1ef | 0x12b | 0x1e7 | 0x112 | 0x114 | 0x115 | 0x116 | 0x1d7) || is_three(op) || is_packed(op) || is_vex_float(op)
 }
 
 fn is_vex_float(op: u16) -> bool {
@@ -229,6 +230,8 @@ fn is_sse(op: u16) -> bool {
             | 0x112 | 0x1d7
             // The stores that go round the cache (R127): MOVNTPS, MOVNTPD, MOVNTDQ.
             | 0x12b | 0x1e7
+            // UNPCKLPS, UNPCKLPD, UNPCKHPS, UNPCKHPD (R129).
+            | 0x114 | 0x115
     ) || is_packed(op)
 }
 
@@ -237,6 +240,43 @@ fn is_sse(op: u16) -> bool {
 /// and PSUB of each size, PMULUDQ.
 fn is_packed(op: u16) -> bool {
     matches!(op, 0x160..=0x162 | 0x164..=0x166 | 0x168..=0x16a | 0x16c | 0x16d | 0x170..=0x176 | 0x1c6 | 0x1d4 | 0x1da | 0x1de | 0x1f4 | 0x1f8..=0x1fe)
+        || one_of_the_hosts(op).is_some()
+}
+
+/// The packed instructions of whole numbers that are one instruction of the host's,
+/// two vectors into one element by element, and which and of what width (R129):
+/// the saturated sums and differences, the rounded means, the smaller and the
+/// larger, the lower halves of products.
+fn one_of_the_hosts(op: u16) -> Option<(V3, Lane)> {
+    Some(match op {
+        0x1d5 => (V3::Mul, Lane::H),
+        0x1d8 => (V3::Uqsub, Lane::B),
+        0x1d9 => (V3::Uqsub, Lane::H),
+        0x1dc => (V3::Uqadd, Lane::B),
+        0x1dd => (V3::Uqadd, Lane::H),
+        0x1e0 => (V3::Urhadd, Lane::B),
+        0x1e3 => (V3::Urhadd, Lane::H),
+        0x1e8 => (V3::Sqsub, Lane::B),
+        0x1e9 => (V3::Sqsub, Lane::H),
+        0x1ea => (V3::Smin, Lane::H),
+        0x1ec => (V3::Sqadd, Lane::B),
+        0x1ed => (V3::Sqadd, Lane::H),
+        0x1ee => (V3::Smax, Lane::H),
+        // Behind 0F 38h: the comparisons of 64 bits, the rest of the smaller and
+        // the larger, and the products of 32 bits.
+        0x229 => (V3::Cmeq, Lane::D),
+        0x237 => (V3::Cmgt, Lane::D),
+        0x238 => (V3::Smin, Lane::B),
+        0x239 => (V3::Smin, Lane::S),
+        0x23a => (V3::Umin, Lane::H),
+        0x23b => (V3::Umin, Lane::S),
+        0x23c => (V3::Smax, Lane::B),
+        0x23d => (V3::Smax, Lane::S),
+        0x23e => (V3::Umax, Lane::H),
+        0x23f => (V3::Umax, Lane::S),
+        0x240 => (V3::Mul, Lane::S),
+        _ => return None,
+    })
 }
 
 /// Is it one with this prefix?
@@ -246,7 +286,7 @@ fn sse_with(op: u16, pre: u8) -> bool {
         0x110 | 0x111 => pre < 4,
         // MOVAPS and MOVAPD, UCOMIS and COMIS, and the logic of the whole register;
         // MOVHPS and MOVHPD from memory, MOVLHPS between registers.
-        0x116 | 0x128 | 0x129 | 0x12b | 0x12e | 0x12f | 0x154..=0x157 => pre < 2,
+        0x114 | 0x115 | 0x116 | 0x128 | 0x129 | 0x12b | 0x12e | 0x12f | 0x154..=0x157 => pre < 2,
         // MOVDQA and MOVDQU; MOVD and MOVQ out of a register (66h), MOVQ into one
         // (F3h).
         0x16f | 0x17f | 0x17e => pre == 1 || pre == 2,
@@ -497,7 +537,10 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             // (With 66h and a register it is no instruction.)
             0x116 => pre == 0 || matches!(ins.rm, Rm::Mem { .. }),
             // (Of two registers it is MOVHLPS, or no instruction.)
-            0x112 | 0x12b | 0x1e7 => matches!(ins.rm, Rm::Mem { .. }),
+            // (MOVLPS and MOVLPD from memory; of two registers, without 66h, it is
+            // MOVHLPS: R129.)
+            0x112 => pre == 0 || matches!(ins.rm, Rm::Mem { .. }),
+            0x12b | 0x1e7 => matches!(ins.rm, Rm::Mem { .. }),
             0x1d7 => matches!(ins.rm, Rm::Reg(_)),
             _ => true,
         };
@@ -507,7 +550,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             let scalar_of_registers = matches!(op, 0x110 | 0x111) && pre >= 2 && matches!(ins.rm, Rm::Reg(_));
             let named = match op {
                 0x110 | 0x111 => scalar_of_registers,
-                0x128 | 0x129 | 0x12b | 0x12c | 0x12e | 0x12f | 0x16e | 0x16f | 0x170 | 0x17e | 0x17f | 0x1d6 | 0x1e7 => false,
+                0x128 | 0x129 | 0x12b | 0x12c | 0x12e | 0x12f | 0x16e | 0x16f | 0x170 | 0x17e | 0x17f | 0x1d6 | 0x1d7 | 0x1e7 | 0x21c..=0x21e => false,
                 _ => true,
             };
             let pre_ok = if op >= 0x200 { pre == 1 } else { sse_with(op, pre) };
@@ -1537,8 +1580,16 @@ impl Emit<'_> {
                 self.fmem(FpSize::Q, false, reg, a);
             }
             // Into the upper half, the lower kept: from memory, or another's lower.
+            // (Behind VEX the lower is the first source's: R129.)
             0x116 => {
-                let b = self.fsrc(ins.rm, FpSize::D);
+                let mut b = self.fsrc(ins.rm, FpSize::D);
+                if reg != v {
+                    if b == reg {
+                        self.put(a64::vlogic(VLogic::Orr, V2, b, b));
+                        b = V2;
+                    }
+                    self.put(a64::vlogic(VLogic::Orr, reg, v, v));
+                }
                 self.put(a64::ins_high(reg, b));
             }
             // MOVD and MOVQ from a general register or memory: the rest is zero.
@@ -1688,6 +1739,23 @@ impl Emit<'_> {
             }
             // Element by element, and the layings side by side: one instruction of
             // the host's each. PUNPCKL is ZIP1 and PUNPCKH is ZIP2.
+            op if one_of_the_hosts(op).is_some() => {
+                let b = self.fsrc(ins.rm, FpSize::Q);
+                let (op, lane) = one_of_the_hosts(op).expect("as asked");
+                self.put(a64::vec3(op, lane, reg, v, b));
+            }
+            // UNPCKLPS and UNPCKHPS (singles), UNPCKLPD and UNPCKHPD (66h: doubles):
+            // as PUNPCKLDQ and its kin are (R129).
+            0x114 | 0x115 => {
+                let b = self.fsrc(ins.rm, FpSize::Q);
+                let op = if ins.op == 0x114 { V3::Zip1 } else { V3::Zip2 };
+                self.put(a64::vec3(op, if pre == 1 { Lane::D } else { Lane::S }, reg, v, b));
+            }
+            // PABSB, PABSW, PABSD (R129): of the operand, into the register.
+            0x21c..=0x21e => {
+                let b = self.fsrc(ins.rm, FpSize::Q);
+                self.put(a64::vabs(lane_of(ins.op - 0x21c), reg, b));
+            }
             0x160..=0x162 | 0x164..=0x166 | 0x168..=0x16a | 0x16c | 0x16d | 0x174..=0x176 | 0x1d4 | 0x1da | 0x1de | 0x1f8..=0x1fe => {
                 let b = self.fsrc(ins.rm, FpSize::Q);
                 let (op, lane) = match ins.op {
@@ -1710,6 +1778,7 @@ impl Emit<'_> {
             // them gathered into the lowest byte of each half, by adding to each
             // element itself moved right.
             0x1d7 => {
+                written = None;
                 let Rm::Reg(s) = ins.rm else { unreachable!() };
                 self.put(a64::vshift(VShift::Ushr, Lane::B, V0, s, 7));
                 self.put(a64::vshift(VShift::Usra, Lane::H, V0, V0, 7));
@@ -1720,12 +1789,18 @@ impl Emit<'_> {
                 self.put(a64::arith(false, false, false, reg, reg, T0, 8));
             }
             // MOVLPS and MOVLPD from memory: the lower half, the upper kept.
-            0x112 => {
-                let Rm::Mem { base, index, disp } = ins.rm else { unreachable!() };
-                let a = self.address(base, index, disp);
-                self.fmem(FpSize::D, true, V0, a);
-                self.put(a64::ins_low(true, reg, V0));
-            }
+            0x112 => match ins.rm {
+                Rm::Mem { base, index, disp } => {
+                    let a = self.address(base, index, disp);
+                    self.fmem(FpSize::D, true, V0, a);
+                    self.merge_low(true, reg, v, V0);
+                }
+                // MOVHLPS (R129): the operand's upper half, into the lower.
+                Rm::Reg(s) => {
+                    self.put(a64::ext(V0, s, s, 8));
+                    self.merge_low(true, reg, v, V0);
+                }
+            },
             // PMULUDQ: the 64-bit products of the lower halves of the two 64-bit
             // elements of each.
             0x1f4 => {
@@ -1759,11 +1834,11 @@ impl Emit<'_> {
                 let b = self.fsrc(ins.rm, FpSize::Q);
                 let pick = |i: u32| ins.imm as u32 >> (2 * i) & 3;
                 match ins.imm as u8 {
-                    0xdd => self.put(a64::vec3(V3::Uzp2, Lane::S, reg, reg, b)),
-                    0x88 => self.put(a64::vec3(V3::Uzp1, Lane::S, reg, reg, b)),
+                    0xdd => self.put(a64::vec3(V3::Uzp2, Lane::S, reg, v, b)),
+                    0x88 => self.put(a64::vec3(V3::Uzp1, Lane::S, reg, v, b)),
                     _ => {
                         for i in 0..4 {
-                            self.put(a64::ins_s(V0, i, if i < 2 { reg } else { b }, pick(i)));
+                            self.put(a64::ins_s(V0, i, if i < 2 { v } else { b }, pick(i)));
                         }
                         self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
                     }

@@ -10459,3 +10459,52 @@ check whole (R128), a wrong one among many is stopped in its own case.
   something new, chosen by a work that shows it (256 bits, the comparisons of
   strings, the packed arithmetic of floats).
 - **Cut-off**: today.
+
+**Result (2026-12-01): the rows are in blocks and their cases pass the check. The container suites passed whole at the second run; at the first, one case failed that was not seen to fail again and is not explained.**
+
+- In blocks now, legacy and behind VEX at 128 bits: the 27 rows of the card
+  (one instruction of the host's each), and behind VEX the four whose legacy
+  forms were there; and one the card did not name, MOVHLPS, which is the form
+  between registers of the row MOVLPS is in and was the interpreter's in both
+  forms: an EXT and the same merging.
+- The vectors' trial: 130 cases by `--jit-check --jit-now`; in 90 of them no
+  instruction of the row is left to the interpreter, legacy or behind VEX at
+  128 bits (the other 40 are the scalar floats and their kin, which a block
+  leaves on what is not a number: R126).
+- The host's instructions that are new to the translator since R123, 19 of
+  them, are each set beside what clang makes of their names
+  (`the_bits_are_the_assemblers`): all the same.
+- Wrong translations made on purpose, twelve: a saturated sum as unsigned, a
+  mean of the wrong width, the smaller for the larger, unsigned as signed,
+  products of the wrong width, a comparison of 32 bits for 64, an absolute
+  value of bytes always, doubles laid as singles, VMOVHPS keeping the
+  register's own lower half, MOVHLPS taking the lower, VSHUFPS's first two
+  from the register written, VPMOVMSKB making an upper half zero. Eleven
+  stopped by the trial in the row's own case. The twelfth was not: the half it
+  spoils is zero already in that row's program. A unit test of that and of
+  three more behind VEX with every upper half full stops it now.
+- Nothing slower, as far as `bench --against v1` says on a quiet Mac
+  (medians): `compile` 2.631 s and 2.644 s, `start` 0.060 and 0.059, `sha256`
+  0.264 and 0.307, `aes` 0.106 and 0.796. Nothing faster was looked for.
+- `cargo xtask ci` passes.
+- **`cargo xtask container`, twice.** First: 404 of 405; PostgreSQL's case by
+  the checked JIT, whose `initdb` ended with 1 (its own words go to /dev/null
+  in the case, so what it said is not known). Python's timer test passed that
+  time. Then: `initdb` by `--jit-check` by hand, ended with 0; the PostgreSQL
+  suite alone three times, three passes; the whole suite again, **405 of
+  405**. So one failure in six runs of that case, with nothing known of its
+  cause. It is not shown to be this card's doing or not. What is thought, not
+  shown: the check runs a block's instructions twice, by the interpreter and by
+  the block, and memory another process writes between the two (PostgreSQL's
+  processes share theirs) would read as a difference where there is none. No
+  test holds shared memory between processes: the cards after this one are
+  those tests (the owner, 2026-12-01), which will say whether the check and
+  shared memory go together.
+
+**Next**: an ADR for tests in C and Python in the repository (the owner chose
+it, 2026-12-01: files of their own in `tests/c` and `tests/py`, each a program
+run as a guest with the real machine's output as its answer, nothing else of
+other languages, r64m itself Rust alone); then, in this order: a mutex in
+shared memory between processes, with the semaphores, the shared mappings and
+what threads share; robust mutexes, which r64m has not, built and tested;
+`fork`'s corners; the edges of memory.

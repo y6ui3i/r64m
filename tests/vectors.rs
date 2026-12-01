@@ -140,38 +140,45 @@ fn main() {
         }
         Ok(())
     }));
-    // The rows that are in blocks behind VEX (R123, R125): each one's program by blocks
-    // made at once, every block checked against the interpreter, which the traces
-    // hold to the real machine. (AES's and PCLMULQDQ are in blocks only where the
-    // host has Arm's own: elsewhere this holds nothing of them, and the check that
-    // none was left to the interpreter is not made.)
-    trials.push(Trial::test("the rows translated behind VEX, by blocks checked against the interpreter", || {
-        const CASES: [&str; 93] = [
-            "v_0f_1_6f", "v_0f_2_6f", "v_0f_1_db", "v_0f_1_df", "v_0f_1_eb", "v_0f_1_ef",
+    // The rows that are in blocks in their legacy forms and behind VEX at 128 bits
+    // (R123 to R129): each one's program by blocks made at once, every block checked
+    // against the interpreter, which the traces hold to the real machine. And for
+    // the first list, that no instruction of the row was left to the interpreter but
+    // those of 256 bits. (AES's and PCLMULQDQ are in blocks only where the host has
+    // Arm's own: elsewhere that is not asked of them.)
+    trials.push(Trial::test("the rows translated, by blocks checked against the interpreter", || {
+        const IN_BLOCKS: &[&str] = &[
+            "v_0f_1_6f", "v_0f_2_6f", "v_0f_1_7f", "v_0f_2_7f", "v_0f_1_e7", "v_0f_1_db", "v_0f_1_df", "v_0f_1_eb", "v_0f_1_ef",
             "v_0f_1_60", "v_0f_1_61", "v_0f_1_62", "v_0f_1_64", "v_0f_1_65", "v_0f_1_66", "v_0f_1_68", "v_0f_1_69", "v_0f_1_6a",
             "v_0f_1_6c", "v_0f_1_6d", "v_0f_1_70", "v_0f_1_71", "v_0f_1_72", "v_0f_1_73", "v_0f_1_74", "v_0f_1_75", "v_0f_1_76",
-            "v_0f_1_d4", "v_0f_1_da", "v_0f_1_de", "v_0f_1_f4", "v_0f_1_f8", "v_0f_1_fb", "v_0f_1_fc", "v_0f_1_fe",
-            "v_0f38_1_00", "v_0f3a_1_0f", "v_0f_1_fd", "v_0f_1_7f", "v_0f_2_7f", "v_0f_1_e7",
+            "v_0f_1_d4", "v_0f_1_da", "v_0f_1_de", "v_0f_1_f4", "v_0f_1_f8", "v_0f_1_fb", "v_0f_1_fc", "v_0f_1_fd", "v_0f_1_fe",
+            "v_0f38_1_00", "v_0f3a_1_0f",
             // AES's four and PCLMULQDQ (R125).
             "v_0f38_1_dc", "v_0f38_1_dd", "v_0f38_1_de", "v_0f38_1_df", "v_0f3a_1_44",
-            // Of floats (R126). Their programs give them what is not a number, which
-            // a block leaves to the interpreter: held by the check alone.
-            "v_0f_0_10", "v_0f_1_10", "v_0f_2_10", "v_0f_3_10",
-            "v_0f_0_28", "v_0f_1_28", "v_0f_2_2a", "v_0f_3_2a", "v_0f_2_2c", "v_0f_3_2c",
+            // The moves of floats that nothing stops (R126, R127).
+            "v_0f_0_10", "v_0f_1_10", "v_0f_0_11", "v_0f_1_11", "v_0f_0_28", "v_0f_1_28", "v_0f_0_29", "v_0f_1_29",
+            "v_0f_0_2b", "v_0f_1_2b",
+            // One instruction of the host's each (R129).
+            "v_0f_1_d5", "v_0f_1_d8", "v_0f_1_d9", "v_0f_1_dc", "v_0f_1_dd", "v_0f_1_e0", "v_0f_1_e3", "v_0f_1_e8", "v_0f_1_e9",
+            "v_0f_1_ea", "v_0f_1_ec", "v_0f_1_ed", "v_0f_1_ee", "v_0f38_1_29", "v_0f38_1_37", "v_0f38_1_38", "v_0f38_1_39",
+            "v_0f38_1_3a", "v_0f38_1_3b", "v_0f38_1_3c", "v_0f38_1_3d", "v_0f38_1_3e", "v_0f38_1_3f", "v_0f38_1_40",
+            "v_0f38_1_1c", "v_0f38_1_1d", "v_0f38_1_1e", "v_0f_0_14", "v_0f_1_14", "v_0f_0_15", "v_0f_1_15",
+            "v_0f_0_12", "v_0f_1_12", "v_0f_0_16", "v_0f_1_16", "v_0f_1_d7", "v_0f_0_c6",
+        ];
+        // Held by the check alone: the scalar floats and their kin (R126), whose
+        // programs give them what is not a number, which a block leaves to the
+        // interpreter; and the moves between an XMM and a general register, whose
+        // rows have forms with W that are the interpreter's.
+        const CHECKED: &[&str] = &[
+            "v_0f_2_10", "v_0f_3_10", "v_0f_2_11", "v_0f_3_11", "v_0f_2_2a", "v_0f_3_2a", "v_0f_2_2c", "v_0f_3_2c",
             "v_0f_0_2e", "v_0f_1_2e", "v_0f_0_2f", "v_0f_1_2f", "v_0f_2_51", "v_0f_3_51",
             "v_0f_0_54", "v_0f_1_54", "v_0f_0_55", "v_0f_1_55", "v_0f_0_56", "v_0f_1_56", "v_0f_0_57", "v_0f_1_57",
-            "v_0f_2_58", "v_0f_3_58", "v_0f_2_59", "v_0f_3_59", "v_0f_2_5a", "v_0f_3_5a", "v_0f_2_5c",
-            "v_0f_3_5c", "v_0f_2_5d", "v_0f_3_5d", "v_0f_2_5e", "v_0f_3_5e", "v_0f_2_5f", "v_0f_3_5f",
-            "v_0f_1_6e", "v_0f_2_7e",
-            // The rows that write their operand: in the trial since R128, when the
-            // programs' code was put on a page of its own.
-            "v_0f_0_11", "v_0f_1_11", "v_0f_2_11", "v_0f_3_11", "v_0f_0_29", "v_0f_1_29", "v_0f_1_7e", "v_0f_1_d6",
-            // And the stores that go round the cache (R127).
-            "v_0f_0_2b", "v_0f_1_2b",
+            "v_0f_2_58", "v_0f_3_58", "v_0f_2_59", "v_0f_3_59", "v_0f_2_5a", "v_0f_3_5a", "v_0f_2_5c", "v_0f_3_5c",
+            "v_0f_2_5d", "v_0f_3_5d", "v_0f_2_5e", "v_0f_3_5e", "v_0f_2_5f", "v_0f_3_5f",
+            "v_0f_1_6e", "v_0f_1_7e", "v_0f_2_7e", "v_0f_1_d6",
         ];
         let rows = rows_again();
-        for (i, name) in CASES.into_iter().enumerate() {
-            let float = i >= 43;
+        for (name, in_blocks) in IN_BLOCKS.iter().map(|n| (*n, true)).chain(CHECKED.iter().map(|n| (*n, false))) {
             let row = rows.iter().find(|r| r.case() == name).ok_or(format!("no row for {name}"))?;
             let built = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("checked_{name}"));
             std::fs::write(&built, generator::program(row).ok_or("no program")?).map_err(|e| e.to_string())?;
@@ -180,19 +187,23 @@ fn main() {
             if !out.status.success() {
                 return Err(format!("{name}: {}: {}", out.status, said.lines().next().unwrap_or("")).into());
             }
-            // And none of 128 bits behind VEX was left to the interpreter (its key:
-            // `c4`, the map, the prefix with no 10h for 256 bits).
-            let hosts = name.contains("_d") && name.starts_with("v_0f38") || name == "v_0f3a_1_44";
-            if float || hosts && !cfg!(target_arch = "aarch64") {
+            let hosts = name.starts_with("v_0f38_1_d") || name == "v_0f3a_1_44";
+            if !in_blocks || hosts && !cfg!(target_arch = "aarch64") {
                 continue;
             }
-            // Nor one of these rows behind 0F 38h or 0F 3Ah in its legacy form.
-            let legacy = name.strip_prefix("v_0f38_1_").map(|op| format!("66 0f 38 {op}")).or_else(|| name.strip_prefix("v_0f3a_1_").map(|op| format!("66 0f 3a {op}")));
-            if let Some(left) = legacy.and_then(|key| said.lines().find(|l| l.contains("why: ") && !l.contains("where no") && l.trim_end().ends_with(&key))) {
-                return Err(format!("{name}: left to the interpreter: {left}").into());
-            }
-            if let Some(left) = said.lines().find(|l| l.contains("why: ") && !l.contains("where no") && l.split_whitespace().nth(3) == Some("c4") && l.split_whitespace().nth(5).is_some_and(|p| p.starts_with('0'))) {
-                return Err(format!("{name}: left to the interpreter: {left}").into());
+            // The row's own instruction as `--jit-why` names it: behind VEX at 128
+            // bits (`c4`, the map, the prefix with no 10h for 256 bits, the opcode),
+            // and in its legacy form (its prefix, 0Fh, the map's byte, the opcode).
+            let mut parts = name.split('_').skip(1);
+            let (map, pp, op) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            let behind_vex = format!("c4 {} 0{pp} {op}", match map { "0f" => "01", "0f38" => "02", _ => "03" });
+            let prefix = match pp { "1" => "66 ", "2" => "f3 ", "3" => "f2 ", _ => "" };
+            let legacy = format!("{prefix}0f {}{op}", match map { "0f" => "", "0f38" => "38 ", _ => "3a " });
+            for line in said.lines().filter(|l| l.contains("why: ") && !l.contains("where no")) {
+                let key = line.split_whitespace().skip(3).collect::<Vec<_>>().join(" ");
+                if key == behind_vex || key.starts_with(&format!("{behind_vex} ")) || key == legacy || key.starts_with(&format!("{legacy} f")) {
+                    return Err(format!("{name}: left to the interpreter: {line}").into());
+                }
             }
         }
         Ok(())
