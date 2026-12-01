@@ -2028,11 +2028,12 @@ mod tests {
 
     #[test]
     fn shrd_where_its_flags_are_not_read_and_where_they_are() {
-        // SHRD by a constant (R123), of EAX and RAX with EBX and with itself (which
-        // is how OpenSSL writes a rotation): followed by an instruction that writes
-        // all the flags (translated), by nothing, and by a move and a test.
+        // SHRD by a constant (R123) and SHLD (R125), of EAX and RAX with EBX and
+        // with itself (which is how OpenSSL writes a rotation): followed by an
+        // instruction that writes all the flags (translated), by nothing, and by a
+        // move and a test.
         let mut list: Vec<Vec<u8>> = Vec::new();
-        for modrm in [0xd8u8, 0xc0] {
+        for (op, modrm) in [(0xacu8, 0xd8u8), (0xac, 0xc0), (0xa4, 0xd8), (0xa4, 0xc0)] {
             for n in [0u8, 1, 7, 13, 31, 32, 33, 63, 64] {
                 // (The last: another SHRD after it, which is before the jump that
                 // reads the flags and so is the interpreter's. The first is then
@@ -2041,7 +2042,7 @@ mod tests {
                 for tail in [&[0x39, 0xd8][..], &[][..], &[0x89, 0xc7, 0x85, 0xff][..], &[0x0f, 0xac, 0xd8, 0x03][..]] {
                     for rex in [&[][..], &[0x48][..]] {
                         let mut v = rex.to_vec();
-                        v.extend([0x0f, 0xac, modrm, n]);
+                        v.extend([0x0f, op, modrm, n]);
                         v.extend(tail);
                         list.push(v);
                     }
@@ -2064,6 +2065,8 @@ mod tests {
         // shrd eax, ebx, 7; cmp eax, ebx; jne: in the block. Before a jump on the
         // carry, by nothing, of 16 bits, and of memory: the interpreter's.
         assert_eq!(block_of(&[0x0f, 0xac, 0xd8, 0x07, 0x39, 0xd8, 0x75, 0x00, 0x0f, 0x05]), Some(3));
+        assert_eq!(block_of(&[0x0f, 0xa4, 0xd8, 0x07, 0x39, 0xd8, 0x75, 0x00, 0x0f, 0x05]), Some(3));
+        assert_eq!(block_of(&[0x0f, 0xa4, 0xd8, 0x07, 0x0f, 0xac, 0xd8, 0x03, 0x72, 0x00, 0x0f, 0x05]), None);
         // After an addition, whose flags the host had (found by OpenSSL's rounds:
         // the translator's own check of what it reasoned stopped it).
         assert_eq!(block_of(&[0x01, 0xd8, 0x0f, 0xac, 0xd8, 0x07, 0x39, 0xd8, 0x75, 0x00, 0x0f, 0x05]), Some(4));
@@ -2406,6 +2409,38 @@ mod tests {
         for code in [&[0xc5, 0xdd, 0xef, 0xeb, 0x0f, 0x05][..], &[0xc4, 0xe1, 0xd9, 0xef, 0xeb, 0x0f, 0x05], &[0x66, 0xc5, 0xd9, 0xef, 0xeb, 0x0f, 0x05]] {
             assert!(translate(&guest(code, &[]), CODE, false).is_none(), "{code:02x?}");
         }
+    }
+
+    #[test]
+    fn aes_and_the_carry_less_multiplication_in_a_block() {
+        // As OpenSSL has them (R125), in their legacy forms and behind VEX, the
+        // operand a register and memory:
+        //   aesenc xmm0, xmm1; aesenclast xmm0, [rsi]; aesdec xmm2, xmm1;
+        //   aesdeclast xmm2, xmm2; pshufb xmm3, xmm1;
+        //   pclmulqdq xmm3, xmm1, 00h / 01h / 10h / 11h, each into the next;
+        //   vaesenc xmm4, xmm0, xmm3; vpclmulqdq xmm5, xmm4, [rsi+1], 10h; syscall
+        if !std::arch::is_aarch64_feature_detected!("aes") {
+            return;
+        }
+        let code = [
+            0x66, 0x0f, 0x38, 0xdc, 0xc1, 0x66, 0x0f, 0x38, 0xdd, 0x06, 0x66, 0x0f, 0x38, 0xde, 0xd1, 0x66, 0x0f, 0x38, 0xdf, 0xd2,
+            0x66, 0x0f, 0x38, 0x00, 0xd9, 0x66, 0x0f, 0x3a, 0x44, 0xd9, 0x00, 0x66, 0x0f, 0x3a, 0x44, 0xd9, 0x01, 0x66, 0x0f, 0x3a,
+            0x44, 0xd9, 0x10, 0x66, 0x0f, 0x3a, 0x44, 0xd9, 0x11, 0xc4, 0xe2, 0x79, 0xdc, 0xe3, 0xc4, 0xe3, 0x59, 0x44, 0x6e, 0x01,
+            0x10, 0x0f, 0x05,
+        ];
+        let data: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(91) ^ 0xa7).collect();
+        let m = guest(&code, &data);
+        assert_eq!(translate(&m, CODE, false).map(|b| b.starts.len()), Some(11), "all eleven are in the block");
+        let (c, _) = checked(&code, &data, &|c| {
+            c.reg[RSI] = DATA;
+            c.xmm[..8].copy_from_slice(&[0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210, 0x0f1e_2d3c_4b5a_6978, 0x8796_a5b4_c3d2_e1f0, 0xdead_beef_0bad_f00d, 0x1357_9bdf_0246_8ace, 0x8003_0201_0f0e_0d0c, 0x0706_0504_ff00_0908]);
+            c.ymm = [0x1111_2222_3333_4444; 32];
+        });
+        // The legacy forms leave the upper halves; those behind VEX make them zero.
+        for (i, upper) in c.ymm.chunks(2).enumerate().take(6) {
+            assert_eq!(upper, if i >= 4 { [0, 0] } else { [0x1111_2222_3333_4444; 2] }, "the upper half of YMM{i}");
+        }
+        assert!(c.xmm[..12].chunks(2).all(|x| x != [0, 0]));
     }
 
     #[test]

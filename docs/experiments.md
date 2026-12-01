@@ -10135,3 +10135,51 @@ floats behind VEX for (K).
   `bench`, and R126 is (K). Not faster than v1 → `--jit-why` again. A case
   differs under the check → that row put right, and said.
 - **Cut-off**: today.
+
+**Result (2026-12-01): all three are faster by the Ivy Bridge than by v1 now: AES 5.5 times, TLS 3.8 times, SHA-1 1.4 times.**
+
+R124's works again on the Mac, three runs each by each CPU, the middle one
+(seconds, the guest's clock around the work):
+
+| work | Ivy Bridge before (R124) | Ivy Bridge now | `--cpu=v1` | v1 / Ivy |
+|---|---|---|---|---|
+| SHA-1 of 64 MB | 9.33 | 0.084 | 0.120 | 1.4 |
+| AES-256 in counter mode, 64 MB | 25.8 | 0.143 | 0.788 | 5.5 |
+| TLS: 20 handshakes, 32 MB through | 29.2 | 0.267 | 1.015 | 3.8 |
+
+As a work of `bench` (`aes`: the same by `openssl enc` from a pipe, 5 rounds,
+medians): 0.107 s by the Ivy Bridge, 0.806 s by v1. Native was 0.040 s in R124
+and was not taken again; QEMU was not asked.
+
+- The hypothesis holds, and SHA-1 more than it said.
+- What `--jit-why` has left above 0.2 million: MOVNTDQ in SHA-1 (4.2 million,
+  the filling of the 64 MB), and a conditional jump (`74`, 0.5 million) in the
+  other two. The instructions outside blocks are more than that (34 million of
+  176 in AES, 297 million of 1,346 in TLS) and are not in that list: not looked
+  into (repeated moves are counted by their repetitions and are not the
+  interpreter's one by one: the likely part, since CPUID says the fast REP
+  MOVSB; said, not shown).
+- Held: the five new cases in the vectors' trial (42 now), which also fails if
+  the row's legacy form is left to the interpreter; every program of the
+  vectors by `--jit-check --jit-now` (380); a unit test of eleven instructions
+  in one block (the four of AES, PSHUFB, PCLMULQDQ by each of its four
+  constants, and two behind VEX, memory at no multiple of 16 there), and SHLD
+  in SHRD's test under every condition; **`cargo xtask container`: 405 pass, 0
+  fail, by the three ways, at the first run.**
+- Results against something that is not r64m: SHA-1's digest and the
+  ciphertext's SHA-256 for 1 MB in counter mode are what the arm64 image's own
+  OpenSSL gives; AES in CBC encrypted and decrypted again under `--jit-check`
+  is the plaintext (AESDEC and AESDECLAST are in that).
+- Wrong translations made on purpose, nine: no mixing of the columns; a last
+  round that mixes; decryption for encryption; the first source for the key;
+  PCLMULQDQ with the upper halves for the lower, with bit 1 of the constant for
+  bit 4, and each of the two unlike-halves forms without its move; SHLD by the
+  count and not by what is left of the width. All stopped: eight by
+  `--jit-check` in the row's own case, SHLD by its unit test. (A tenth did not
+  compile, and what was first read as its result was the binary before it:
+  seen by the error above the line, and done again as two that do.)
+- Where the host has not Arm's AES and PMULL, AES's four and PCLMULQDQ stay
+  the interpreter's, and the trial does not ask that they be in blocks. No such
+  host was at hand: that path is by reading the code, not by running it.
+
+**Next**: R126, the scalar floats behind VEX ((K) of R124: 9.5 s for 0.71 s).
