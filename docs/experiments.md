@@ -9762,3 +9762,96 @@ Not done, said: SYSENTER; `/proc/cpuinfo`, which a program in a container reads
 as the host's (an Arm's) and r64m does not replace; the weekly job by
 `--cpu=v1` (ADR 0022 point 5 proposed it; the suites take the CPU from
 `R64M_CPU` now, and the job is not written).
+
+## R121: where it stands with the CPU raised, on the rulers there are (2026-12-01)
+
+R120 raised CPUID and said "slower programs → measured and said". Nothing has
+been timed since. Before any instruction of R104 to R119 is put into blocks, what
+is to be known is whether the works `cargo xtask bench` has can see the raised CPU
+at all, and which rows the interpreter is left with where they can.
+
+What was thought to be missing and is not: `--jit-why` counts what the interpreter
+ran by instruction and `--jit-count` what blocks ran by kind (R070, R076), and
+`bench` has `qemu` and `native` beside r64m (R093). What is missing is small, and
+is this card's change.
+
+- **Hypothesis**: (a) the three works in the Alpine image (`compile`, `hello`,
+  `build`) take the same time by the Ivy Bridge as by `--cpu=v1`, within the
+  rounds' spread: musl does not choose its functions by CPUID, and GCC's `cc1` does
+  not ask it. (b) `start` (Python, on glibc) is slower by the Ivy Bridge: glibc
+  chooses `strlen`, `memcpy` and their kin by CPUID, the chosen ones are of SSSE3
+  and SSE4.2, and those rows are the interpreter's alone; the share of
+  instructions run outside blocks is higher than under v1, and `--jit-why` names
+  the rows.
+- **What is changed from before**: `bench --against v1` (this tree's r64m with
+  `R64M_CPU=v1`, in turn with it); `--jit-why` tells the instructions behind VEX
+  apart (all of them were one key, `c4` or `c5`); the line of `R64M_ACCOUNT` has
+  the instructions run in blocks as one more number, so that a work of many
+  processes has its share outside blocks. No change to what r64m does for a guest.
+- **Next move for each result**: (b) slower and `--jit-why` names a few rows →
+  those rows go into blocks, in the order of their counts: the next card. (b) not
+  slower, or no row of R104 to R119 among what the interpreter ran → the works
+  there are cannot see the raised CPU, and a work that can (glibc doing work, not
+  starting) is made before anything is translated: the next card is the ruler. (a)
+  differs by more than the spread → what a musl program does with CPUID is found
+  first (`--jit-why` by both CPUs, set beside each other).
+  Either way the times by `qemu` and `native` on this Mac are said beside, as
+  where it stands here; Graviton and box64 are the card after, not this one (they
+  cost, and what to measure there depends on this result).
+- **Cut-off**: today; the works' own rounds, on the Mac, once.
+
+**Result (2026-12-01): (a) holds; (b) does not. None of the works there are can see the raised CPU, so the next card is a ruler, not a translation.**
+
+`cargo xtask bench --against v1,qemu,native compile hello start` on the Mac (an M
+series under OrbStack, Docker 29.8.2, Rosetta off: `qemu` is the QEMU OrbStack
+registers, its version not said; the Mac was in use, the load about 0.9
+throughout). Medians in seconds, each side in turn round by round:
+
+| work | rounds | Ivy Bridge | `--cpu=v1` | v1 / Ivy | QEMU | QEMU / r64m | native | r64m / native |
+|---|---|---|---|---|---|---|---|---|
+| `compile` | 8 | 2.717 | 2.747 | 1.011 | 9.485 | 3.49 | 1.039 | 2.6 |
+| `hello` | 10 | 0.132 | 0.132 | 0.997 | 0.497 | 3.77 | 0.017 | 7.6 |
+| `start` | 10 | 0.059 | 0.060 | 1.013 | 0.194 | 3.26 | 0.006 | 9.8 |
+
+The rounds' spread (most less least, over the median) was 13% to 47% for r64m's
+sides: 1% either way between the two CPUs is nothing.
+
+- (a) The Alpine works: the same by both CPUs. `build` was not run: it is the
+  programs of `compile` and `hello` run 522 times and takes most of an hour for
+  three rounds by four sides; R120's one run each (244 s and 256 s) is all there
+  is of it, and is not a measure.
+- (b) `start` is not slower. glibc 2.41 does choose by the raised CPU, and what
+  it chose is in what the interpreter ran, but it is next to nothing:
+  `python3 -c pass` is 83.0 million instructions, and the rows of R104 to R119
+  among those the interpreter ran are four, 1,802 instructions in all: PMINUD
+  1,347, PALIGNR 269, PCMPISTRI 185, ROUNDSD 1. Under v1, none. What the
+  interpreter ran in all is 487,555 by the Ivy Bridge and 482,216 by v1, the
+  same list but for those.
+- Not accounted for: the instructions run are 780,000 more by the Ivy Bridge
+  (82.97 million and 82.19), and those not in blocks 1.83 million and 0.97,
+  which is more than `--jit-why` counted on either side. What the rest is was
+  not looked into (repeated string instructions are a likely part: said, not
+  shown).
+- Where it stands on this Mac: r64m is 3.3 to 3.8 times as fast as OrbStack's
+  QEMU on these three, and 2.6 times native's time on the one work that is not
+  mostly starting. These are a Mac's numbers and not to be set beside the
+  README's, which are Graviton's.
+- The tool: `--jit-why` now prints every key and not the first 40 (the rows
+  looked for were far down), and names what is behind VEX (`c4`, the map, the
+  prefix with 10h for 256 bits, the opcode): seen on the vectors' case of
+  MOVDQA/MOVDQU, `c4 01 12 6f` beside `f3 0f 6f`. `R64M_ACCOUNT`'s line has the
+  instructions run in blocks as its last number; it was not used here (the works
+  that showed anything are one process each).
+- A mistake of the way, caught: the first build for Linux by hand used the
+  host's linker and failed, its error cut off by `tail -1`, and the first lists
+  were the older binary's (40 lines each, which is what gave it away). Built
+  again as xtask builds, and the lists taken again.
+
+**Next**: by the card's own second branch, a work that the raised CPU changes:
+glibc doing work rather than starting (strings searched and copied, numbers
+formatted and rounded, a hash or a compression that asks CPUID for AES, CRC32
+or PCLMULQDQ), chosen by looking first at what such programs leave the
+interpreter (`--jit-why`), each with its native build beside it. Until there is
+one, putting rows of R104 to R119 into blocks would be work with nothing to
+measure it by. Graviton and box64 wait for that ruler too: on the works above
+they would say again what the README says.
