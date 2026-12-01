@@ -65,6 +65,16 @@ const TOP: u64 = 0x60_0000;
 const DATA: u64 = BASE + 0x100;
 const SLOT: usize = 48;
 
+/// Where a program's code begins, its data being `data` bytes: at the first multiple
+/// of 16 KB after the data, the largest page r64m's hosts have. A program stores
+/// into its data; with its code on a page of its own, r64m by blocks has no store
+/// beside translated code to refuse, and the program runs in blocks (R128: until
+/// then code came straight after the data, and the 38 programs that store were the
+/// interpreter's after their first store).
+fn code_begins(data: usize) -> u64 {
+    (DATA + data as u64 + 0x3fff) & !0x3fff
+}
+
 /// Words worth trying, as floats and as integers.
 const NOTABLE: [u64; 20] = [
     0,
@@ -693,8 +703,8 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
 
 /// The file: the ELF header, one program header, the data at 100h, the code.
 fn file(data: Vec<u8>, code: Vec<u8>) -> Vec<u8> {
-    let entry = DATA + data.len() as u64;
-    let size = 0x100 + data.len() + code.len();
+    let entry = code_begins(data.len());
+    let size = (entry - BASE) as usize + code.len();
     let mut file = Vec::with_capacity(size);
     file.extend([0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     file.extend([2, 0, 62, 0, 1, 0, 0, 0]); // an executable, x86-64
@@ -711,6 +721,7 @@ fn file(data: Vec<u8>, code: Vec<u8>) -> Vec<u8> {
     file.extend(0x1000u64.to_le_bytes());
     file.resize(0x100, 0);
     file.extend(data);
+    file.resize((entry - BASE) as usize, 0);
     file.extend(code);
     file
 }
@@ -1303,7 +1314,7 @@ const P_DATA: usize = 320;
 impl Probes {
     fn new(seed: u64) -> (Vec<u8>, Probes) {
         let mut code = begun();
-        let handler = DATA + P_DATA as u64 + code.len() as u64 + 2;
+        let handler = code_begins(P_DATA) + code.len() as u64 + 2;
         // jmp over the handler
         code.extend([0xeb, 31]);
         // mov eax, [rsi]; mov ecx, [rsi + 8]; mov rbx, [rsi + 16]; mov rbp, [rdx + A8h]
@@ -1314,7 +1325,7 @@ impl Probes {
         code.push(0xbe);
         code.extend((DATA as u32).to_le_bytes());
         code.extend([0x41, 0xff, 0xe7]);
-        assert_eq!(DATA + P_DATA as u64 + code.len() as u64, handler + 31);
+        assert_eq!(code_begins(P_DATA) + code.len() as u64, handler + 31);
         // rt_sigaction(signal, RSI, 0, 8) for each of the four.
         for signal in [11u8, 4, 7, 8] {
             code.extend([0xb8, 13, 0, 0, 0, 0xbf, signal, 0, 0, 0, 0x31, 0xd2, 0x41, 0xba, 8, 0, 0, 0, 0x0f, 0x05]);
@@ -1348,7 +1359,7 @@ impl Probes {
         self.code.extend([0x48, 0x8d]);
         self.code.extend(mem(7, P_B));
         self.code.extend(body);
-        let next = (DATA + P_DATA as u64 + self.code.len() as u64) as u32;
+        let next = (code_begins(P_DATA) + self.code.len() as u64) as u32;
         self.code[hole..hole + 4].copy_from_slice(&next.to_le_bytes());
     }
 

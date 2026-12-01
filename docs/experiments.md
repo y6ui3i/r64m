@@ -10358,3 +10358,68 @@ say.
 mechanical in one card: the VEX forms and the legacy rows that the translation
 there is already serves (the owner, 2026-12-01: what is mechanical goes
 together; what needs something new, one at a time).
+
+## R128: the vectors' programs with their code on a page of its own (2026-12-01)
+
+R126 found that 38 of the vectors' 380 programs, run by blocks, are the
+interpreter's but for a handful of instructions: they store into their data,
+which is on the page their code begins on, and r64m forgets that page's blocks.
+So the check of blocks against the interpreter held nothing of the rows that
+write their operand, and a legacy form broken in R126 passed it.
+
+- **What is changed**: the generator puts a program's code at the first multiple
+  of 16 KB after its data (the largest page r64m's hosts have), where it was
+  put straight after it. Nothing else of a program changes; every address of
+  code does, so every trace is taken again on hal (`cargo xtask vectors hal`),
+  and the six cases of what the CPU refuses, whose handler's address is worked
+  out from where the code is.
+- **Hypothesis**: (a) every trace taken again differs from the one kept only in
+  the addresses of code (RIP, and what a call or a fault says of it); (b) r64m's
+  interpreter prints the new traces as it printed the old (386 cases); (c) by
+  blocks made at once, no program has its page's blocks forgotten, and the
+  rows that write their operand run in blocks: the ten cases taken out of the
+  trial in R126 go back in, and pass the check.
+- **Next move for each result**: (a) a trace differs in more than addresses →
+  that case looked at before anything is kept: either hal is not the same
+  machine it was, or the program is not the same but for its addresses. (b)
+  fails → r64m has something that depends on where code is: found. (c) a store
+  row differs under the check → a wrong translation that was there unseen:
+  put right, and said, each one.
+- **Cut-off**: today.
+
+**Result (2026-12-01): the three held. The rows that write their operand run in blocks under the check now, and nothing wrong was found waiting in them.**
+
+`cargo xtask vectors hal`: 386 of 386 traces taken again, each twice and the
+same both times.
+
+- (a) Against the traces kept until now, field by field of every line: 380
+  differ in RIP alone, each by one amount throughout (where its code moved to);
+  the six of what the CPU refuses differ in RIP and in the four registers that
+  hold an address of code there (the fault's place, the place to go on at, the
+  address in the signal's information, and RCX after a system call), by one
+  amount each too. No other field of any line of any trace differs: hal answers
+  as it did.
+- (b) r64m's interpreter prints the new traces: the vectors' tests pass on the
+  Mac (385, with the six of signals ignored there as before: those are held by
+  the CI's `tests` on Linux, at the pull request).
+- (c) By blocks made at once, no program has a page's blocks forgotten (38
+  before); all 380 end with 0 under `--jit-check`. The case of MOVSD's store,
+  which had 5 of its 490 instructions in blocks, has 261 (the rest are of 256
+  bits). So the stores were right all along, unseen; the check that says so
+  was not there until now.
+- That it is there now: R126's mistake put back (the legacy MOVSS and MOVSD
+  between registers by 11h taking the rest from the source) is stopped by
+  `--jit-check` in both rows' own cases, where it went by all 380 before; and a
+  store made of half the register is stopped in six cases of six.
+- The ten cases taken out of the trial in R126 are back (90 cases). The
+  stores that go round the cache (R127) are not in it here: that card is not
+  merged into the branch this one is cut from; they go in after.
+- `cargo xtask ci` passes. The translator is not touched: the container suites
+  were not run.
+
+**Next**: with R127 merged, its three rows into the trial; then what is
+mechanical, in one card.
+
+(With R127 merged, at the merge of this card's branch: its three rows, MOVNTDQ,
+MOVNTPS and MOVNTPD, are in the trial too, 93 cases, and none of 128 bits behind
+VEX is left to the interpreter in MOVNTDQ's.)
