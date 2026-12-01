@@ -10508,3 +10508,43 @@ other languages, r64m itself Rust alone); then, in this order: a mutex in
 shared memory between processes, with the semaphores, the shared mappings and
 what threads share; robust mutexes, which r64m has not, built and tested;
 `fork`'s corners; the edges of memory.
+
+## R130: what processes and threads share, as tests (2026-12-01)
+
+R129's suite had PostgreSQL's `initdb` fail once by the checked JIT and nothing to
+say why. There is no test of memory shared between processes, of a lock in it, or
+of what x86-64 promises about the order one thread sees another's stores in. The
+owner (2026-12-01): tests of exclusion, of shared memory, of threads and of
+`fork`; a mutex in shared memory among them; and as files in C (ADR 0023).
+
+- **The tests**, seven programs in `tests/c`, each compiled where it runs (GCC of
+  the Alpine image with musl, and of the Debian image with glibc) and held to
+  what hal printed, three times in each image and the same all six:
+  `shared_mutex` (four processes, a mutex in memory they share, a counter read
+  and written back under it 10,000 times each), `shared_cond` (a mutex and a
+  condition variable there, a process and its child taking turns),
+  `shared_sem` (semaphores there: a turn passed, and one that lets one of four
+  in), `sysv` (System V's shared memory and semaphores), `posix_shm`
+  (`shm_open` and `sem_open`, opened again by name in the children),
+  `shared_file` (a file mapped shared by two processes, and privately),
+  `threads_share` (a value handed between threads; two stores seen in their
+  order, three million of them; `__thread`; two bytes side by side; `pthread_once`;
+  a pointer into another's stack).
+- **Of the stores' order**: hal says the second store was seen without the first
+  0 times; the same program built for arm64 and run on the Mac itself says
+  30,051 times. That is the difference r64m is to hide when a process has more
+  than one thread, and the test can see it.
+- **Hypothesis**: all seven pass by the interpreter and by the JIT. By the
+  checked JIT those whose processes write the same memory at once
+  (`shared_mutex`, `shared_sem`, `sysv`, `posix_shm`) may be said to differ
+  where nothing is wrong, the check running a block's instructions twice with
+  another process's store between: that is R129's guess about `initdb`, and
+  this is what would show it.
+- **Next move for each result**: one fails by the JIT or by the interpreter →
+  r64m is wrong there: found and put right before anything else. Only the
+  checked JIT fails, with a difference in shared memory → the check is what is
+  wrong, and it is made not to hold a block to memory that is shared between
+  processes (how, to be worked out with what it prints). All pass by the three
+  ways → the guess about `initdb` has nothing for it, and that failure stays
+  not understood; the next card is robust mutexes all the same.
+- **Cut-off**: today.

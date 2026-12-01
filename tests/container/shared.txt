@@ -1,0 +1,38 @@
+#! needs /usr/bin/gcc
+# What processes and threads share (R130; ADR 0023): seven C programs of `tests/c`,
+# each compiled where it runs and held to what the real machine printed (hal,
+# 2026-12-01, three times in each of the two images and the same every time). The
+# file is run in two images, Alpine's with musl and Debian's with glibc, as the cases
+# of threads are.
+$c shared_mutex
+counter 40000, two inside at once 0 times, the children's codes add to 46
+? 0
+$c shared_cond
+turns 2000, out of turn 0, the child ended with 0
+? 0
+$c shared_sem
+passes 2000
+counter 20000, the semaphore is left at 1
+? 0
+$c sysv
+counter 8000, children that did not end well 0, the semaphore is at 1, attached by 1, 4096 bytes
+removed: 0 0
+? 0
+$c posix_shm
+counter 8000, children that did not end well 0, the memory is 4096 bytes
+unlinked: 0 0, and again: -1 -1
+? 0
+$c shared_file
+through the mapping: the child saw it
+from the file: the child saw it
+the private mapping: kept to itself; the file there: (nothing); what the child wrote to its own copy, here: 0
+the page the private mapping wrote follows the file still: no
+? 0
+$c threads_share
+1. handed over 2000 times each way, wrong 0
+2. the second store seen without the first 0 times, and at the end 3000000 3000000
+3. each thread's own, wrong 0, and the first thread's is still 7
+4. the two bytes 64 67
+5. done once: 1
+6. written into this stack: 1234567890abcdef
+? 0

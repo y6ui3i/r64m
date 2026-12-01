@@ -31,6 +31,8 @@ to them are g64m's (`tests/asm64`, `tests/c64`, `tests/expected64`).
   built for x86-64 Linux, held to what the real machine prints for the same file.
   What a compiler under test is given stays a few lines of C inside a shell
   command: no `.c` file.
+  (Replaced by 0023, 2026-12-01: a test that is a program for a guest may be a
+  file of its own in C or Python, with the real machine's answer.)
 - 0006's `tests/cases/` in this repository waits: a case that g64m does not have is
   the first that goes there.
 - New expected output can only come from the real CPU. g64m's oracle

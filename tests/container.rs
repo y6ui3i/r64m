@@ -3,7 +3,9 @@
 //!
 //! The cases are data: `tests/container/*.txt`, each a list of commands with the
 //! standard output and the exit code that an x86-64 Linux gave. A command after
-//! "$ " is a program and its arguments; one after "$$ " is given whole to the shell. A case is run three
+//! "$ " is a program and its arguments; one after "$$ " is given whole to the shell; one
+//! after "$c " names a C program of `tests/c`, which is compiled by the image's GCC
+//! and run (ADR 0023). A case is run three
 //! ways (the interpreter, the JIT, the JIT with every block checked) and must give
 //! that output and that code each time.
 //!
@@ -21,8 +23,26 @@ use std::process::Command;
 /// The three ways each case is run.
 const WAYS: [(&str, &[&str]); 3] = [("interpreter", &["--interpret"]), ("jit", &[]), ("jit_check", &["--jit-check"])];
 
+/// The C programs a case may name (ADR 0023): each a file of `tests/c`, held here
+/// because the test runs in a container, where the repository is not. A file that
+/// is not in this list is not run.
+const C: [(&str, &str); 7] = [
+    ("shared_mutex", include_str!("c/shared_mutex.c")),
+    ("shared_cond", include_str!("c/shared_cond.c")),
+    ("shared_sem", include_str!("c/shared_sem.c")),
+    ("sysv", include_str!("c/sysv.c")),
+    ("posix_shm", include_str!("c/posix_shm.c")),
+    ("shared_file", include_str!("c/shared_file.c")),
+    ("threads_share", include_str!("c/threads_share.c")),
+];
+
+/// Where a case's C program is written and compiled.
+const C_DIR: &str = "/tmp/r64m-c";
+
 /// One case: a program with its arguments, what it prints, and how it ends.
 struct Case {
+    /// A file to be there before the command runs: its name and its text.
+    file: Option<(String, &'static str)>,
     command: Vec<String>,
     output: Vec<u8>,
     code: i32,
@@ -37,10 +57,17 @@ fn cases(text: &str) -> Vec<Case> {
     for line in text.lines() {
         if let Some(script) = line.strip_prefix("$$ ") {
             assert!(now.is_none(), "a case without its end before: {line}");
-            now = Some(Case { command: vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()], output: Vec::new(), code: 0 });
+            now = Some(Case { file: None, command: vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()], output: Vec::new(), code: 0 });
+        } else if let Some(name) = line.strip_prefix("$c ") {
+            assert!(now.is_none(), "a case without its end before: {line}");
+            let text = C.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("no C program named {name} in the list")).1;
+            // Compiled as the cases on one line are: with the image's GCC, run by
+            // r64m as the program is.
+            let script = format!("cd {C_DIR} && gcc -O2 -pthread {name}.c -o {name} && ./{name}");
+            now = Some(Case { file: Some((format!("{C_DIR}/{name}.c"), text)), command: vec!["/bin/sh".to_string(), "-c".to_string(), script], output: Vec::new(), code: 0 });
         } else if let Some(command) = line.strip_prefix("$ ") {
             assert!(now.is_none(), "a case without its end before: {line}");
-            now = Some(Case { command: command.split(' ').map(String::from).collect(), output: Vec::new(), code: 0 });
+            now = Some(Case { file: None, command: command.split(' ').map(String::from).collect(), output: Vec::new(), code: 0 });
         } else if let (Some(code), true) = (line.strip_prefix("? "), now.is_some()) {
             let mut case = now.take().unwrap();
             case.code = code.parse().expect("an exit code");
@@ -100,6 +127,9 @@ fn run(case: &Case, way: &[&str]) -> Result<(), Failed> {
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
     let _one = case.command.iter().any(|a| a.contains("/tmp")).then(|| FILES.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some((path, text)) = &case.file {
+        std::fs::create_dir_all(C_DIR).and_then(|()| std::fs::write(path, text)).map_err(|e| format!("{path}: {e}"))?;
+    }
     // In a group of its own, so that all it started can be ended with it.
     let mut child = Command::new(r64m()).args(way).args(&case.command).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).spawn().map_err(|e| format!("r64m: {e}"))?;
     let (mut out, mut err) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
@@ -150,6 +180,7 @@ fn main() {
         ("shell", include_str!("container/shell.txt")),
         ("gcc", include_str!("container/gcc.txt")),
         ("threads", include_str!("container/threads.txt")),
+        ("shared", include_str!("container/shared.txt")),
         ("python", include_str!("container/python.txt")),
         ("redis", include_str!("container/redis.txt")),
         ("goal", include_str!("container/goal.txt")),
