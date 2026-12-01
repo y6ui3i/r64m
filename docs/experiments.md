@@ -10548,3 +10548,84 @@ owner (2026-12-01): tests of exclusion, of shared memory, of threads and of
   ways → the guess about `initdb` has nothing for it, and that failure stays
   not understood; the next card is robust mutexes all the same.
 - **Cut-off**: today.
+
+**Result (2026-12-02): by the interpreter and by the JIT, six of the seven are what hal printed, in both images; `sysv` is not, by any way: r64m has no System V semaphores. By the checked JIT four more fail, and the guess about `initdb` is shown.**
+
+Each of the seven by the three ways, in the Alpine image and the Debian one (the
+same in both):
+
+| | interpreter | JIT | checked JIT |
+|---|---|---|---|
+| `shared_mutex` | as hal | as hal | **fails** |
+| `shared_cond` | as hal | as hal | **fails** (does not end) |
+| `shared_sem` | as hal | as hal | **fails** (does not end) |
+| `posix_shm` | as hal | as hal | **fails** |
+| `shared_file` | as hal | as hal | as hal |
+| `threads_share` | as hal | as hal | as hal |
+| `sysv` | **fails** | **fails** | **fails** |
+
+- **Exclusion between processes, and what threads share, are right** by the two
+  ways a program is really run by: a mutex, a condition variable and semaphores
+  in shared memory, POSIX shared memory and a named semaphore, a file mapped
+  shared and private. And two stores are seen in their order: 0 times out of
+  three million was the second seen without the first, where the Mac's own
+  processor shows it 30,051 times: what r64m does for a process with more than
+  one thread holds here.
+- **`sysv`**: `semget: Function not implemented`. r64m answers ENOSYS to System
+  V's semaphores (`semget`, `semop`, `semctl`, `semtimedop`). It has the shared
+  memory (R048). Counted while at it: of 278 system calls of x86-64 with names
+  looked for, r64m's tables have 174; 104 are answered ENOSYS, among them the
+  message queues of both kinds, robust lists, the scheduling calls, POSIX
+  timers, inotify, extended attributes, `memfd_create`, `mlock`. (The count is
+  by a script reading the tables' numbers and may be off by a few.) The owner
+  (2026-12-02): what is missing is to be written, properly. System V's
+  semaphores and message queues first, then by kind, each with tests held to
+  hal.
+- **The checked JIT and memory that processes share do not go together**, as
+  guessed. By hand, `shared_mutex` under `--jit-check`: `the block of 4
+  instructions ([31, c0, 87, 07, ...]): the interpreter -> the block: RAX 0x2
+  -> 0x1`, and of another block `memory at 0x7fe7fbf000: 0x2 -> Ok(0)`: XCHG
+  on the lock's word, run once by the interpreter and once by the block, with
+  another process's store between. `posix_shm`: its four children stopped so,
+  and the counter was 162 of 8,000. It is worse than a false alarm: the check
+  puts memory back as it was between its two runs, so another process sees a
+  lock taken, let go and taken again, and may take it between. For a process
+  with more than one thread the check is already left out for this reason
+  (`Mem::is_shared`); a process that shares memory with other processes was
+  not thought of. PostgreSQL's processes share theirs: R129's one failure of
+  `initdb` in six runs is of this kind, as far as can be said without having
+  seen that run's words.
+- **The harness** (found by this run standing for four hours): a case's
+  process that stopped left its child waiting for it, the child held the
+  pipes, and the harness read them for ever, its limit of time being only on
+  the process it started. Whatever a case leaves is ended with it now. The
+  limit can be told to the container (`R64M_CASE_SECONDS` to `cargo xtask
+  container`); it was said on the host once and did not reach it, and a case
+  stood for twenty minutes before that was seen (the owner saw both; I had
+  not looked).
+- A case may be said to wait (`! waits WAY: WHY` after its command): shown as
+  ignored with the reason in its name. For `sysv` until the semaphores are
+  there; not for the four of the check, which the next card puts right.
+
+## R131: the check does not hold a block to memory that other processes write (2026-12-02)
+
+- **What is changed**: a process that has mapped memory shared and writable
+  (`mmap` with MAP_SHARED and PROT_WRITE, or `shmat` not read-only) runs its
+  blocks unchecked from then on, as one with more than one thread does: the
+  mark is the process's, goes to its children with `fork`, and is not taken
+  back when the mapping is. How many blocks were run unchecked for either
+  reason is counted, and said as the process ends when it is not none, so that
+  "passed by the checked JIT" says how much of it was checked.
+- **Hypothesis**: `shared_mutex`, `shared_cond`, `shared_sem` and `posix_shm`
+  pass by the checked JIT; the container suites pass by it as before, and
+  `initdb` among them every time (which six runs could not show, five of six
+  having passed before).
+- **What is lost, said**: the blocks of such a process are not held to the
+  interpreter at all, though most touch no shared memory. To check those that
+  do not would need the check to know, as an instruction runs, that its
+  address is in such a mapping, and to give the block up then: more than this
+  card does.
+- **Next move for each result**: the four pass → the marks are not needed for
+  them, and R132 is System V's semaphores and message queues. One still fails
+  → what it prints says what else two processes share that this does not see.
+- **Cut-off**: today.
