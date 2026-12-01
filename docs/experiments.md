@@ -10074,3 +10074,64 @@ look at what R122 did not try, before choosing what to translate next.
   and the largest becomes a work of `bench`. One that is not slower → said, and
   left. None slower → the next card is the 1.4 times of `sha256`.
 - **Cut-off**: today.
+
+**Result (2026-12-01): four of the eight are slower by the Ivy Bridge, by 13 to 75 times; three are the same, and SHA-512 is faster than by v1.**
+
+Once each on the Mac, seconds by the guest's clock around the work:
+
+| | work | native | Ivy Bridge | `--cpu=v1` | Ivy / v1 | outside blocks, Ivy |
+|---|---|---|---|---|---|---|
+| H | SHA-512 of 64 MB | 0.056 | 0.166 | 0.212 | 0.78 | 6 million of 1,651 |
+| H | SHA-1 | 0.029 | 9.33 | 0.125 | 75 | 90 million of 1,093 |
+| H | MD5 | 0.098 | 0.103 | 0.099 | 1.0 | |
+| H | SHA3-256 | 0.110 | 1.28 | 1.29 | 1.0 | |
+| H | BLAKE2b | 0.069 | 0.088 | 0.088 | 1.0 | |
+| I | AES-256 in counter mode, 64 MB | 0.040 | 25.8 | 0.796 | 32 | 94 million of 176 |
+| J | TLS: 20 handshakes, 32 MB through | 0.034 | 29.2 | 1.23 | 24 | 375 million of 1,346 |
+| K | `math`'s functions, a million each | 0.157 | 9.49 | 0.708 | 13 | 143 million of 3,387 |
+
+- The hypothesis held for SHA-1, (I), (J), (K), and its other outcome for
+  SHA-512, whose AVX rounds are of R123's rows alone: 1,651 million
+  instructions where v1's plain rounds are 1,965 million.
+- What the interpreter ran, by `--jit-why` (those above 0.3 million):
+  - SHA-1: SHLD by a constant, 83.9 million. (And MOVNTDQ, 4.2 million, as in
+    `sha256`.) Nothing behind VEX is left.
+  - (I): AESENC 54.5 million, AESENCLAST 4.2 million, in their legacy forms.
+  - (J): AESENC 54.7 million, PCLMULQDQ 12.6 million, PSHUFB 5.3 million,
+    AESENCLAST 4.2 million, all in their legacy forms (TLS 1.3 with AES-256 in
+    Galois's counter mode).
+  - (K): the scalar arithmetic of doubles behind VEX: MULSD 35.8 million, ADDSD
+    28.6, SUBSD 19.7, MOVSD's load 19.5 and store 2.0, MOVAPD 15.9, MOVQ and
+    MOVD out of a register 5.9 and into one 2.0, ANDPD 1.9, COMISD 1.4, XORPD
+    1.2, STMXCSR 1.0, CVTSI2SD 1.0, ORPD and ANDNPD 0.9 each, CMPSD 0.5.
+- What there is to gain is more than v1's time for (I) and (J): by v1 OpenSSL
+  runs 8,936 and 10,726 million instructions (AES by tables), by the Ivy Bridge
+  176 and 1,346 million.
+- Not this card's, seen again: SHA3-256 is 12 times native by both CPUs.
+
+**Next**, in the order of what they cost: R125, the instructions of (I), (J) and
+SHA-1 (AES's four, PCLMULQDQ, PSHUFB's legacy form, SHLD); then the scalar
+floats behind VEX for (K).
+
+## R125: AES, the carry-less multiplication, PSHUFB's legacy form and SHLD into blocks (2026-12-01)
+
+- **Hypothesis**: with them in blocks, (I) and (J) of R124 by the Ivy Bridge
+  are faster than by v1 (they run a fiftieth and an eighth of its
+  instructions), and SHA-1 is within twice v1's.
+- **What is changed from before**: the translator reads the opcodes behind
+  0F 38h and 0F 3Ah without VEX (not under `--cpu=v1`), for PSHUFB and PALIGNR,
+  which it had behind VEX, and for what is new in both forms: AESENC,
+  AESENCLAST, AESDEC, AESDECLAST and PCLMULQDQ. The four of AES are the host's
+  own AES instructions (a round of x86's is the host's with a key of nothing,
+  then the columns mixed, then the key: the two CPUs put the key at different
+  ends of a round); PCLMULQDQ is the host's polynomial multiplication, with a
+  half moved first where the constant asks for unlike halves. Only where the
+  host has them (Arm's AES and PMULL, asked of the host as r64m starts): else
+  they stay the interpreter's. And SHLD of a register by a constant, as SHRD.
+- **How it is held**: as R123: the vectors' programs of these rows by
+  `--jit-check --jit-now`, kept as a trial; the container suites by the three
+  ways; wrong translations made on purpose.
+- **Next move for each result**: as hypothesised → (I) or (J) becomes a work of
+  `bench`, and R126 is (K). Not faster than v1 → `--jit-why` again. A case
+  differs under the check → that row put right, and said.
+- **Cut-off**: today.
