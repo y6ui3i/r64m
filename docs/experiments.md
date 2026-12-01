@@ -10046,3 +10046,140 @@ VEX, by the look of OpenSSL's choices), SHA-512's rows, MOVNTDQ; and the 1.4
 times. Graviton, QEMU 9.2.2 and box64 are measured when more of R104 to R119 is
 in blocks, not before (the owner, 2026-12-01: to measure now would not be
 fair to r64m), and the README's table with them.
+
+## R124: what other work the raised CPU slows (2026-12-01)
+
+R122 found one work by looking at seven; R123 put its rows into blocks. The same
+look at what R122 did not try, before choosing what to translate next.
+
+- **Candidates**, in the Python image as before, each by the Ivy Bridge and by
+  `--cpu=v1` with the guest's own clock around the work, and `--jit-why` by the
+  Ivy Bridge: (H) the other digests of `hashlib` over 64 MB: SHA-512, SHA-1,
+  MD5, SHA3-256, BLAKE2b; (I) AES-256 in counter mode over 64 MB by `openssl
+  enc`; (J) TLS in one process (Python's `ssl` over two `MemoryBIO`s, a
+  certificate of an elliptic curve made before the clock starts): 20
+  handshakes, then 32 MB sent through; (K) the functions of `math` (sin, exp,
+  log, pow, sqrt) a million times each, which glibc chooses by CPUID as well.
+- **Hypothesis**: all four are slower by the Ivy Bridge than by v1, by more than
+  twice: (H) SHA-512 and SHA-1 have AVX rounds of their own, with rows R123 did
+  not put in (the shifts and PSHUFD may be all they need, in which case they
+  are not slower: that is the other outcome); (I) and (J) take AES-NI and the
+  carry-less multiplication, of which nothing is in blocks; (K) glibc's AVX
+  builds of its functions are scalar arithmetic behind VEX, of which nothing is
+  in blocks.
+- **What is changed from before**: nothing in r64m.
+- **Next move for each result**: the slower ones, in the order of what they
+  cost → their rows by `--jit-why` are the next cards, one kind of row each
+  (the scalar floats behind VEX; AES and PCLMULQDQ; what the digests leave),
+  and the largest becomes a work of `bench`. One that is not slower → said, and
+  left. None slower → the next card is the 1.4 times of `sha256`.
+- **Cut-off**: today.
+
+**Result (2026-12-01): four of the eight are slower by the Ivy Bridge, by 13 to 75 times; three are the same, and SHA-512 is faster than by v1.**
+
+Once each on the Mac, seconds by the guest's clock around the work:
+
+| | work | native | Ivy Bridge | `--cpu=v1` | Ivy / v1 | outside blocks, Ivy |
+|---|---|---|---|---|---|---|
+| H | SHA-512 of 64 MB | 0.056 | 0.166 | 0.212 | 0.78 | 6 million of 1,651 |
+| H | SHA-1 | 0.029 | 9.33 | 0.125 | 75 | 90 million of 1,093 |
+| H | MD5 | 0.098 | 0.103 | 0.099 | 1.0 | |
+| H | SHA3-256 | 0.110 | 1.28 | 1.29 | 1.0 | |
+| H | BLAKE2b | 0.069 | 0.088 | 0.088 | 1.0 | |
+| I | AES-256 in counter mode, 64 MB | 0.040 | 25.8 | 0.796 | 32 | 94 million of 176 |
+| J | TLS: 20 handshakes, 32 MB through | 0.034 | 29.2 | 1.23 | 24 | 375 million of 1,346 |
+| K | `math`'s functions, a million each | 0.157 | 9.49 | 0.708 | 13 | 143 million of 3,387 |
+
+- The hypothesis held for SHA-1, (I), (J), (K), and its other outcome for
+  SHA-512, whose AVX rounds are of R123's rows alone: 1,651 million
+  instructions where v1's plain rounds are 1,965 million.
+- What the interpreter ran, by `--jit-why` (those above 0.3 million):
+  - SHA-1: SHLD by a constant, 83.9 million. (And MOVNTDQ, 4.2 million, as in
+    `sha256`.) Nothing behind VEX is left.
+  - (I): AESENC 54.5 million, AESENCLAST 4.2 million, in their legacy forms.
+  - (J): AESENC 54.7 million, PCLMULQDQ 12.6 million, PSHUFB 5.3 million,
+    AESENCLAST 4.2 million, all in their legacy forms (TLS 1.3 with AES-256 in
+    Galois's counter mode).
+  - (K): the scalar arithmetic of doubles behind VEX: MULSD 35.8 million, ADDSD
+    28.6, SUBSD 19.7, MOVSD's load 19.5 and store 2.0, MOVAPD 15.9, MOVQ and
+    MOVD out of a register 5.9 and into one 2.0, ANDPD 1.9, COMISD 1.4, XORPD
+    1.2, STMXCSR 1.0, CVTSI2SD 1.0, ORPD and ANDNPD 0.9 each, CMPSD 0.5.
+- What there is to gain is more than v1's time for (I) and (J): by v1 OpenSSL
+  runs 8,936 and 10,726 million instructions (AES by tables), by the Ivy Bridge
+  176 and 1,346 million.
+- Not this card's, seen again: SHA3-256 is 12 times native by both CPUs.
+
+**Next**, in the order of what they cost: R125, the instructions of (I), (J) and
+SHA-1 (AES's four, PCLMULQDQ, PSHUFB's legacy form, SHLD); then the scalar
+floats behind VEX for (K).
+
+## R125: AES, the carry-less multiplication, PSHUFB's legacy form and SHLD into blocks (2026-12-01)
+
+- **Hypothesis**: with them in blocks, (I) and (J) of R124 by the Ivy Bridge
+  are faster than by v1 (they run a fiftieth and an eighth of its
+  instructions), and SHA-1 is within twice v1's.
+- **What is changed from before**: the translator reads the opcodes behind
+  0F 38h and 0F 3Ah without VEX (not under `--cpu=v1`), for PSHUFB and PALIGNR,
+  which it had behind VEX, and for what is new in both forms: AESENC,
+  AESENCLAST, AESDEC, AESDECLAST and PCLMULQDQ. The four of AES are the host's
+  own AES instructions (a round of x86's is the host's with a key of nothing,
+  then the columns mixed, then the key: the two CPUs put the key at different
+  ends of a round); PCLMULQDQ is the host's polynomial multiplication, with a
+  half moved first where the constant asks for unlike halves. Only where the
+  host has them (Arm's AES and PMULL, asked of the host as r64m starts): else
+  they stay the interpreter's. And SHLD of a register by a constant, as SHRD.
+- **How it is held**: as R123: the vectors' programs of these rows by
+  `--jit-check --jit-now`, kept as a trial; the container suites by the three
+  ways; wrong translations made on purpose.
+- **Next move for each result**: as hypothesised → (I) or (J) becomes a work of
+  `bench`, and R126 is (K). Not faster than v1 → `--jit-why` again. A case
+  differs under the check → that row put right, and said.
+- **Cut-off**: today.
+
+**Result (2026-12-01): all three are faster by the Ivy Bridge than by v1 now: AES 5.5 times, TLS 3.8 times, SHA-1 1.4 times.**
+
+R124's works again on the Mac, three runs each by each CPU, the middle one
+(seconds, the guest's clock around the work):
+
+| work | Ivy Bridge before (R124) | Ivy Bridge now | `--cpu=v1` | v1 / Ivy |
+|---|---|---|---|---|
+| SHA-1 of 64 MB | 9.33 | 0.084 | 0.120 | 1.4 |
+| AES-256 in counter mode, 64 MB | 25.8 | 0.143 | 0.788 | 5.5 |
+| TLS: 20 handshakes, 32 MB through | 29.2 | 0.267 | 1.015 | 3.8 |
+
+As a work of `bench` (`aes`: the same by `openssl enc` from a pipe, 5 rounds,
+medians): 0.107 s by the Ivy Bridge, 0.806 s by v1. Native was 0.040 s in R124
+and was not taken again; QEMU was not asked.
+
+- The hypothesis holds, and SHA-1 more than it said.
+- What `--jit-why` has left above 0.2 million: MOVNTDQ in SHA-1 (4.2 million,
+  the filling of the 64 MB), and a conditional jump (`74`, 0.5 million) in the
+  other two. The instructions outside blocks are more than that (34 million of
+  176 in AES, 297 million of 1,346 in TLS) and are not in that list: not looked
+  into (repeated moves are counted by their repetitions and are not the
+  interpreter's one by one: the likely part, since CPUID says the fast REP
+  MOVSB; said, not shown).
+- Held: the five new cases in the vectors' trial (42 now), which also fails if
+  the row's legacy form is left to the interpreter; every program of the
+  vectors by `--jit-check --jit-now` (380); a unit test of eleven instructions
+  in one block (the four of AES, PSHUFB, PCLMULQDQ by each of its four
+  constants, and two behind VEX, memory at no multiple of 16 there), and SHLD
+  in SHRD's test under every condition; **`cargo xtask container`: 405 pass, 0
+  fail, by the three ways, at the first run.**
+- Results against something that is not r64m: SHA-1's digest and the
+  ciphertext's SHA-256 for 1 MB in counter mode are what the arm64 image's own
+  OpenSSL gives; AES in CBC encrypted and decrypted again under `--jit-check`
+  is the plaintext (AESDEC and AESDECLAST are in that).
+- Wrong translations made on purpose, nine: no mixing of the columns; a last
+  round that mixes; decryption for encryption; the first source for the key;
+  PCLMULQDQ with the upper halves for the lower, with bit 1 of the constant for
+  bit 4, and each of the two unlike-halves forms without its move; SHLD by the
+  count and not by what is left of the width. All stopped: eight by
+  `--jit-check` in the row's own case, SHLD by its unit test. (A tenth did not
+  compile, and what was first read as its result was the binary before it:
+  seen by the error above the line, and done again as two that do.)
+- Where the host has not Arm's AES and PMULL, AES's four and PCLMULQDQ stay
+  the interpreter's, and the trial does not ask that they be in blocks. No such
+  host was at hand: that path is by reading the code, not by running it.
+
+**Next**: R126, the scalar floats behind VEX ((K) of R124: 9.5 s for 0.71 s).

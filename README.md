@@ -46,9 +46,10 @@ not again since. The instructions added for that (SSE3 to AVX) are run by the
 interpreter and not yet translated, so a program that chooses them by CPUID is slower
 now, and where they are in a loop far slower: SHA-256 by OpenSSL took 51 s where it
 had taken 0.35 s, and QEMU 1.1 s (R122, on a Mac), until its twelve instructions
-were put into blocks (R123: 0.42 s). Other work of the kind (AES, SHA-512, floats
-by AVX) has not been, and the rows above over TLS are likely worse than the table
-says: not measured. Until those
+were put into blocks (R123: 0.42 s). AES, the carry-less multiplication and SHA-1's
+rows followed (R125: AES and TLS are faster now than they were before CPUID was
+raised). Floats by AVX have not been yet (glibc's `sin`, `exp` and their kin are 13
+times slower: R124), and the rows above over TLS were not measured again. Until those
 instructions are in blocks, `--cpu=v1` (or `R64M_CPU=v1`) gives the CPU the table was
 measured with. Compilation and Python's start are unchanged (R121).
 

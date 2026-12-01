@@ -569,6 +569,27 @@ pub fn umov_b(rd: u8, rn: u8, i: u32) -> u32 {
 
 /// Sixteen bytes from byte `from` of `rn` followed by `rm`: a move of the whole
 /// register by bytes, with what comes in from the other.
+/// Arm's AES: a round's key, rows and bytes for encryption (E) and decryption (D),
+/// on the register written with `rn` as the key; and the columns mixed (Mc, Imc),
+/// of `rn` into `rd`.
+#[derive(Clone, Copy)]
+pub enum Aes {
+    E = 0x4e28_4800,
+    D = 0x4e28_5800,
+    Mc = 0x4e28_6800,
+    Imc = 0x4e28_7800,
+}
+
+pub fn aes(op: Aes, rd: u8, rn: u8) -> u32 {
+    op as u32 | r(rn) << 5 | r(rd)
+}
+
+/// The product as polynomials of the lower 64 bits of two vector registers (PMULL),
+/// or of their upper 64 (PMULL2): 128 bits.
+pub fn pmull(upper: bool, rd: u8, rn: u8, rm: u8) -> u32 {
+    0x0ee0_e000 | (upper as u32) << 30 | r(rm) << 16 | r(rn) << 5 | r(rd)
+}
+
 /// Every byte of a vector register made the constant (MOVI).
 pub fn movi_16b(rd: u8, byte: u8) -> u32 {
     0x4f00_e400 | (byte as u32 >> 5) << 16 | (byte as u32 & 31) << 5 | r(rd)

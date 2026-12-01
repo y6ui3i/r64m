@@ -51,6 +51,7 @@ cargo xtask bench --cache --cold 5 --against ./r64m start   # A/A: the same r64m
 | `build` | NetHack 3.6.7 built by `make all` with one job | `r64m-bench:amd64` | 3 |
 | `start` | `python3 -c pass` | Python 3.13 by its digest | 10 |
 | `sha256` | SHA-256 of 64 MB by Python's `hashlib` (OpenSSL's, chosen by CPUID) | Python 3.13 by its digest | 3 |
+| `aes` | AES-256 in counter mode over 64 MB by `openssl enc` (AES-NI where CPUID says it) | Python 3.13 by its digest | 5 |
 
 How it is timed. Each work runs in its x86-64 image, started by `docker run`; inside
 the container a program of the host's (xtask itself, built for arm64 Linux) starts

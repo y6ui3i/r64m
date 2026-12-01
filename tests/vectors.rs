@@ -140,16 +140,20 @@ fn main() {
         }
         Ok(())
     }));
-    // The rows that are in blocks behind VEX (R123): each one's program by blocks made
-    // at once, every block checked against the interpreter, which the traces hold
-    // to the real machine.
+    // The rows that are in blocks behind VEX (R123, R125): each one's program by blocks
+    // made at once, every block checked against the interpreter, which the traces
+    // hold to the real machine. (AES's and PCLMULQDQ are in blocks only where the
+    // host has Arm's own: elsewhere this holds nothing of them, and the check that
+    // none was left to the interpreter is not made.)
     trials.push(Trial::test("the rows translated behind VEX, by blocks checked against the interpreter", || {
-        const CASES: [&str; 37] = [
+        const CASES: [&str; 42] = [
             "v_0f_1_6f", "v_0f_2_6f", "v_0f_1_7f", "v_0f_2_7f", "v_0f_1_db", "v_0f_1_df", "v_0f_1_eb", "v_0f_1_ef",
             "v_0f_1_60", "v_0f_1_61", "v_0f_1_62", "v_0f_1_64", "v_0f_1_65", "v_0f_1_66", "v_0f_1_68", "v_0f_1_69", "v_0f_1_6a",
             "v_0f_1_6c", "v_0f_1_6d", "v_0f_1_70", "v_0f_1_71", "v_0f_1_72", "v_0f_1_73", "v_0f_1_74", "v_0f_1_75", "v_0f_1_76",
             "v_0f_1_d4", "v_0f_1_da", "v_0f_1_de", "v_0f_1_f4", "v_0f_1_f8", "v_0f_1_fb", "v_0f_1_fc", "v_0f_1_fe",
             "v_0f38_1_00", "v_0f3a_1_0f", "v_0f_1_fd",
+            // AES's four and PCLMULQDQ (R125).
+            "v_0f38_1_dc", "v_0f38_1_dd", "v_0f38_1_de", "v_0f38_1_df", "v_0f3a_1_44",
         ];
         let rows = rows_again();
         for name in CASES {
@@ -165,8 +169,14 @@ fn main() {
             // `c4`, the map, the prefix with no 10h for 256 bits).
             // (But the stores' own case, which stores beside its own code: the
             // interpreter's, as the legacy stores there are.)
-            if name.ends_with("_7f") {
+            let hosts = name.contains("_d") && name.starts_with("v_0f38") || name == "v_0f3a_1_44";
+            if name.ends_with("_7f") || hosts && !cfg!(target_arch = "aarch64") {
                 continue;
+            }
+            // Nor one of these rows behind 0F 38h or 0F 3Ah in its legacy form.
+            let legacy = name.strip_prefix("v_0f38_1_").map(|op| format!("66 0f 38 {op}")).or_else(|| name.strip_prefix("v_0f3a_1_").map(|op| format!("66 0f 3a {op}")));
+            if let Some(left) = legacy.and_then(|key| said.lines().find(|l| l.contains("why: ") && !l.contains("where no") && l.trim_end().ends_with(&key))) {
+                return Err(format!("{name}: left to the interpreter: {left}").into());
             }
             if let Some(left) = said.lines().find(|l| l.contains("why: ") && !l.contains("where no") && l.split_whitespace().nth(3) == Some("c4") && l.split_whitespace().nth(5).is_some_and(|p| p.starts_with('0'))) {
                 return Err(format!("{name}: left to the interpreter: {left}").into());

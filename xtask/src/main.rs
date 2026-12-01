@@ -457,7 +457,7 @@ struct Work {
     command: &'static [&'static str],
 }
 
-const WORKS: [Work; 5] = [
+const WORKS: [Work; 6] = [
     // One compilation alone: GCC's cc1 -O2 on a file of NetHack's (R070).
     Work { name: "compile", image: BENCH_IMAGE, rounds: 8, command: &["/usr/libexec/gcc/x86_64-alpine-linux-musl/14.2.0/cc1", "-quiet", "-O2", "-std=gnu17", "-w", "/bench/apply.i", "-o", "/tmp/out.s"] },
     // A small program compiled and linked: many short processes (the driver, cc1, as, ld).
@@ -469,6 +469,9 @@ const WORKS: [Work; 5] = [
     // SHA-256 of 64 MB by OpenSSL, which chooses its rounds by CPUID: the one work the
     // CPU r64m says it is changes (R122).
     Work { name: "sha256", image: PYTHON, rounds: 3, command: &["/usr/local/bin/python3", "-c", "import hashlib; hashlib.sha256(b'x' * (64 << 20)).hexdigest()"] },
+    // AES-256 in counter mode over 64 MB by OpenSSL, which takes the CPU's AES
+    // instructions where CPUID says them (R125).
+    Work { name: "aes", image: PYTHON, rounds: 5, command: &["/bin/sh", "-c", "head -c 67108864 /dev/zero | openssl enc -aes-256-ctr -K 0000000000000000000000000000000000000000000000000000000000000000 -iv 00000000000000000000000000000000 > /dev/null"] },
 ];
 
 /// The load the kernel says, the mean of the last minute: a measure taken while

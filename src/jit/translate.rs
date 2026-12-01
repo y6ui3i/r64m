@@ -19,7 +19,7 @@
 //!   adds the block's to it, so that a block may go on to the next without Rust
 //!   between (R009).
 
-use super::a64::{self, Cond, Fp, FpSize, Lane, Logic, Mem as Op, Shift, Size, V3, VLogic, VShift};
+use super::a64::{self, Aes, Cond, Fp, FpSize, Lane, Logic, Mem as Op, Shift, Size, V3, VLogic, VShift};
 use super::{BASE, CPU, HOST, KEPT_D8, LEFT_AT_END, LEFT_FOR_THE_INTERPRETER, RAN, REASON, TABLE, TABLE_BITS, XMM_LOADED};
 use crate::cpu::{Cpu, REC_ADC, REC_ADD, REC_ADD_BY_RESULT, REC_BSF, REC_BSR, REC_CARRY_GIVEN, REC_FLOAT, REC_IMUL, REC_KEEP, REC_LOGIC, REC_MUL, REC_SBB, REC_SHIFT, REC_SUB, REC_SUB_BY_RESULT};
 use crate::mem::Mem;
@@ -46,6 +46,22 @@ const RSP: u8 = 4;
 // Scratch among the vector registers (ADR 0015).
 const V0: u8 = 16;
 const V1: u8 = 17;
+const V2: u8 = 18;
+
+/// Whether the host has Arm's AES instructions and its polynomial multiplication
+/// (one feature to Rust): asked once. Without them AES's four and PCLMULQDQ stay
+/// the interpreter's (R125).
+fn host_aes() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| std::arch::is_aarch64_feature_detected!("aes"))
+}
+
+/// The opcodes behind 0F 38h (200h added) and 0F 3Ah (300h) that are translated, in
+/// their legacy forms and behind VEX (R123, R125): PSHUFB, PALIGNR, AESENC,
+/// AESENCLAST, AESDEC, AESDECLAST, PCLMULQDQ.
+fn is_three(op: u16) -> bool {
+    matches!(op, 0x200 | 0x30f) || matches!(op, 0x2dc..=0x2df | 0x344) && host_aes()
+}
 
 /// A block as translated: its code, and for the instruction at each place in it where
 /// its code begins (in instructions of the host's) and its address in the guest.
@@ -195,7 +211,7 @@ struct Ins {
 /// Is this opcode one that is translated behind VEX (R123)? Those of whole numbers
 /// whose legacy forms are, and PSHUFB (200h) and PALIGNR (30Fh).
 fn is_vex(op: u16) -> bool {
-    matches!(op, 0x16f | 0x17f | 0x1db | 0x1df | 0x1eb | 0x1ef | 0x200 | 0x30f) || is_packed(op) && op != 0x1c6
+    matches!(op, 0x16f | 0x17f | 0x1db | 0x1df | 0x1eb | 0x1ef) || is_three(op) || is_packed(op) && op != 0x1c6
 }
 
 /// Is this opcode an SSE instruction that is translated (ADR 0015)?
@@ -316,7 +332,19 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             rex = b;
             b = next(1)? as u8;
         }
-        if b == 0x0f { 0x100 | next(1)? as u16 } else { b as u16 }
+        match (b, if b == 0x0f { next(1)? as u16 } else { 0 }) {
+            // The opcodes behind 0F 38h and 0F 3Ah (R125): none of them under
+            // `--cpu=v1`, and only those that are translated.
+            (0x0f, map @ (0x38 | 0x3a)) => {
+                let op = (if map == 0x38 { 0x200 } else { 0x300 }) | next(1)? as u16;
+                if crate::cpu::v1() || !is_three(op) {
+                    return None;
+                }
+                op
+            }
+            (0x0f, second) => 0x100 | second,
+            _ => b as u16,
+        }
     };
     // The opcodes that are their neighbour with 8-bit operands.
     let byte = matches!(op, 0x00..=0x3f | 0x80 | 0x84 | 0x88 | 0x8a | 0xa4 | 0xa8 | 0xaa | 0xc0 | 0xc6 | 0xd0 | 0xf6) && op & 1 == 0;
@@ -325,7 +353,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
     }
     // An SSE opcode's prefix says which instruction it is, not how wide: `size` is
     // that of its general register or integer in memory, if it has one.
-    let sse = vex.is_some() || is_sse(op);
+    let sse = vex.is_some() || is_sse(op) || op >= 0x200;
     let pre = match (p66, f3, f2) {
         _ if vex.is_some() => vex.map_or(0, |(_, pp)| pp),
         (false, false, false) => 0,
@@ -352,10 +380,10 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
     };
     let (modrm, mut imm) = match op {
         // The shuffles and the shifts by a constant have a byte after the operand.
-        0x170..=0x173 | 0x1c6 | 0x30f => (true, 1),
+        0x170..=0x173 | 0x1c6 | 0x30f | 0x344 => (true, 1),
         _ if sse => (true, 0),
-        // SHRD by a constant (R123).
-        0x1ac => (true, 1),
+        // SHLD and SHRD by a constant (R123, R125).
+        0x1a4 | 0x1ac => (true, 1),
         0x01 | 0x03 | 0x09 | 0x0b | 0x21 | 0x23 | 0x29 | 0x2b | 0x31 | 0x33 | 0x39 | 0x3b => (true, 0),
         0x11 | 0x13 | 0x19 | 0x1b => (true, 0),
         0x1c8..=0x1cf => (false, 0),
@@ -463,6 +491,10 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             let pre_ok = if matches!(op, 0x16f | 0x17f) { pre == 1 || pre == 2 } else { pre == 1 };
             return (pre_ok && shift_ok && (named || ins.v == 0)).then_some(ins);
         }
+        // Those behind 0F 38h and 0F 3Ah are of XMM registers with 66h.
+        if op >= 0x200 {
+            return (pre == 1).then_some(ins);
+        }
         return (sse_with(op, pre) && shift_ok).then_some(ins);
     }
     if f2 {
@@ -522,9 +554,9 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             // The shifts and rotations of a register, not through the carry; of 8 and
             // 16 bits the shifts by a constant only.
             0xc1 | 0xd1 | 0xd3 => !register || matches!(field, 2 | 3) || small && (op == 0xd3 || field < 2),
-            // SHRD of a register, at 32 and 64 bits, by a constant that is not
-            // nothing.
-            0x1ac => !register || small || ins.imm as u32 & (size - 1) == 0,
+            // SHLD and SHRD of a register, at 32 and 64 bits, by a constant that is
+            // not nothing.
+            0x1a4 | 0x1ac => !register || small || ins.imm as u32 & (size - 1) == 0,
             _ => false,
         };
     if refused { None } else { Some(ins) }
@@ -563,7 +595,7 @@ fn flags_of(ins: &Ins) -> Flags {
         // A shift by a constant that is not zero; by CL it may be by nothing.
         0xc1 if field >= 4 && ins.imm as u32 & (if ins.size == 64 { 63 } else { 31 }) != 0 => Flags::All,
         0xd1 if field >= 4 => Flags::All,
-        // (SHRD writes all six, but is not said to here: one in a block writes no
+        // (SHLD and SHRD write all six, but are not said to here: one in a block writes no
         // record of them, being there only where they are dead, and one that is
         // not there is not in the block for an instruction before it to count on.
         // It is as the rotations are: R123.)
@@ -736,7 +768,7 @@ impl Scan<'_, '_> {
                     // to be answered by the host's flags, though in the block it
                     // is. (Found by uvicorn's start: a comparison, a long REP MOVSB,
                     // and the jump on the comparison.)
-                    if matches!(ins.op, 0xc1 | 0xd1 | 0xd3 | 0x1ac | 0xf7 | 0x1a3 | 0x1ab | 0x1b3 | 0x1bb | 0x1ba | 0xa5 | 0xab) || sse_spends_flags(ins.op) {
+                    if matches!(ins.op, 0xc1 | 0xd1 | 0xd3 | 0x1a4 | 0x1ac | 0xf7 | 0x1a3 | 0x1ab | 0x1b3 | 0x1bb | 0x1ba | 0xa5 | 0xab) || sse_spends_flags(ins.op) {
                         host = None;
                     }
                     // And so may any instruction that reads or writes memory: a store
@@ -1729,6 +1761,43 @@ impl Emit<'_> {
                     _ => self.put(a64::vlogic(VLogic::Eor, reg, reg, reg)),
                 }
             }
+            // AES's four (R125). A round of x86's is the rows moved, the bytes
+            // changed, the columns mixed, then the key; the host's instruction is
+            // a key first, then the rows and the bytes. So: the host's with a key
+            // of nothing, its mixing of the columns (not in a last round), and
+            // the key by an exclusive or. Worked in a register of its own: the
+            // operand may be the register written.
+            0x2dc..=0x2df => {
+                let b = self.fsrc(ins.rm, FpSize::Q);
+                let decrypt = ins.op >= 0x2de;
+                let last = ins.op & 1 == 1;
+                self.put(a64::vlogic(VLogic::Eor, V2, V2, V2));
+                self.put(a64::vlogic(VLogic::Orr, V0, v, v));
+                self.put(a64::aes(if decrypt { Aes::D } else { Aes::E }, V0, V2));
+                if !last {
+                    self.put(a64::aes(if decrypt { Aes::Imc } else { Aes::Mc }, V0, V0));
+                }
+                self.put(a64::vlogic(VLogic::Eor, reg, V0, b));
+            }
+            // PCLMULQDQ (R125): the product, as polynomials, of one half of the
+            // first source (the constant's bit 0 says which) and one of the
+            // operand (bit 4). The host multiplies the lower halves or the upper;
+            // for unlike halves one is moved down first.
+            0x344 => {
+                let b = self.fsrc(ins.rm, FpSize::Q);
+                match (ins.imm & 1 != 0, ins.imm & 0x10 != 0) {
+                    (false, false) => self.put(a64::pmull(false, reg, v, b)),
+                    (true, true) => self.put(a64::pmull(true, reg, v, b)),
+                    (true, false) => {
+                        self.put(a64::ext(V0, v, v, 8));
+                        self.put(a64::pmull(false, reg, V0, b));
+                    }
+                    (false, true) => {
+                        self.put(a64::ext(V0, b, b, 8));
+                        self.put(a64::pmull(false, reg, v, V0));
+                    }
+                }
+            }
             _ => unreachable!("an SSE opcode that is read and not translated"),
         }
         // Behind VEX the upper half of the register written is zero after (R123):
@@ -2663,17 +2732,20 @@ pub fn translate_as(m: &Mem, rip: u64, exact: bool, ordered: bool) -> Option<Bui
             // SHRD by a constant (R123): the register above the one written, as 64 or
             // 128 bits, moved right; the lowest 32 or 64 are the result. Where its
             // flags are read by nothing, as the rotations.
-            0x1ac => {
+            // And SHLD (R125): the one written above the register, moved right by
+            // what is left of the width.
+            0x1a4 | 0x1ac => {
                 let Rm::Reg(d) = ins.rm else { unreachable!() };
+                let by = ins.imm as u32 & (bits - 1);
                 if !e.dead(next, None, room) {
                     not_here = true;
                 } else {
-                    e.put(a64::extr(wide, d, reg, d, ins.imm as u32 & (bits - 1)));
+                    e.put(if ins.op == 0x1ac { a64::extr(wide, d, reg, d, by) } else { a64::extr(wide, d, d, reg, bits - by) });
                     // The host's flags are what they were, which is x86's no more.
                     e.flags = None;
                 }
             }
-            op if is_sse(op) || ins.vex => {
+            op if is_sse(op) || ins.vex || op >= 0x200 => {
                 sse = true;
                 e.sse(&ins, at, starts.len() - 1);
             }
