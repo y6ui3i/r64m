@@ -10046,3 +10046,31 @@ VEX, by the look of OpenSSL's choices), SHA-512's rows, MOVNTDQ; and the 1.4
 times. Graviton, QEMU 9.2.2 and box64 are measured when more of R104 to R119 is
 in blocks, not before (the owner, 2026-12-01: to measure now would not be
 fair to r64m), and the README's table with them.
+
+## R124: what other work the raised CPU slows (2026-12-01)
+
+R122 found one work by looking at seven; R123 put its rows into blocks. The same
+look at what R122 did not try, before choosing what to translate next.
+
+- **Candidates**, in the Python image as before, each by the Ivy Bridge and by
+  `--cpu=v1` with the guest's own clock around the work, and `--jit-why` by the
+  Ivy Bridge: (H) the other digests of `hashlib` over 64 MB: SHA-512, SHA-1,
+  MD5, SHA3-256, BLAKE2b; (I) AES-256 in counter mode over 64 MB by `openssl
+  enc`; (J) TLS in one process (Python's `ssl` over two `MemoryBIO`s, a
+  certificate of an elliptic curve made before the clock starts): 20
+  handshakes, then 32 MB sent through; (K) the functions of `math` (sin, exp,
+  log, pow, sqrt) a million times each, which glibc chooses by CPUID as well.
+- **Hypothesis**: all four are slower by the Ivy Bridge than by v1, by more than
+  twice: (H) SHA-512 and SHA-1 have AVX rounds of their own, with rows R123 did
+  not put in (the shifts and PSHUFD may be all they need, in which case they
+  are not slower: that is the other outcome); (I) and (J) take AES-NI and the
+  carry-less multiplication, of which nothing is in blocks; (K) glibc's AVX
+  builds of its functions are scalar arithmetic behind VEX, of which nothing is
+  in blocks.
+- **What is changed from before**: nothing in r64m.
+- **Next move for each result**: the slower ones, in the order of what they
+  cost → their rows by `--jit-why` are the next cards, one kind of row each
+  (the scalar floats behind VEX; AES and PCLMULQDQ; what the digests leave),
+  and the largest becomes a work of `bench`. One that is not slower → said, and
+  left. None slower → the next card is the 1.4 times of `sha256`.
+- **Cut-off**: today.
