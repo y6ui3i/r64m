@@ -276,6 +276,11 @@ fn suite(stage: &Path, image: &str, filter: &str, ways: &str) -> (bool, String) 
     let mut c = Command::new("docker");
     c.args(["run", "--rm", "--platform", "linux/amd64", "-e", "R64M_BIN=/r/r64m", "-e"]);
     c.arg(format!("R64M_WAYS={ways}"));
+    // How long a case may take, where the one who runs the suites says another
+    // limit than the test's own (`R64M_CASE_SECONDS`, as the test reads it).
+    if let Ok(seconds) = std::env::var("R64M_CASE_SECONDS") {
+        c.args(["-e", &format!("R64M_CASE_SECONDS={seconds}")]);
+    }
     c.arg("-v").arg(format!("{}:/r:ro", stage.display()));
     c.args(["--entrypoint", "/r/container", image, filter]);
     let said = format!("xtask: {c:?}\n");

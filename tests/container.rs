@@ -5,7 +5,9 @@
 //! standard output and the exit code that an x86-64 Linux gave. A command after
 //! "$ " is a program and its arguments; one after "$$ " is given whole to the shell; one
 //! after "$c " names a C program of `tests/c`, which is compiled by the image's GCC
-//! and run (ADR 0023). A case is run three
+//! and run (ADR 0023). A line "! waits WAY: WHY" after a case's command says that
+//! the case is known not to pass by that way yet (or by any: `all`) and what it
+//! waits for: it is shown as ignored, with the reason in its name, and not run. A case is run three
 //! ways (the interpreter, the JIT, the JIT with every block checked) and must give
 //! that output and that code each time.
 //!
@@ -43,6 +45,9 @@ const C_DIR: &str = "/tmp/r64m-c";
 struct Case {
     /// A file to be there before the command runs: its name and its text.
     file: Option<(String, &'static str)>,
+    /// The ways it is known not to pass by yet (`all` for every way), each with
+    /// what it waits for.
+    waits: Vec<(String, String)>,
     command: Vec<String>,
     output: Vec<u8>,
     code: i32,
@@ -57,17 +62,20 @@ fn cases(text: &str) -> Vec<Case> {
     for line in text.lines() {
         if let Some(script) = line.strip_prefix("$$ ") {
             assert!(now.is_none(), "a case without its end before: {line}");
-            now = Some(Case { file: None, command: vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()], output: Vec::new(), code: 0 });
+            now = Some(Case { file: None, waits: Vec::new(), command: vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()], output: Vec::new(), code: 0 });
         } else if let Some(name) = line.strip_prefix("$c ") {
             assert!(now.is_none(), "a case without its end before: {line}");
             let text = C.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("no C program named {name} in the list")).1;
             // Compiled as the cases on one line are: with the image's GCC, run by
             // r64m as the program is.
             let script = format!("cd {C_DIR} && gcc -O2 -pthread {name}.c -o {name} && ./{name}");
-            now = Some(Case { file: Some((format!("{C_DIR}/{name}.c"), text)), command: vec!["/bin/sh".to_string(), "-c".to_string(), script], output: Vec::new(), code: 0 });
+            now = Some(Case { file: Some((format!("{C_DIR}/{name}.c"), text)), waits: Vec::new(), command: vec!["/bin/sh".to_string(), "-c".to_string(), script], output: Vec::new(), code: 0 });
         } else if let Some(command) = line.strip_prefix("$ ") {
             assert!(now.is_none(), "a case without its end before: {line}");
-            now = Some(Case { file: None, command: command.split(' ').map(String::from).collect(), output: Vec::new(), code: 0 });
+            now = Some(Case { file: None, waits: Vec::new(), command: command.split(' ').map(String::from).collect(), output: Vec::new(), code: 0 });
+        } else if let (Some(waits), Some(case)) = (line.strip_prefix("! waits "), now.as_mut().filter(|c| c.output.is_empty())) {
+            let (way, why) = waits.split_once(": ").expect("`! waits WAY: WHY`");
+            case.waits.push((way.to_string(), why.to_string()));
         } else if let (Some(code), true) = (line.strip_prefix("? "), now.is_some()) {
             let mut case = now.take().unwrap();
             case.code = code.parse().expect("an exit code");
@@ -156,6 +164,11 @@ fn run(case: &Case, way: &[&str]) -> Result<(), Failed> {
             None => std::thread::sleep(std::time::Duration::from_millis(20)),
         }
     };
+    // Whatever the case started that is still there is ended with it: a process
+    // left behind holds the pipes open, and the reading of them below would wait
+    // for it for ever (R130: a child waiting for a parent that had stopped kept the
+    // whole run standing for four hours).
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
     let (stdout, stderr) = (reads_out.join().unwrap_or_default(), reads_err.join().unwrap_or_default());
     if stdout == case.output && status.code() == Some(case.code) {
         return Ok(());
@@ -211,9 +224,13 @@ fn main() {
                     continue;
                 }
                 let said: String = case.command[1..].join("_").chars().take(48).map(|c| if c.is_alphanumeric() || "-.".contains(c) { c } else { '_' }).collect();
-                let name = format!("{file}::{said}::{way}");
+                let waits = case.waits.iter().find(|(w, _)| w == way || w == "all");
+                let name = match waits {
+                    Some((_, why)) => format!("{file}::{said}::{way} (waits for {why})"),
+                    None => format!("{file}::{said}::{way}"),
+                };
                 let case = case.clone();
-                trials.push(Trial::test(name, move || run(&case, options)).with_ignored_flag(!here));
+                trials.push(Trial::test(name, move || run(&case, options)).with_ignored_flag(!here || waits.is_some()));
             }
         }
     }
