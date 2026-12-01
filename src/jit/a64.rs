@@ -513,6 +513,24 @@ pub enum V3 {
     /// The smaller and the larger of each pair, unsigned.
     Umin = 0x6e20_6c00,
     Umax = 0x6e20_6400,
+    /// And signed.
+    Smin = 0x4e20_6c00,
+    Smax = 0x4e20_6400,
+    /// Sums and differences that stop at the largest and the smallest, signed and
+    /// unsigned (R129).
+    Sqadd = 0x4e20_0c00,
+    Uqadd = 0x6e20_0c00,
+    Sqsub = 0x4e20_2c00,
+    Uqsub = 0x6e20_2c00,
+    /// The mean of each pair, unsigned, rounded up.
+    Urhadd = 0x6e20_1400,
+    /// The lower half of each product.
+    Mul = 0x4e20_9c00,
+}
+
+/// The absolute value of each element (ABS).
+pub fn vabs(lane: Lane, rd: u8, rn: u8) -> u32 {
+    0x4e20_b800 | (lane as u32) << 22 | r(rn) << 5 | r(rd)
 }
 
 pub fn vec3(op: V3, lane: Lane, rd: u8, rn: u8, rm: u8) -> u32 {
@@ -870,6 +888,26 @@ mod tests {
             (umov_b(16, 16, 8), 0x0e113e10, "umov w16, v16.b[8]"),
             (arith(false, false, false, 3, 3, 16, 8), 0x0b102063, "add w3, w3, w16, lsl #8"),
             (vec3(V3::Umin, Lane::B, 1, 1, 2), 0x6e226c21, "umin v1.16b, v1.16b, v2.16b"),
+            // R123, R125, R129: each beside what clang makes of its name.
+            (vec3(V3::Sqadd, Lane::B, 1, 2, 3), 0x4e230c41, "sqadd v1.16b, v2.16b, v3.16b"),
+            (vec3(V3::Uqadd, Lane::H, 1, 2, 3), 0x6e630c41, "uqadd v1.8h, v2.8h, v3.8h"),
+            (vec3(V3::Sqsub, Lane::B, 1, 2, 3), 0x4e232c41, "sqsub v1.16b, v2.16b, v3.16b"),
+            (vec3(V3::Uqsub, Lane::H, 1, 2, 3), 0x6e632c41, "uqsub v1.8h, v2.8h, v3.8h"),
+            (vec3(V3::Urhadd, Lane::B, 1, 2, 3), 0x6e231441, "urhadd v1.16b, v2.16b, v3.16b"),
+            (vec3(V3::Smin, Lane::H, 1, 2, 3), 0x4e636c41, "smin v1.8h, v2.8h, v3.8h"),
+            (vec3(V3::Smax, Lane::S, 1, 2, 3), 0x4ea36441, "smax v1.4s, v2.4s, v3.4s"),
+            (vec3(V3::Mul, Lane::H, 1, 2, 3), 0x4e639c41, "mul v1.8h, v2.8h, v3.8h"),
+            (vabs(Lane::S, 1, 2), 0x4ea0b841, "abs v1.4s, v2.4s"),
+            (aes(Aes::E, 16, 18), 0x4e284a50, "aese v16.16b, v18.16b"),
+            (aes(Aes::Mc, 16, 16), 0x4e286a10, "aesmc v16.16b, v16.16b"),
+            (aes(Aes::D, 16, 18), 0x4e285a50, "aesd v16.16b, v18.16b"),
+            (aes(Aes::Imc, 16, 16), 0x4e287a10, "aesimc v16.16b, v16.16b"),
+            (pmull(false, 1, 2, 3), 0x0ee3e041, "pmull v1.1q, v2.1d, v3.1d"),
+            (pmull(true, 1, 2, 3), 0x4ee3e041, "pmull2 v1.1q, v2.2d, v3.2d"),
+            (movi_16b(16, 0x8f), 0x4f04e5f0, "movi v16.16b, #0x8f"),
+            (tbl(1, 2, 16), 0x4e100041, "tbl v1.16b, {v2.16b}, v16.16b"),
+            (extr(false, 1, 2, 3, 7), 0x13831c41, "extr w1, w2, w3, #7"),
+            (extr(true, 1, 2, 3, 9), 0x93c32441, "extr x1, x2, x3, #9"),
             (vec3(V3::Umax, Lane::B, 1, 1, 2), 0x6e226421, "umax v1.16b, v1.16b, v2.16b"),
             (vshift(VShift::Ushr, Lane::D, 1, 1, 32), 0x6f600421, "ushr v1.2d, v1.2d, #32"),
             (vshift(VShift::Ushr, Lane::H, 1, 1, 15), 0x6f110421, "ushr v1.8h, v1.8h, #15"),
@@ -906,7 +944,7 @@ mod tests {
         for (ours, theirs, name) in cases {
             assert_eq!(ours, theirs, "{name}: {ours:08x}, the assembler {theirs:08x}");
         }
-        assert_eq!(cases.len(), 266);
+        assert_eq!(cases.len(), 285);
     }
 
     #[test]

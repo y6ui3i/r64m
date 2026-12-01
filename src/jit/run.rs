@@ -2569,6 +2569,31 @@ mod tests {
     }
 
     #[test]
+    fn the_mechanical_rows_behind_vex_and_the_upper_halves() {
+        // R129. vpmovmskb eax, xmm1 writes no XMM register: no upper half is made
+        // zero (the vectors' case cannot say so: the half it would spoil is zero
+        // there already). Then vpabsd xmm2, xmm3; vpminsd xmm4, xmm5, xmm6;
+        // vunpcklpd xmm7, xmm5, [rsi+1]; syscall: each makes its own zero.
+        let code = [
+            0xc5, 0xf9, 0xd7, 0xc1, 0xc4, 0xe2, 0x79, 0x1e, 0xd3, 0xc4, 0xe2, 0x51, 0x39, 0xe6, 0xc5, 0xd1, 0x14, 0x7e, 0x01, 0x0f, 0x05,
+        ];
+        let data: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(73) ^ 0x3c).collect();
+        let m = guest(&code, &data);
+        assert_eq!(translate(&m, CODE, false).map(|b| b.starts.len()), Some(4));
+        let (c, _) = checked(&code, &data, &|c| {
+            c.reg[RSI] = DATA;
+            for i in 0..16 {
+                c.xmm[2 * i] = 0x8000_0001_ffff_fff0u64.wrapping_mul(i as u64 + 1);
+                c.xmm[2 * i + 1] = 0x7fff_ffff_8000_0000u64.wrapping_add(i as u64 * 0x1111_1111);
+            }
+            c.ymm = [0x1111_2222_3333_4444; 32];
+        });
+        for (i, upper) in c.ymm.chunks(2).enumerate().take(8) {
+            assert_eq!(upper, if matches!(i, 2 | 4 | 7) { [0, 0] } else { [0x1111_2222_3333_4444; 2] }, "the upper half of YMM{i}");
+        }
+    }
+
+    #[test]
     fn a_block_that_runs_sse_marks_it_as_in_use() {
         // movaps xmm0, xmm1; syscall: an instruction of SSE's marks SSE's part of the
         // state as in use, by a block as by the interpreter (R114). And one of
