@@ -146,12 +146,12 @@ fn main() {
     // host has Arm's own: elsewhere this holds nothing of them, and the check that
     // none was left to the interpreter is not made.)
     trials.push(Trial::test("the rows translated behind VEX, by blocks checked against the interpreter", || {
-        const CASES: [&str; 90] = [
+        const CASES: [&str; 93] = [
             "v_0f_1_6f", "v_0f_2_6f", "v_0f_1_db", "v_0f_1_df", "v_0f_1_eb", "v_0f_1_ef",
             "v_0f_1_60", "v_0f_1_61", "v_0f_1_62", "v_0f_1_64", "v_0f_1_65", "v_0f_1_66", "v_0f_1_68", "v_0f_1_69", "v_0f_1_6a",
             "v_0f_1_6c", "v_0f_1_6d", "v_0f_1_70", "v_0f_1_71", "v_0f_1_72", "v_0f_1_73", "v_0f_1_74", "v_0f_1_75", "v_0f_1_76",
             "v_0f_1_d4", "v_0f_1_da", "v_0f_1_de", "v_0f_1_f4", "v_0f_1_f8", "v_0f_1_fb", "v_0f_1_fc", "v_0f_1_fe",
-            "v_0f38_1_00", "v_0f3a_1_0f", "v_0f_1_fd", "v_0f_1_7f", "v_0f_2_7f",
+            "v_0f38_1_00", "v_0f3a_1_0f", "v_0f_1_fd", "v_0f_1_7f", "v_0f_2_7f", "v_0f_1_e7",
             // AES's four and PCLMULQDQ (R125).
             "v_0f38_1_dc", "v_0f38_1_dd", "v_0f38_1_de", "v_0f38_1_df", "v_0f3a_1_44",
             // Of floats (R126). Their programs give them what is not a number, which
@@ -166,10 +166,12 @@ fn main() {
             // The rows that write their operand: in the trial since R128, when the
             // programs' code was put on a page of its own.
             "v_0f_0_11", "v_0f_1_11", "v_0f_2_11", "v_0f_3_11", "v_0f_0_29", "v_0f_1_29", "v_0f_1_7e", "v_0f_1_d6",
+            // And the stores that go round the cache (R127).
+            "v_0f_0_2b", "v_0f_1_2b",
         ];
         let rows = rows_again();
         for (i, name) in CASES.into_iter().enumerate() {
-            let float = i >= 42;
+            let float = i >= 43;
             let row = rows.iter().find(|r| r.case() == name).ok_or(format!("no row for {name}"))?;
             let built = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("checked_{name}"));
             std::fs::write(&built, generator::program(row).ok_or("no program")?).map_err(|e| e.to_string())?;
