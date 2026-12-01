@@ -10183,3 +10183,32 @@ and was not taken again; QEMU was not asked.
   host was at hand: that path is by reading the code, not by running it.
 
 **Next**: R126, the scalar floats behind VEX ((K) of R124: 9.5 s for 0.71 s).
+
+## R126: the scalar floats behind VEX into blocks (2026-12-01)
+
+(K) of R124: `math`'s functions a million times each take 9.5 s by the Ivy Bridge
+and 0.71 s by v1. glibc's builds of them for AVX are the scalar arithmetic of
+doubles behind VEX, and none of it is in blocks.
+
+- **Hypothesis**: with it in blocks (K) by the Ivy Bridge is within 1.2 times
+  v1's: the same arithmetic by the same instructions of the host's, with the
+  two stores that zero an upper half added to each.
+- **What is changed from before**: the translator reads behind VEX (128 bits)
+  the float instructions whose legacy forms it has: the moves (MOVSS, MOVSD,
+  MOVUPS, MOVUPD, MOVAPS, MOVAPD, MOVD and MOVQ both ways), the scalar
+  arithmetic (ADD, SUB, MUL, DIV, SQRT, MIN, MAX), the conversions (CVTSI2SS and
+  SD, CVTTSS2SI and SD, CVTSS2SD and back), UCOMIS and COMIS, and AND, ANDN, OR,
+  XOR of floats. What differs from the legacy forms: where a legacy scalar
+  instruction keeps the rest of the register it writes, one behind VEX takes
+  the rest from its first source; W says 64 bits for the four that have a
+  general register; the upper half is made zero. When a block leaves an
+  instruction to the interpreter (an operand that is not a number, MXCSR not as
+  it begins) is as for the legacy forms.
+- **How it is held**: as R123 and R125. The vectors' programs of these rows
+  feed them what is not a number, which the interpreter runs: so the trial
+  holds them by the check alone, and that they are in blocks is a unit test's.
+- **Next move for each result**: within 1.2 times → the next card is the 1.4
+  times of `sha256`, which is then the largest thing known by which the Ivy
+  Bridge is slower than v1. Slower than that → `--jit-why` again (CMPSD and
+  STMXCSR are known to be left), and the cost of the stores.
+- **Cut-off**: today.
