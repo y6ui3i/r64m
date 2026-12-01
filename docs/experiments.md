@@ -10665,3 +10665,30 @@ written properly.
   All pass → the next kind of what is missing (robust lists, which need r64m
   to do the kernel's part; then the scheduling calls).
 - **Cut-off**: today.
+
+**Result (2026-12-02): the three pass by the three ways in both images. And every suite: 459 of 459.**
+
+- `sysv`, `sysv_sem` and `sysv_msg` are what hal printed, by the interpreter,
+  the JIT and the checked JIT, in the Alpine image and the Debian one. What
+  IPC_STAT says of a set of semaphores (how many, the mode, whose, that no
+  operation had been and then that one had) is hal's: the layout read from the
+  headers is the one. SEM_UNDO is given back when a child ends; one who waits
+  is counted and is woken; a set or a queue removed under one who waits ends
+  its wait with the error hal's has.
+- `tests/c` has nine programs, each run by the three ways in two images: 54
+  cases, all passing.
+- `cargo xtask ci` passes. **`cargo xtask container`: 459 pass, 0 fail** (405
+  that were there and these 54), at one run, with nothing else running;
+  `initdb` among them. One run: R129's failure was one in six, so this says
+  little of it yet, and it is to be watched over the runs to come.
+- Not done: SEM_STAT, SEM_STAT_ANY and IPC_SET of semaphores are written and
+  no test asks them; MSG_STAT, MSG_INFO and MSG_COPY likewise. The line that
+  says how many blocks ran unchecked was not looked for in a suite's words
+  (they are shown only for a case that fails).
+
+**Next**, by the owner's word (2026-12-02): everything found missing is
+written, each kind with tests held to hal: robust lists; the scheduling calls
+and the locking of memory; the calls of files; those of identity, namespaces
+and signals to processes; timers and POSIX message queues. And what is to be
+refused on purpose is said with why, where now it is only not known. Before
+that the ledger is divided, fifty cards to a file (the owner, the same day).
