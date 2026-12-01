@@ -10212,3 +10212,59 @@ doubles behind VEX, and none of it is in blocks.
   Bridge is slower than v1. Slower than that → `--jit-why` again (CMPSD and
   STMXCSR are known to be left), and the cost of the stores.
 - **Cut-off**: today.
+
+**Result (2026-12-01): (K) is 0.78 s where it was 9.5 s, but 1.4 times v1's, not within 1.2: the hypothesis did not hold.**
+
+(K) of R124 three times by each CPU on the Mac, which was in use (seconds): 0.78,
+0.92, 0.67 by the Ivy Bridge; 0.60, 0.57, 0.56 by v1. The middle ones: 0.78 and
+0.57, 1.36 times; the spread by the Ivy Bridge is a third of its middle, so the
+ratio is no better known than "between 1.2 and 1.6". Outside blocks: 3.1 million
+of 3,387 million instructions (143 million before).
+
+- What the interpreter is left with above 0.15 million: STMXCSR behind VEX, a
+  million (glibc reads MXCSR once in each `pow`, by the look of it), and CMPSD
+  behind VEX, half a million. At R122's 60 ns for an instruction left in a loop
+  those two are about 0.09 s of the 0.21 s between the CPUs. The rest was not
+  divided: the stores that zero an upper half are in every instruction behind
+  VEX here, as in `sha256`.
+- The same answer as the host's own: nine of `math`'s functions over 20,000
+  arguments summed, by `--jit-check`, print what Python on the Mac prints, to
+  the last digit.
+- Held: unit tests of sixteen instructions as glibc has them in one block, and
+  of the ten forms that write their operand; the vectors' trial (80 cases
+  now); wrong translations made on purpose, seven, of which five were stopped
+  at once and two were not (the low element lost when it is the register
+  written; MOVQ by D6h making the wrong upper half zero): the unit test was
+  given the two cases it lacked, and stops both now.
+- **A mistake, caught by a unit test that was there before**: the legacy MOVSS
+  and MOVSD between registers by 11h (`movsd xmm2, xmm1` so written) took the
+  rest of the register written from the source, not from itself: the change
+  that gave instructions behind VEX a first source of their own named the wrong
+  register for that one legacy form. `moves_and_logic_of_the_xmm_registers`
+  stopped it at `cargo xtask ci`. Before that, the container suites had passed
+  by the three ways with it in (405 of 405), and so had all 380 of the vectors'
+  programs under the check.
+- **Why the vectors' check did not see it, which is a hole older than this
+  card**: the programs of the rows that write their operand store beside their
+  own code; r64m forgets that page's blocks at the first such store and the
+  rest of the program is the interpreter's. 38 of the 380 programs are so (the
+  stores by 11h, 13h, 17h, 29h, 2Bh, 7Eh, 7Fh, C3h, D6h, E7h, F7h, the
+  extractions to memory, CMPXCHG8B and 16B, FISTTP, XSAVE, and others): run
+  with every block made at once, 2 to 6 of their hundreds of instructions are
+  in blocks. "Every program of the vectors by `--jit-check`", said in R123 and
+  R125, held nothing of those rows in blocks; R123 saw it for MOVDQA's store
+  and took it for that one case. The ten such cases are out of the trial now,
+  with why, and the forms are held by the unit tests. What would close it is
+  the generator putting what a program stores on a page of its own, which
+  means every trace taken again on hal: not done, a card of its own.
+- `cargo xtask ci` passes. `cargo xtask container` after the fix: 404 of 405;
+  the one, Python's test that five timer signals arrive while a loop runs more
+  than a hundred times, by the checked JIT, got its signals and ran the loop
+  fewer times. While it ran, the alpha's executable was being built and tried
+  on the same Mac (my doing). With nothing else running the Python suite alone
+  passed three times of three (84 cases each). Taken as the load and not the
+  change; the whole suite was not run a second time after that.
+
+**Next**: the 1.4 times, which `sha256` and (K) share: what an instruction left
+to the interpreter costs (60 ns, R122) and what the two stores cost, each
+measured by taking it away. And, a card of its own, the hole above.

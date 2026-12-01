@@ -146,17 +146,33 @@ fn main() {
     // host has Arm's own: elsewhere this holds nothing of them, and the check that
     // none was left to the interpreter is not made.)
     trials.push(Trial::test("the rows translated behind VEX, by blocks checked against the interpreter", || {
-        const CASES: [&str; 42] = [
-            "v_0f_1_6f", "v_0f_2_6f", "v_0f_1_7f", "v_0f_2_7f", "v_0f_1_db", "v_0f_1_df", "v_0f_1_eb", "v_0f_1_ef",
+        const CASES: [&str; 80] = [
+            "v_0f_1_6f", "v_0f_2_6f", "v_0f_1_db", "v_0f_1_df", "v_0f_1_eb", "v_0f_1_ef",
             "v_0f_1_60", "v_0f_1_61", "v_0f_1_62", "v_0f_1_64", "v_0f_1_65", "v_0f_1_66", "v_0f_1_68", "v_0f_1_69", "v_0f_1_6a",
             "v_0f_1_6c", "v_0f_1_6d", "v_0f_1_70", "v_0f_1_71", "v_0f_1_72", "v_0f_1_73", "v_0f_1_74", "v_0f_1_75", "v_0f_1_76",
             "v_0f_1_d4", "v_0f_1_da", "v_0f_1_de", "v_0f_1_f4", "v_0f_1_f8", "v_0f_1_fb", "v_0f_1_fc", "v_0f_1_fe",
             "v_0f38_1_00", "v_0f3a_1_0f", "v_0f_1_fd",
             // AES's four and PCLMULQDQ (R125).
             "v_0f38_1_dc", "v_0f38_1_dd", "v_0f38_1_de", "v_0f38_1_df", "v_0f3a_1_44",
+            // Of floats (R126). Their programs give them what is not a number, which
+            // a block leaves to the interpreter: held by the check alone.
+            "v_0f_0_10", "v_0f_1_10", "v_0f_2_10", "v_0f_3_10", 
+            "v_0f_0_28", "v_0f_1_28", "v_0f_2_2a", "v_0f_3_2a", "v_0f_2_2c", "v_0f_3_2c",
+            "v_0f_0_2e", "v_0f_1_2e", "v_0f_0_2f", "v_0f_1_2f", "v_0f_2_51", "v_0f_3_51",
+            "v_0f_0_54", "v_0f_1_54", "v_0f_0_55", "v_0f_1_55", "v_0f_0_56", "v_0f_1_56", "v_0f_0_57", "v_0f_1_57",
+            "v_0f_2_58", "v_0f_3_58", "v_0f_2_59", "v_0f_3_59", "v_0f_2_5a", "v_0f_3_5a", "v_0f_2_5c",
+            "v_0f_3_5c", "v_0f_2_5d", "v_0f_3_5d", "v_0f_2_5e", "v_0f_3_5e", "v_0f_2_5f", "v_0f_3_5f",
+            "v_0f_1_6e", "v_0f_2_7e", 
         ];
+        // Not here: the rows that write their operand (MOVUPS and its kin by 11h,
+        // MOVAPS by 29h, MOVD by 7Eh, MOVDQA by 7Fh, MOVQ by D6h). Their programs
+        // store beside their own code, r64m forgets that page's blocks at the first
+        // such store, and the rest is the interpreter's: a check of them holds
+        // nothing of blocks (38 of the vectors' programs are so). Unit tests of the
+        // JIT hold those forms (R126).
         let rows = rows_again();
-        for name in CASES {
+        for (i, name) in CASES.into_iter().enumerate() {
+            let float = i >= 40;
             let row = rows.iter().find(|r| r.case() == name).ok_or(format!("no row for {name}"))?;
             let built = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("checked_{name}"));
             std::fs::write(&built, generator::program(row).ok_or("no program")?).map_err(|e| e.to_string())?;
@@ -167,10 +183,8 @@ fn main() {
             }
             // And none of 128 bits behind VEX was left to the interpreter (its key:
             // `c4`, the map, the prefix with no 10h for 256 bits).
-            // (But the stores' own case, which stores beside its own code: the
-            // interpreter's, as the legacy stores there are.)
             let hosts = name.contains("_d") && name.starts_with("v_0f38") || name == "v_0f3a_1_44";
-            if name.ends_with("_7f") || hosts && !cfg!(target_arch = "aarch64") {
+            if float || hosts && !cfg!(target_arch = "aarch64") {
                 continue;
             }
             // Nor one of these rows behind 0F 38h or 0F 3Ah in its legacy form.
