@@ -2444,6 +2444,106 @@ mod tests {
     }
 
     #[test]
+    fn scalar_floats_behind_vex_in_a_block() {
+        // As glibc's functions for AVX have them (R126):
+        //   vmovsd xmm0, [rsi]; vmulsd xmm1, xmm0, [rsi+8]; vaddsd xmm2, xmm1, xmm0;
+        //   vsubsd xmm2, xmm2, xmm1; vmovapd xmm3, xmm2; vmovsd xmm4, xmm3, xmm0;
+        //   vmovsd xmm0, xmm1, xmm0 (the operand is the register written);
+        //   vcvtsi2sd xmm5, xmm4, rax; vandpd xmm6, xmm5, xmm4; vcomisd xmm6, xmm5;
+        //   vmovq rbx, xmm6; vcvttsd2si rdx, xmm5; vmovsd [rsi+16], xmm2;
+        //   vsqrtsd xmm7, xmm3, xmm5; vdivsd xmm7, xmm7, [rsi];
+        //   vmovq xmm9, xmm10 (by D6h: the register written is the operand); syscall
+        let code = [
+            0xc5, 0xfb, 0x10, 0x06, 0xc5, 0xfb, 0x59, 0x4e, 0x08, 0xc5, 0xf3, 0x58, 0xd0, 0xc5, 0xeb, 0x5c, 0xd1, 0xc5, 0xf9, 0x28, 0xda,
+            0xc5, 0xe3, 0x10, 0xe0, 0xc5, 0xf3, 0x10, 0xc0, 0xc4, 0xe1, 0xdb, 0x2a, 0xe8, 0xc5, 0xd1, 0x54, 0xf4, 0xc5, 0xf9, 0x2f, 0xf5,
+            0xc4, 0xe1, 0xf9, 0x7e, 0xf3, 0xc4, 0xe1, 0xfb, 0x2c, 0xd5, 0xc5, 0xfb, 0x11, 0x56, 0x10, 0xc5, 0xe3, 0x51, 0xfd,
+            0xc5, 0xc3, 0x5e, 0x3e, 0xc4, 0x41, 0x79, 0xd6, 0xd1, 0x0f, 0x05,
+        ];
+        let mut data = Vec::new();
+        data.extend(1.5f64.to_le_bytes());
+        data.extend(2.25f64.to_le_bytes());
+        data.extend([0u8; 16]);
+        let m = guest(&code, &data);
+        assert_eq!(translate(&m, CODE, false).map(|b| b.starts.len()), Some(16), "all sixteen are in the block");
+        let (c, m) = checked(&code, &data, &|c| {
+            c.reg[RSI] = DATA;
+            c.reg[RAX] = 7 << 40 | 3;
+            // The upper element of every register and every upper half holds
+            // something: what a scalar instruction takes from its first source.
+            for i in 0..16 {
+                c.xmm[2 * i] = (i as f64 + 0.5).to_bits();
+                c.xmm[2 * i + 1] = 0xaaaa_0000_0000_0000 | i as u64;
+            }
+            c.ymm = [0x1111_2222_3333_4444; 32];
+        });
+        let low = |i: usize| f64::from_bits(c.xmm[2 * i]);
+        // 1.5 * 2.25 = 3.375; + 1.5 = 4.875; - 3.375 = 1.5.
+        assert_eq!((low(1), low(2), low(3)), (3.375, 1.5, 1.5));
+        // vmovsd xmm4, xmm3, xmm0: the low of xmm0 (1.5), the rest of xmm3 (which
+        // vmovapd took whole from xmm2, whose rest vaddsd took from xmm1, whose
+        // rest vmulsd took from xmm0, which the load made zero).
+        assert_eq!((low(4), c.xmm[9]), (1.5, 0));
+        // vmovsd xmm0, xmm1, xmm0: its own low kept, not xmm1's (3.375).
+        assert_eq!((low(0), c.xmm[1]), (1.5, c.xmm[3]));
+        // vmovq xmm9, xmm10: the low of xmm10, the rest zero, and the upper half of
+        // xmm9 made zero, not xmm10's.
+        assert_eq!((c.xmm[18], c.xmm[19]), (c.xmm[20], 0));
+        assert_eq!(low(5), (7u64 << 40 | 3) as f64);
+        assert_eq!(c.reg[RDX], 7 << 40 | 3);
+        assert_eq!(c.reg[RBX], c.xmm[12]);
+        assert_eq!(f64::from_bits(m.read_u64(DATA + 16).unwrap()), 1.5);
+        assert_eq!(low(7), ((7u64 << 40 | 3) as f64).sqrt() / 1.5);
+        for (i, upper) in c.ymm.chunks(2).enumerate().take(11) {
+            assert_eq!(upper, if i < 8 || i == 9 { [0, 0] } else { [0x1111_2222_3333_4444; 2] }, "the upper half of YMM{i}");
+        }
+        // W before an instruction that has no use for it: not read.
+        assert!(translate(&guest(&[0xc4, 0xe1, 0xf3, 0x58, 0xd0, 0x0f, 0x05], &[]), CODE, false).is_none());
+    }
+
+    #[test]
+    fn stores_behind_vex_in_a_block() {
+        // The forms that write their operand (R126). The vectors' programs for them
+        // store beside their own code and are the interpreter's from there, so the
+        // check on those holds nothing of these in blocks: this does.
+        //   vmovups [rsi], xmm1; vmovupd xmm2, xmm1 (by 11h); vmovss xmm3, xmm4, xmm5
+        //   (by 11h: the low of xmm5, the rest of xmm4); vmovsd xmm5, xmm4, xmm5 (the
+        //   source is the register written); vmovss [rsi+16], xmm3; vmovaps
+        //   [rsi+32], xmm2; vmovapd xmm7, xmm2 (by 29h); vmovdqa xmm0, xmm7 (by
+        //   7Fh); vmovd [rsi+48], xmm0; vmovq [rsi+56], xmm0 (by D6h); syscall
+        let code = [
+            0xc5, 0xf8, 0x11, 0x0e, 0xc5, 0xf9, 0x11, 0xca, 0xc5, 0xda, 0x11, 0xeb, 0xc5, 0xdb, 0x11, 0xed, 0xc5, 0xfa, 0x11, 0x5e, 0x10,
+            0xc5, 0xf8, 0x29, 0x56, 0x20, 0xc5, 0xf9, 0x29, 0xd7, 0xc5, 0xf9, 0x7f, 0xf8, 0xc5, 0xf9, 0x7e, 0x46, 0x30,
+            0xc5, 0xf9, 0xd6, 0x46, 0x38, 0x0f, 0x05,
+        ];
+        let data = [0u8; 64];
+        let m = guest(&code, &data);
+        assert_eq!(translate(&m, CODE, false).map(|b| b.starts.len()), Some(10), "all ten are in the block");
+        let (c, m) = checked(&code, &data, &|c| {
+            c.reg[RSI] = DATA;
+            for i in 0..16 {
+                c.xmm[2 * i] = 0x1000_0000_0000_0000 * i as u64 | 0x0102_0304_0506_0708;
+                c.xmm[2 * i + 1] = 0xaaaa_0000_0000_0000 | i as u64;
+            }
+            c.ymm = [0x1111_2222_3333_4444; 32];
+        });
+        let was = |i: u64| (0x1000_0000_0000_0000 * i | 0x0102_0304_0506_0708, 0xaaaa_0000_0000_0000 | i);
+        let now = |i: usize| (c.xmm[2 * i], c.xmm[2 * i + 1]);
+        assert_eq!(now(2), was(1));
+        // The low 32 bits of xmm5 as it was, the rest of xmm4.
+        assert_eq!(now(3), (was(4).0 & !0xffff_ffff | was(5).0 & 0xffff_ffff, was(4).1));
+        // Its own low 64 bits kept, the rest of xmm4.
+        assert_eq!(now(5), (was(5).0, was(4).1));
+        assert_eq!((now(7), now(0)), (was(1), was(1)));
+        assert_eq!((m.read_u64(DATA).unwrap(), m.read_u64(DATA + 8).unwrap()), was(1));
+        assert_eq!(m.read_u64(DATA + 16).unwrap(), now(3).0 & 0xffff_ffff);
+        assert_eq!((m.read_u64(DATA + 32).unwrap(), m.read_u64(DATA + 40).unwrap()), was(1));
+        assert_eq!((m.read_u64(DATA + 48).unwrap(), m.read_u64(DATA + 56).unwrap()), (was(1).0 & 0xffff_ffff, was(1).0));
+        for (i, upper) in c.ymm.chunks(2).enumerate().take(8) {
+            assert_eq!(upper, if matches!(i, 0 | 2 | 3 | 5 | 7) { [0, 0] } else { [0x1111_2222_3333_4444; 2] }, "the upper half of YMM{i}");
+        }
+    }
+
+    #[test]
     fn a_block_that_runs_sse_marks_it_as_in_use() {
         // movaps xmm0, xmm1; syscall: an instruction of SSE's marks SSE's part of the
         // state as in use, by a block as by the interpreter (R114). And one of

@@ -209,9 +209,15 @@ struct Ins {
 }
 
 /// Is this opcode one that is translated behind VEX (R123)? Those of whole numbers
-/// whose legacy forms are, and PSHUFB (200h) and PALIGNR (30Fh).
+/// whose legacy forms are, those behind 0F 38h and 0F 3Ah, and of floats (R126) the
+/// moves, the scalar arithmetic, the conversions, the comparisons that set the
+/// flags, and the logic.
 fn is_vex(op: u16) -> bool {
-    matches!(op, 0x16f | 0x17f | 0x1db | 0x1df | 0x1eb | 0x1ef) || is_three(op) || is_packed(op) && op != 0x1c6
+    matches!(op, 0x16f | 0x17f | 0x1db | 0x1df | 0x1eb | 0x1ef) || is_three(op) || is_packed(op) && op != 0x1c6 || is_vex_float(op)
+}
+
+fn is_vex_float(op: u16) -> bool {
+    matches!(op, 0x110 | 0x111 | 0x128 | 0x129 | 0x12a | 0x12c | 0x12e | 0x12f | 0x151 | 0x154..=0x15a | 0x15c..=0x15f | 0x16e | 0x17e | 0x1d6)
 }
 
 /// Is this opcode an SSE instruction that is translated (ADR 0015)?
@@ -317,7 +323,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
         }
         let first = next(1)? as u8;
         let (map, last) = if b == 0xc5 { (1, first) } else { (first & 0x1f, next(1)? as u8) };
-        if !(1..=3).contains(&map) || last & 4 != 0 || (b == 0xc4 && last & 0x80 != 0) {
+        if !(1..=3).contains(&map) || last & 4 != 0 {
             return None;
         }
         rex = 0x40 | (!first >> 7 & 1) << 2 | if b == 0xc4 { (!first >> 6 & 1) << 1 | (!first >> 5 & 1) } else { 0 };
@@ -325,6 +331,15 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
         let op = (map as u16) << 8 | next(1)? as u16;
         if !is_vex(op) {
             return None;
+        }
+        // W: 64 bits for the four with a general register or an integer in
+        // memory (CVTSI2SS and SD, CVTTSS2SI and SD, MOVD into and out of a
+        // register); before any other it is the interpreter's.
+        if b == 0xc4 && last & 0x80 != 0 {
+            if !(matches!(op, 0x12a | 0x12c | 0x16e) || op == 0x17e && last & 3 == 1) {
+                return None;
+            }
+            rex |= 8;
         }
         op
     } else {
@@ -487,8 +502,13 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
         // Behind VEX: 66h for all but the two moves; a register in vvvv only where
         // the instruction has a first source (PSHUFD and the moves have none).
         if vex.is_some() {
-            let named = !matches!(op, 0x16f | 0x17f | 0x170);
-            let pre_ok = if matches!(op, 0x16f | 0x17f) { pre == 1 || pre == 2 } else { pre == 1 };
+            let scalar_of_registers = matches!(op, 0x110 | 0x111) && pre >= 2 && matches!(ins.rm, Rm::Reg(_));
+            let named = match op {
+                0x110 | 0x111 => scalar_of_registers,
+                0x128 | 0x129 | 0x12c | 0x12e | 0x12f | 0x16e | 0x16f | 0x170 | 0x17e | 0x17f | 0x1d6 => false,
+                _ => true,
+            };
+            let pre_ok = if op >= 0x200 { pre == 1 } else { sse_with(op, pre) };
             return (pre_ok && shift_ok && (named || ins.v == 0)).then_some(ins);
         }
         // Those behind 0F 38h and 0F 3Ah are of XMM registers with 66h.
@@ -1423,6 +1443,25 @@ impl Emit<'_> {
         }
     }
 
+    /// The low element of `d` is `low`'s and the rest of it `rest`'s: what a scalar
+    /// instruction leaves. A legacy one keeps the rest of the register it writes
+    /// (`rest` is `d`); one behind VEX takes it from its first source (R126), and
+    /// `low` may then be the register written.
+    fn merge_low(&mut self, double: bool, d: u8, rest: u8, low: u8) {
+        if d == rest {
+            self.put(a64::ins_low(double, d, low));
+            return;
+        }
+        let low = if low == d {
+            self.put(a64::vlogic(VLogic::Orr, V2, low, low));
+            V2
+        } else {
+            low
+        };
+        self.put(a64::vlogic(VLogic::Orr, d, rest, rest));
+        self.put(a64::ins_low(double, d, low));
+    }
+
     /// The instruction being translated is the interpreter's if the address in `a`
     /// is not a multiple of 16: it has the general protection fault that x86 makes
     /// of that (R119). Nothing is changed before, and the host's flags are not
@@ -1454,7 +1493,7 @@ impl Emit<'_> {
             // rest of the one written is kept; from memory it is zero).
             0x110 | 0x128 | 0x16f => match (ins.rm, ins.op == 0x110 && pre >= 2) {
                 (Rm::Reg(s), false) => self.put(a64::vlogic(VLogic::Orr, reg, s, s)),
-                (Rm::Reg(s), true) => self.put(a64::ins_low(double, reg, s)),
+                (Rm::Reg(s), true) => self.merge_low(double, reg, v, s),
                 (Rm::Mem { base, index, disp }, scalar) => {
                     let a = self.address(base, index, disp);
                     // MOVAPS, MOVAPD and MOVDQA ask for a multiple of 16.
@@ -1470,7 +1509,12 @@ impl Emit<'_> {
                     self.put(a64::vlogic(VLogic::Orr, d, reg, reg));
                     written = Some(d);
                 }
-                (Rm::Reg(d), true) => self.put(a64::ins_low(double, d, reg)),
+                // (The rest is the register written's own in the legacy form, which
+                // is not `v` here: that is the source.)
+                (Rm::Reg(d), true) => {
+                    self.merge_low(double, d, if ins.vex { v } else { d }, reg);
+                    written = Some(d);
+                }
                 (Rm::Mem { base, index, disp }, scalar) => {
                     written = None;
                     let a = self.address(base, index, disp);
@@ -1494,13 +1538,16 @@ impl Emit<'_> {
                 }
             },
             // MOVD and MOVQ to a general register or memory (66h).
-            0x17e if pre == 1 => match ins.rm {
-                Rm::Reg(d) => self.put(a64::fmov_from_fp(wide, d, reg)),
-                Rm::Mem { base, index, disp } => {
-                    let a = self.address(base, index, disp);
-                    self.fmem(if wide { FpSize::D } else { FpSize::S }, false, reg, a);
+            0x17e if pre == 1 => {
+                written = None;
+                match ins.rm {
+                    Rm::Reg(d) => self.put(a64::fmov_from_fp(wide, d, reg)),
+                    Rm::Mem { base, index, disp } => {
+                        let a = self.address(base, index, disp);
+                        self.fmem(if wide { FpSize::D } else { FpSize::S }, false, reg, a);
+                    }
                 }
-            },
+            }
             // MOVQ between XMM registers or from memory (F3h): the upper half zero.
             0x17e => match ins.rm {
                 Rm::Reg(s) => self.put(a64::fmov(true, reg, s)),
@@ -1511,8 +1558,12 @@ impl Emit<'_> {
             },
             // MOVQ to an XMM register (its upper half zero) or to memory.
             0x1d6 => match ins.rm {
-                Rm::Reg(d) => self.put(a64::fmov(true, d, reg)),
+                Rm::Reg(d) => {
+                    self.put(a64::fmov(true, d, reg));
+                    written = Some(d);
+                }
                 Rm::Mem { base, index, disp } => {
+                    written = None;
                     let a = self.address(base, index, disp);
                     self.fmem(FpSize::D, false, reg, a);
                 }
@@ -1533,29 +1584,30 @@ impl Emit<'_> {
                 let b = self.fsrc(ins.rm, low);
                 self.put(match ins.op {
                     0x151 => a64::fsqrt(double, V0, b),
-                    0x158 => a64::fp_arith(double, Fp::Add, V0, reg, b),
-                    0x159 => a64::fp_arith(double, Fp::Mul, V0, reg, b),
-                    0x15c => a64::fp_arith(double, Fp::Sub, V0, reg, b),
-                    _ => a64::fp_arith(double, Fp::Div, V0, reg, b),
+                    0x158 => a64::fp_arith(double, Fp::Add, V0, v, b),
+                    0x159 => a64::fp_arith(double, Fp::Mul, V0, v, b),
+                    0x15c => a64::fp_arith(double, Fp::Sub, V0, v, b),
+                    _ => a64::fp_arith(double, Fp::Div, V0, v, b),
                 });
                 self.put(a64::fcmp(double, V0, V0));
                 self.bail_if_unordered(at, n);
-                self.put(a64::ins_low(double, reg, V0));
+                self.merge_low(double, reg, v, V0);
             }
             // The smaller and the larger: a comparison and a choice, which is x86's
             // rule for numbers (R019).
             0x15d | 0x15f => {
                 let b = self.fsrc(ins.rm, low);
-                self.put(a64::fcmp(double, reg, b));
+                self.put(a64::fcmp(double, v, b));
                 // Of what is not a number x86 says it is an invalid operation, a
                 // quiet one too (R116): the interpreter's.
                 self.bail_if_unordered(at, n);
-                self.put(a64::fcsel(double, V0, reg, b, if ins.op == 0x15d { Cond::Mi } else { Cond::Gt }));
-                self.put(a64::ins_low(double, reg, V0));
+                self.put(a64::fcsel(double, V0, v, b, if ins.op == 0x15d { Cond::Mi } else { Cond::Gt }));
+                self.merge_low(double, reg, v, V0);
             }
             // UCOMIS and COMIS (66h: doubles). The host's flags are the comparison's
             // if both are numbers, else 0111: three instructions and no jump.
             0x12e | 0x12f => {
+                written = None;
                 let double = pre == 1;
                 let b = self.fsrc(ins.rm, if double { FpSize::D } else { FpSize::S });
                 self.put(a64::fcmp(double, reg, reg));
@@ -1578,13 +1630,14 @@ impl Emit<'_> {
             0x12a => {
                 let src = self.operand(ins, ins.rm);
                 self.put(a64::scvtf(wide, double, V0, src));
-                self.put(a64::ins_low(double, reg, V0));
+                self.merge_low(double, reg, v, V0);
             }
             // A float to an integer, cut off. The host gives the largest or the
             // smallest integer for what does not fit and zero for what is not a number,
             // where x86 gives the smallest for all three; so that is chosen here, with
             // no way out.
             0x12c if wide => {
+                written = None;
                 let b = self.fsrc(ins.rm, low);
                 self.put(a64::fcmp(double, b, b));
                 self.put(a64::fcvtzs(true, double, T0, b));
@@ -1603,6 +1656,7 @@ impl Emit<'_> {
             // the largest, and for what is not a number, the instruction is the
             // interpreter's.
             0x12c => {
+                written = None;
                 let b = self.fsrc(ins.rm, low);
                 self.put(a64::fcmp(double, b, b));
                 self.put(a64::fcvtzs(false, double, T0, b));
@@ -1618,7 +1672,7 @@ impl Emit<'_> {
                 self.put(a64::fcvt(to_double, V0, b));
                 self.put(a64::fcmp(to_double, V0, V0));
                 self.bail_if_unordered(at, n);
-                self.put(a64::ins_low(to_double, reg, V0));
+                self.merge_low(to_double, reg, v, V0);
             }
             // Element by element, and the layings side by side: one instruction of
             // the host's each. PUNPCKL is ZIP1 and PUNPCKH is ZIP2.

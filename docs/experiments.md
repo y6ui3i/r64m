@@ -10183,3 +10183,88 @@ and was not taken again; QEMU was not asked.
   host was at hand: that path is by reading the code, not by running it.
 
 **Next**: R126, the scalar floats behind VEX ((K) of R124: 9.5 s for 0.71 s).
+
+## R126: the scalar floats behind VEX into blocks (2026-12-01)
+
+(K) of R124: `math`'s functions a million times each take 9.5 s by the Ivy Bridge
+and 0.71 s by v1. glibc's builds of them for AVX are the scalar arithmetic of
+doubles behind VEX, and none of it is in blocks.
+
+- **Hypothesis**: with it in blocks (K) by the Ivy Bridge is within 1.2 times
+  v1's: the same arithmetic by the same instructions of the host's, with the
+  two stores that zero an upper half added to each.
+- **What is changed from before**: the translator reads behind VEX (128 bits)
+  the float instructions whose legacy forms it has: the moves (MOVSS, MOVSD,
+  MOVUPS, MOVUPD, MOVAPS, MOVAPD, MOVD and MOVQ both ways), the scalar
+  arithmetic (ADD, SUB, MUL, DIV, SQRT, MIN, MAX), the conversions (CVTSI2SS and
+  SD, CVTTSS2SI and SD, CVTSS2SD and back), UCOMIS and COMIS, and AND, ANDN, OR,
+  XOR of floats. What differs from the legacy forms: where a legacy scalar
+  instruction keeps the rest of the register it writes, one behind VEX takes
+  the rest from its first source; W says 64 bits for the four that have a
+  general register; the upper half is made zero. When a block leaves an
+  instruction to the interpreter (an operand that is not a number, MXCSR not as
+  it begins) is as for the legacy forms.
+- **How it is held**: as R123 and R125. The vectors' programs of these rows
+  feed them what is not a number, which the interpreter runs: so the trial
+  holds them by the check alone, and that they are in blocks is a unit test's.
+- **Next move for each result**: within 1.2 times → the next card is the 1.4
+  times of `sha256`, which is then the largest thing known by which the Ivy
+  Bridge is slower than v1. Slower than that → `--jit-why` again (CMPSD and
+  STMXCSR are known to be left), and the cost of the stores.
+- **Cut-off**: today.
+
+**Result (2026-12-01): (K) is 0.78 s where it was 9.5 s, but 1.4 times v1's, not within 1.2: the hypothesis did not hold.**
+
+(K) of R124 three times by each CPU on the Mac, which was in use (seconds): 0.78,
+0.92, 0.67 by the Ivy Bridge; 0.60, 0.57, 0.56 by v1. The middle ones: 0.78 and
+0.57, 1.36 times; the spread by the Ivy Bridge is a third of its middle, so the
+ratio is no better known than "between 1.2 and 1.6". Outside blocks: 3.1 million
+of 3,387 million instructions (143 million before).
+
+- What the interpreter is left with above 0.15 million: STMXCSR behind VEX, a
+  million (glibc reads MXCSR once in each `pow`, by the look of it), and CMPSD
+  behind VEX, half a million. At R122's 60 ns for an instruction left in a loop
+  those two are about 0.09 s of the 0.21 s between the CPUs. The rest was not
+  divided: the stores that zero an upper half are in every instruction behind
+  VEX here, as in `sha256`.
+- The same answer as the host's own: nine of `math`'s functions over 20,000
+  arguments summed, by `--jit-check`, print what Python on the Mac prints, to
+  the last digit.
+- Held: unit tests of sixteen instructions as glibc has them in one block, and
+  of the ten forms that write their operand; the vectors' trial (80 cases
+  now); wrong translations made on purpose, seven, of which five were stopped
+  at once and two were not (the low element lost when it is the register
+  written; MOVQ by D6h making the wrong upper half zero): the unit test was
+  given the two cases it lacked, and stops both now.
+- **A mistake, caught by a unit test that was there before**: the legacy MOVSS
+  and MOVSD between registers by 11h (`movsd xmm2, xmm1` so written) took the
+  rest of the register written from the source, not from itself: the change
+  that gave instructions behind VEX a first source of their own named the wrong
+  register for that one legacy form. `moves_and_logic_of_the_xmm_registers`
+  stopped it at `cargo xtask ci`. Before that, the container suites had passed
+  by the three ways with it in (405 of 405), and so had all 380 of the vectors'
+  programs under the check.
+- **Why the vectors' check did not see it, which is a hole older than this
+  card**: the programs of the rows that write their operand store beside their
+  own code; r64m forgets that page's blocks at the first such store and the
+  rest of the program is the interpreter's. 38 of the 380 programs are so (the
+  stores by 11h, 13h, 17h, 29h, 2Bh, 7Eh, 7Fh, C3h, D6h, E7h, F7h, the
+  extractions to memory, CMPXCHG8B and 16B, FISTTP, XSAVE, and others): run
+  with every block made at once, 2 to 6 of their hundreds of instructions are
+  in blocks. "Every program of the vectors by `--jit-check`", said in R123 and
+  R125, held nothing of those rows in blocks; R123 saw it for MOVDQA's store
+  and took it for that one case. The ten such cases are out of the trial now,
+  with why, and the forms are held by the unit tests. What would close it is
+  the generator putting what a program stores on a page of its own, which
+  means every trace taken again on hal: not done, a card of its own.
+- `cargo xtask ci` passes. `cargo xtask container` after the fix: 404 of 405;
+  the one, Python's test that five timer signals arrive while a loop runs more
+  than a hundred times, by the checked JIT, got its signals and ran the loop
+  fewer times. While it ran, the alpha's executable was being built and tried
+  on the same Mac (my doing). With nothing else running the Python suite alone
+  passed three times of three (84 cases each). Taken as the load and not the
+  change; the whole suite was not run a second time after that.
+
+**Next**: the 1.4 times, which `sha256` and (K) share: what an instruction left
+to the interpreter costs (60 ns, R122) and what the two stores cost, each
+measured by taking it away. And, a card of its own, the hole above.
