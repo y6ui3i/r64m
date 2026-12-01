@@ -10300,3 +10300,61 @@ what they take by `--cpu=v1` (0.42 s for 0.31 s; 0.78 s for 0.57 s).
   are kept another way: its own card. Neither → (c): said, and the 1.4 stays
   until blocks themselves are better.
 - **Cut-off**: today.
+
+**Result (2026-12-01): `sha256` is faster by the Ivy Bridge than by v1 now (0.269 s for 0.313 s). Its 1.4 times was the filling of the buffer, not the hashing; (K)'s 1.4 times was the Mac being busy, and is 1.03.**
+
+Taken apart on a Mac that was quieter (five runs each, in turn; seconds by the
+guest's clock, the middle run):
+
+| | Ivy Bridge | without the two stores | `--cpu=v1` |
+|---|---|---|---|
+| SHA-256 of 64 MB, the hashing alone | 0.196 | 0.189 | 0.244 |
+| (K): `math`'s functions | 0.585 | 0.583 | 0.570 |
+
+- (b) The two stores that make an upper half zero: nothing that can be seen (4%
+  in one, none in the other, within the runs' own spread). The hypothesis said
+  small; it is smaller. They stay as they are. (The build without them was
+  thrown away.)
+- (a) for `sha256`: the hashing alone was already faster by the Ivy Bridge
+  (0.80 of v1's). What made the work 1.4 times v1's was the 64 MB filled before
+  it: by the Ivy Bridge glibc fills with MOVNTDQ, 4.2 million of them, and by
+  v1 it does not (counted now: none; a conditional jump is left there instead,
+  a million times). With MOVNTDQ in blocks, `cargo xtask bench --against v1`
+  (medians): `sha256` 0.269 s and 0.313 s (v1 / Ivy 1.16), `aes` 0.108 s and
+  0.803 s, `start` 0.063 s and 0.063 s. Nothing above 0.1 million is left to
+  the interpreter in `sha256`.
+- **R126's result is corrected by this**: (K) is 1.03 times v1's, not 1.4, and
+  its hypothesis (within 1.2) holds. The three runs it was read from were
+  taken while other work ran on the Mac (0.67 to 0.92 s by the Ivy Bridge);
+  the load was not looked at before reading them. CMPSD is therefore not put
+  into blocks by this card (half a million left, and nothing to gain that can
+  be measured), and (c) is not there to be said.
+- In blocks now: MOVNTDQ, MOVNTPS and MOVNTPD, legacy and behind VEX, to
+  memory at a multiple of 16. Held by a unit test of the four in one block
+  (the vectors' programs for stores hold nothing of blocks: R126), which fails
+  when the store is made of half the register.
+- `cargo xtask ci` passes. **`cargo xtask container`: 404 of 405**, the same one
+  as in R126: Python's test of timer signals by the checked JIT, and this time
+  with nothing else of mine running. So R126's reading of it ("the load, my
+  build") was not enough. Looked at directly: the test wants its loop to have
+  run more than 100 times when the fifth signal of 10 ms has come; by the
+  checked JIT alone on this Mac it runs 240 to 580 times, and by this tree, by
+  R123's and by the alpha's (before CPUID was raised) alike: 423 to 565, 448
+  to 580, 412 to 575 over six runs in turn. With the whole suite's cases
+  running beside it, under 100 is within reach. It passed in every run of the
+  suite until this afternoon and failed in two of the last three; nothing of
+  today's changes moves the number. It is a test whose margin by the checked
+  JIT is a few times and depends on what else the machine does: not changed
+  here (to loosen a test to pass it is not done), and what to do with it is a
+  card of its own (the check's cost for a block, or the case asking what it
+  means in a way that does not count on the host being idle).
+
+**Where the five works of R122 and R124 stand**, by the Ivy Bridge against v1:
+AES 7.5 times as fast, TLS 3.8, SHA-1 1.4, SHA-256 1.16, `math`'s functions
+0.97. None is slower than before CPUID was raised by more than the measure can
+say.
+
+**Next**: the hole in the vectors' check (R126), then the rest of what is
+mechanical in one card: the VEX forms and the legacy rows that the translation
+there is already serves (the owner, 2026-12-01: what is mechanical goes
+together; what needs something new, one at a time).
