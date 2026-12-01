@@ -1,5 +1,5 @@
 #! needs /usr/bin/gcc
-# What processes and threads share (R130; ADR 0023): seven C programs of `tests/c`,
+# What processes and threads share (R130, R132; ADR 0023): nine C programs of `tests/c`,
 # each compiled where it runs and held to what the real machine printed (hal,
 # 2026-12-01, three times in each of the two images and the same every time). The
 # file is run in two images, Alpine's with musl and Debian's with glibc, as the cases
@@ -35,4 +35,31 @@ $c threads_share
 4. the two bytes 64 67
 5. done once: 1
 6. written into this stack: 1234567890abcdef
+? 0
+$c sysv_sem
+SETALL 0, GETALL 0: 5 0 2
+IPC_STAT 0: 3 semaphores, mode 640, mine 1, never operated on 1, changed 1
+two as one 0: 2 4 2, by me 1
+operated on now 1, still 3
+would wait: -1, EAGAIN 1, and nothing of it done: 2 4
+timed out: -1, EAGAIN 1
+the child saw 0, and after it ended 2
+waiting for zero 1, for more 1
+the one waiting for zero ended with 0
+IPC_INFO says something: 1 1
+removed 0, the one waiting on it ended with 7, and it is gone: -1 1
+? 0
+$c sysv_msg
+IPC_STAT 0: 4 messages, 26 bytes, room for more than that 1, sent by me 1, mode 600
+of type 2: type 2, 4 bytes, "two"
+the lowest up to 2: type 1, 4 bytes, "one"
+of type 1, which is gone: nothing, ENOMSG 1
+too long for 3 bytes: -1, E2BIG 1
+cut to 3: 3, type 3, "thr"
+any but 3: type 5, 5 bytes, "five"
+the first of any: type 3, 12 bytes, "three again"
+the queue is empty: nothing, ENOMSG 1
+IPC_SET 0: mode 640, room 4096, received by me last 1
+waited for: type 9, 15 bytes, "from the child"
+removed 0, the one waiting ended with 7, and it is gone: 1
 ? 0

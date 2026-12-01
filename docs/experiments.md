@@ -10629,3 +10629,39 @@ same in both):
   them, and R132 is System V's semaphores and message queues. One still fails
   → what it prints says what else two processes share that this does not see.
 - **Cut-off**: today.
+
+**Result (2026-12-02): the four pass by the checked JIT, in both images.** The
+seven again by the three ways, in the Alpine image and the Debian one: 18 of 18
+that are run pass (`sysv` waits, marked so). `shared_mutex`, `shared_cond`,
+`shared_sem` and `posix_shm` by the checked JIT end as hal's do. Whether
+`initdb` fails no more is for the suites to say over many runs, not one.
+
+## R132: System V's semaphores and message queues (2026-12-02)
+
+The owner (2026-12-02): `semget` is to be written, and what is missing is to be
+written properly.
+
+- **What is changed**: `semget`, `semop`, `semtimedop`, `semctl`; `msgget`,
+  `msgsnd`, `msgrcv`, `msgctl`. They are the host kernel's own, a guest's
+  process being one of the host's: a set or a queue is the kernel's, what a
+  process took with SEM_UNDO the kernel gives back when it ends, one who waits
+  is woken by the kernel. What r64m does is hand addresses over, and one
+  translation: what the kernel says of a set of semaphores (IPC_STAT, SEM_STAT,
+  SEM_STAT_ANY, and IPC_SET the other way) is laid out differently on the two,
+  x86-64 having a word of nothing after each of its two times. A queue's and a
+  segment's are the same on both (by the kernel's headers; the tests say).
+- **The tests**, two more programs in `tests/c` with hal's answers (three times
+  in each image, the same all six): `sysv_sem` (a set of three; SETALL and
+  GETALL; IPC_STAT's fields before and after an operation; two operations as
+  one act; one refused with IPC_NOWAIT, with nothing of it done, and one timed
+  out; SEM_UNDO given back when a child ends; who waits for zero and for more;
+  IPC_INFO; the set removed under one who waits), `sysv_msg` (messages taken
+  by type, the lowest up to a type, any but a type; one too long, refused and
+  cut; none there; IPC_STAT and IPC_SET; a child's message waited for; the
+  queue removed under one who waits). And `sysv` of R130, which waited.
+- **Hypothesis**: the three pass by the three ways in both images.
+- **Next move for each result**: a field of IPC_STAT is not hal's → the layout
+  is not what was read from the headers: looked at byte by byte against hal.
+  All pass → the next kind of what is missing (robust lists, which need r64m
+  to do the kernel's part; then the scheduling calls).
+- **Cut-off**: today.

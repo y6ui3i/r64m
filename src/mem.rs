@@ -173,6 +173,9 @@ pub struct Mem {
     /// number of the version this thread's copy (`regions`) was taken at.
     shared: Option<Arc<Shared>>,
     seen: u64,
+    /// The process has mapped memory that other processes may write (a shared
+    /// mapping that can be written, or a System V segment): R131. Never taken back.
+    with_others: bool,
 }
 
 // The memory is the process's; a `Mem` is one thread's handle on it, and goes with
@@ -234,6 +237,7 @@ impl Mem {
                     log: None,
                     shared: None,
                     seen: 0,
+                    with_others: false,
                 });
             }
             refused = io::Error::last_os_error();
@@ -281,6 +285,7 @@ impl Mem {
             log: None,
             seen: self.seen,
             shared: Some(shared),
+            with_others: self.with_others,
         }
     }
 
@@ -393,7 +398,26 @@ impl Mem {
     /// From then on the region is like any other: protected, unmapped and mapped
     /// over as the others are.
     pub fn map_shared(&mut self, start: u64, len: u64, prot: u8, file: Option<(i32, u64)>) -> Result<(), MapError> {
-        self.changing(|m| m.map_host_alone(start, len, prot, file, libc::MAP_SHARED))
+        self.changing(|m| m.map_host_alone(start, len, prot, file, libc::MAP_SHARED))?;
+        if prot & W != 0 {
+            self.with_others = true;
+        }
+        Ok(())
+    }
+
+    /// Memory that another process may write is in this one's from now on (a System
+    /// V segment attached for writing): see `written_by_others`.
+    pub fn note_written_by_others(&mut self) {
+        self.with_others = true;
+    }
+
+    /// May another process write this one's memory (R131)? Then what a block reads
+    /// may change between two runs of the same instructions, and `--jit-check`
+    /// cannot hold the block to the interpreter. (A thread that maps such memory
+    /// after others began is not seen by them: with threads the check is left out
+    /// already.)
+    pub fn written_by_others(&self) -> bool {
+        self.with_others
     }
 
     /// Maps `[start, start + len)` as a private mapping of the file `fd` from

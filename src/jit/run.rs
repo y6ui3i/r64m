@@ -136,6 +136,9 @@ pub struct Stats {
     pub blocks: u64,
     pub entered: u64,
     pub in_blocks: u64,
+    /// With `--jit-check`: the blocks run that could not be held to the interpreter
+    /// (the memory is another thread's or another process's too).
+    pub unchecked: u64,
     pub faults: u64,
     pub forgotten: u64,
     pub emptied: u64,
@@ -604,8 +607,14 @@ impl Jit {
     /// and then RIP is on the instruction that did.
     fn run_block(&mut self, id: usize, c: &mut Cpu, m: &mut Mem) -> Result<bool, String> {
         // (With more than one thread a block cannot be held to the interpreter: what
-        // another thread writes between the two runs makes them differ rightly.)
-        let expected = if self.check && !m.is_shared() { self.interpreted(id, c, m) } else { None };
+        // another thread writes between the two runs makes them differ rightly. Nor
+        // where another process may write this one's memory: R131. Such blocks are
+        // counted.)
+        let alone = !m.is_shared() && !m.written_by_others();
+        if self.check && !alone {
+            self.stats.unchecked += 1;
+        }
+        let expected = if self.check && alone { self.interpreted(id, c, m) } else { None };
         let start = self.timed.then(std::time::Instant::now);
         let reason = unsafe { enter(c, self.blocks[id].code, m.base(), self.table.as_ptr()) };
         if let Some(start) = start {

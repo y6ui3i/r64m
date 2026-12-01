@@ -678,6 +678,9 @@ fn shmat(m: &mut Mem, s: &mut Sys, id: u64, addr: u64, flags: u64) -> Result<u64
     .map_err(map_errno)?;
     // (By the lock that is held: asked for again here, the thread waited for itself.)
     held.segments.insert(at, size);
+    if flags & READ_ONLY == 0 {
+        m.note_written_by_others();
+    }
     s.change(at, at + size);
     Ok(at)
 }

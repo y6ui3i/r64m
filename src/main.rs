@@ -528,6 +528,13 @@ fn main() {
     if count {
         eprintln!("r64m: {} instructions", c.steps);
     }
+    // With `--jit-check`: how much of what ran was not checked, when any was not
+    // (R131).
+    if let (true, Some(b)) = (jit_check, blocks.as_ref()) {
+        if b.stats.unchecked > 0 {
+            eprintln!("r64m: --jit-check: {} blocks were run unchecked (the memory is another thread's or another process's too), {} checked", b.stats.unchecked, b.stats.checked);
+        }
+    }
     if let Some(why) = blocks.as_ref().and_then(|b| b.why.as_ref()) {
         let mut by_count: Vec<_> = why.iter().collect();
         by_count.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
