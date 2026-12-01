@@ -140,6 +140,51 @@ fn main() {
         }
         Ok(())
     }));
+    // The rows that are in blocks behind VEX (R123): each one's program by blocks made
+    // at once, every block checked against the interpreter, which the traces hold
+    // to the real machine.
+    trials.push(Trial::test("the rows translated behind VEX, by blocks checked against the interpreter", || {
+        const CASES: [&str; 37] = [
+            "v_0f_1_6f", "v_0f_2_6f", "v_0f_1_7f", "v_0f_2_7f", "v_0f_1_db", "v_0f_1_df", "v_0f_1_eb", "v_0f_1_ef",
+            "v_0f_1_60", "v_0f_1_61", "v_0f_1_62", "v_0f_1_64", "v_0f_1_65", "v_0f_1_66", "v_0f_1_68", "v_0f_1_69", "v_0f_1_6a",
+            "v_0f_1_6c", "v_0f_1_6d", "v_0f_1_70", "v_0f_1_71", "v_0f_1_72", "v_0f_1_73", "v_0f_1_74", "v_0f_1_75", "v_0f_1_76",
+            "v_0f_1_d4", "v_0f_1_da", "v_0f_1_de", "v_0f_1_f4", "v_0f_1_f8", "v_0f_1_fb", "v_0f_1_fc", "v_0f_1_fe",
+            "v_0f38_1_00", "v_0f3a_1_0f", "v_0f_1_fd",
+        ];
+        let rows = rows_again();
+        for name in CASES {
+            let row = rows.iter().find(|r| r.case() == name).ok_or(format!("no row for {name}"))?;
+            let built = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("checked_{name}"));
+            std::fs::write(&built, generator::program(row).ok_or("no program")?).map_err(|e| e.to_string())?;
+            let out = Command::new(env!("CARGO_BIN_EXE_r64m")).args(["--jit-check", "--jit-now", "--jit-why"]).arg(&built).output().map_err(|e| e.to_string())?;
+            let said = String::from_utf8_lossy(&out.stderr);
+            if !out.status.success() {
+                return Err(format!("{name}: {}: {}", out.status, said.lines().next().unwrap_or("")).into());
+            }
+            // And none of 128 bits behind VEX was left to the interpreter (its key:
+            // `c4`, the map, the prefix with no 10h for 256 bits).
+            // (But the stores' own case, which stores beside its own code: the
+            // interpreter's, as the legacy stores there are.)
+            if name.ends_with("_7f") {
+                continue;
+            }
+            if let Some(left) = said.lines().find(|l| l.contains("why: ") && !l.contains("where no") && l.split_whitespace().nth(3) == Some("c4") && l.split_whitespace().nth(5).is_some_and(|p| p.starts_with('0'))) {
+                return Err(format!("{name}: left to the interpreter: {left}").into());
+            }
+        }
+        Ok(())
+    }));
+    trials.push(Trial::test("--cpu=v1: VPXOR is no instruction to the translator either", || {
+        let row = rows_again().into_iter().find(|r| r.case() == "v_0f_1_ef").ok_or("no row for PXOR")?;
+        let built = Path::new(env!("CARGO_TARGET_TMPDIR")).join("v1_vpxor");
+        std::fs::write(&built, generator::program(&row).ok_or("no program")?).map_err(|e| e.to_string())?;
+        let out = Command::new(env!("CARGO_BIN_EXE_r64m")).args(["--cpu=v1", "--jit-now"]).arg(&built).output().map_err(|e| e.to_string())?;
+        let said = String::from_utf8_lossy(&out.stderr);
+        if out.status.success() || !said.contains("not an instruction of the CPU r64m is asked to be (--cpu=v1): C") {
+            return Err(format!("{}: {said}", out.status).into());
+        }
+        Ok(())
+    }));
     trials.push(Trial::test("--cpu=: no other name", || {
         let out = Command::new(env!("CARGO_BIN_EXE_r64m")).args(["--cpu=haswell", "/bin/true"]).output().map_err(|e| e.to_string())?;
         if out.status.success() || !String::from_utf8_lossy(&out.stderr).contains("whole") {

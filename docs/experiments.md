@@ -9977,3 +9977,72 @@ bits.
   the first thing looked at). A program differs under `--jit-check` → that
   row's translation is wrong; put right, and said.
 - **Cut-off**: today.
+
+**Result (2026-12-01): `sha256` by the Ivy Bridge is 0.43 s where it was 51 s: 1.4 times v1's, and 0.3% of its instructions are outside blocks.**
+
+`cargo xtask bench --against v1 sha256` on the Mac, 3 rounds, medians: 0.432 s
+by the Ivy Bridge (51.2 s before, R122), 0.316 s by `--cpu=v1`. QEMU's 1.08 s was
+not taken again: against R122's, r64m by its default CPU is 2.5 times as fast as
+it where it was 49 times slower. The digest is the host's own `hashlib`'s for
+the same bytes. Outside blocks: 6.3 million of 2,299 million instructions (817
+million before).
+
+- Both halves of the hypothesis hold. Why it is 1.4 times v1's and not the same
+  was not looked into: the two stores that zero an upper half after each
+  instruction behind VEX are the first thing to look at, as the card said, and
+  what is left to the interpreter is the next.
+- What is left there: MOVNTDQ (`66 0f e7`), 4.2 million: the store that goes
+  round the cache, which glibc's `memset` takes for the 64 MB the work fills
+  first (by the Ivy Bridge and by v1 alike, as far as was seen: not counted
+  under v1). Nothing else is above 0.1 million.
+- Held, as the card said: (1) every program of the vectors (380) by `--jit-check
+  --jit-now` ends with 0, the check now comparing the upper halves too, which it
+  did not; (2) a trial of the vectors' tests runs the 37 cases of the rows
+  translated behind VEX that way, and fails if an instruction of 128 bits
+  behind VEX is left to the interpreter in them (but in the stores' own case,
+  whose program stores beside its code and is the interpreter's for that, the
+  legacy stores as well); (3) unit tests: seven instructions as OpenSSL has them
+  in one block, with every upper half full before and those written zero
+  after, memory at no multiple of 16, and the three forms not read (256 bits,
+  W, a prefix before); SHRD under every condition after it, at both widths, by
+  every count, with another register and with itself; (4) under `--cpu=v1`
+  the translator refuses what the interpreter does, said with the bytes; (5)
+  `sha256` of 1 MB by `--jit-check`: no difference.
+- That the check sees a wrong translation was tried by making eight: PXOR's and
+  PADDD's first source the register written, PSHUFB's mask without its top bit,
+  PALIGNR's halves the other way about, the shift's source, the upper half of
+  the wrong register made zero, and the upper halves not made zero at all: each
+  stopped by `--jit-check` on the vectors' programs, in the row's own case. And
+  SHRD's two registers the other way about: stopped by its unit test. The
+  eighth, memory behind VEX asked to be at a multiple of 16, changes nothing
+  that can be seen (the instruction is then the interpreter's, which gives the
+  same): it is slower, not wrong.
+- A mistake of the way, caught by the translator's own check: SHRD left the
+  host's flags as the instruction before it had them, and said nothing of it,
+  so the translator's reasoning about a jump after it would have been of flags
+  that are not SHRD's. The check stopped r64m at the first of OpenSSL's rounds
+  (after an addition); the unit test had only programs that begin with SHRD,
+  and has that case now, which fails without the fix.
+- A second mistake, caught by the container suites: SHRD was said to the
+  translator's reasoning to be a writer of all six flags, so that a SHRD before
+  another was taken to have dead flags because of the second; but a SHRD is in a
+  block only where its own flags are dead, and the second, before a jump that
+  read them, was not in it. The block then ended with flags that were neither's.
+  Nothing wrong came of it that was seen (the interpreter ran the second next,
+  which writes them all), but the checked JIT said so in SHA-512's rounds
+  (`RFLAGS 0x287 -> 0x216`, a block of 62 instructions) and nginx stopped
+  there: one case of 405 failed at the first run, `goal` by the checked JIT.
+  SHRD is now as the rotations are to that reasoning: no writer. The unit test
+  has two SHRD before a jump, which fails without the fix. After it, eight of
+  `hashlib`'s digests by `--jit-check` are the host's, and **`cargo xtask
+  container`: 405 pass, 0 fail, by the three ways.** `sha256` is 0.423 s and
+  0.311 s by v1 with that fix (the numbers above are from before it).
+- The cache of translations is another's under `--cpu=v1`: blocks made by the
+  Ivy Bridge may hold instructions the older CPU has not.
+
+**Next**: the same again on other work of the kind, one card each: what a TLS
+handshake leaves the interpreter (AES and the carry-less multiplication behind
+VEX, by the look of OpenSSL's choices), SHA-512's rows, MOVNTDQ; and the 1.4
+times. Graviton, QEMU 9.2.2 and box64 are measured when more of R104 to R119 is
+in blocks, not before (the owner, 2026-12-01: to measure now would not be
+fair to r64m), and the README's table with them.

@@ -44,9 +44,11 @@ How to measure it again: `cargo xtask bench --against qemu,native`
 **These were measured before r64m said it is an Ivy Bridge** (R120, 2026-11-30), and
 not again since. The instructions added for that (SSE3 to AVX) are run by the
 interpreter and not yet translated, so a program that chooses them by CPUID is slower
-now, and where they are in a loop far slower: SHA-256 by OpenSSL takes 51 s where it
-took 0.35 s, and QEMU 1.1 s (R122, on a Mac). The rows above over TLS are of that
-kind and are likely worse than the table says: not measured. Until those
+now, and where they are in a loop far slower: SHA-256 by OpenSSL took 51 s where it
+had taken 0.35 s, and QEMU 1.1 s (R122, on a Mac), until its twelve instructions
+were put into blocks (R123: 0.42 s). Other work of the kind (AES, SHA-512, floats
+by AVX) has not been, and the rows above over TLS are likely worse than the table
+says: not measured. Until those
 instructions are in blocks, `--cpu=v1` (or `R64M_CPU=v1`) gives the CPU the table was
 measured with. Compilation and Python's start are unchanged (R121).
 

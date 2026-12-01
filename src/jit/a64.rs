@@ -213,6 +213,11 @@ pub fn shift_reg(wide: bool, op: Shift, rd: u8, rn: u8, rm: u8) -> u32 {
 }
 
 /// A rotation to the right by a constant less than the register's width.
+/// The lowest 32 or 64 bits of `high` above `low` moved right by `by` (EXTR).
+pub fn extr(wide: bool, rd: u8, high: u8, low: u8, by: u32) -> u32 {
+    sf(wide) | 0x1380_0000 | (wide as u32) << 22 | r(low) << 16 | by << 10 | r(high) << 5 | r(rd)
+}
+
 pub fn ror(wide: bool, rd: u8, rn: u8, by: u32) -> u32 {
     sf(wide) | 0x1380_0000 | (wide as u32) << 22 | r(rn) << 16 | by << 10 | r(rn) << 5 | r(rd)
 }
@@ -564,6 +569,17 @@ pub fn umov_b(rd: u8, rn: u8, i: u32) -> u32 {
 
 /// Sixteen bytes from byte `from` of `rn` followed by `rm`: a move of the whole
 /// register by bytes, with what comes in from the other.
+/// Every byte of a vector register made the constant (MOVI).
+pub fn movi_16b(rd: u8, byte: u8) -> u32 {
+    0x4f00_e400 | (byte as u32 >> 5) << 16 | (byte as u32 & 31) << 5 | r(rd)
+}
+
+/// Each byte of `rd` is the byte of `table` that the byte of `index` numbers, or
+/// nothing if that is 16 or more (TBL with one register as the table).
+pub fn tbl(rd: u8, table: u8, index: u8) -> u32 {
+    0x4e00_0000 | r(index) << 16 | r(table) << 5 | r(rd)
+}
+
 pub fn ext(rd: u8, rn: u8, rm: u8, from: u32) -> u32 {
     debug_assert!(from < 16);
     0x6e00_0000 | r(rm) << 16 | from << 11 | r(rn) << 5 | r(rd)

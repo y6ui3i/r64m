@@ -107,6 +107,11 @@ pub fn open(dir: &Path, program: &Path) {
         fnv(&mut h, &v.to_le_bytes());
     }
     fnv(&mut h, env!("CARGO_PKG_VERSION").as_bytes());
+    // Blocks made for the older CPU are its own: it has no instruction behind VEX
+    // to translate (R123).
+    if crate::cpu::v1() {
+        fnv(&mut h, b"v1");
+    }
     let file = dir.join(format!("{h:016x}"));
     let bytes = map(&file).filter(|b| b.len() >= 16 && &b[..8] == MAGIC);
     let n = bytes.map_or(0, |b| u64::from_le_bytes(b[8..16].try_into().unwrap()) as usize);

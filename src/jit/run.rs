@@ -1080,6 +1080,13 @@ fn differs(want: &Cpu, got: &Cpu, written: &[(u64, Vec<u8>)], m: &Mem) -> Option
             said.push(format!("XMM{i} {:016x}{:016x} -> {:016x}{:016x}", a[1], a[0], b[1], b[0]));
         }
     }
+    // The upper halves: an instruction behind VEX in a block makes one zero (R123).
+    for i in 0..16 {
+        let (a, b) = (&want.ymm[2 * i..2 * i + 2], &got.ymm[2 * i..2 * i + 2]);
+        if a != b {
+            said.push(format!("the upper half of YMM{i} {:016x}{:016x} -> {:016x}{:016x}", a[1], a[0], b[1], b[0]));
+        }
+    }
     // MXCSR, but for its flag for a denormal operand: the host has no such flag for
     // a block's arithmetic to raise, and blocks do not raise it (ADR 0015; R116).
     const DENORMAL: u32 = 2;
@@ -2020,6 +2027,54 @@ mod tests {
     }
 
     #[test]
+    fn shrd_where_its_flags_are_not_read_and_where_they_are() {
+        // SHRD by a constant (R123), of EAX and RAX with EBX and with itself (which
+        // is how OpenSSL writes a rotation): followed by an instruction that writes
+        // all the flags (translated), by nothing, and by a move and a test.
+        let mut list: Vec<Vec<u8>> = Vec::new();
+        for modrm in [0xd8u8, 0xc0] {
+            for n in [0u8, 1, 7, 13, 31, 32, 33, 63, 64] {
+                // (The last: another SHRD after it, which is before the jump that
+                // reads the flags and so is the interpreter's. The first is then
+                // not in a block either: its flags would be nobody's at the
+                // block's end. Found by SHA-512's rounds under the check.)
+                for tail in [&[0x39, 0xd8][..], &[][..], &[0x89, 0xc7, 0x85, 0xff][..], &[0x0f, 0xac, 0xd8, 0x03][..]] {
+                    for rex in [&[][..], &[0x48][..]] {
+                        let mut v = rex.to_vec();
+                        v.extend([0x0f, 0xac, modrm, n]);
+                        v.extend(tail);
+                        list.push(v);
+                    }
+                }
+            }
+        }
+        let list: Vec<&[u8]> = list.iter().map(|v| v.as_slice()).collect();
+        for value in [1u64, 0x8000_0001, 0x1234_5678_9abc_def0, 1 << 63, u64::MAX - 1] {
+            for other in [0x1234u64, 0xdead_beef_0bad_f00d, u64::MAX] {
+                under_every_condition(&list, &[], &|c| {
+                    c.reg[RAX] = value;
+                    c.reg[RBX] = other;
+                });
+            }
+        }
+        let block_of = |code: &[u8]| {
+            let m = guest(code, &[]);
+            translate(&m, CODE, false).map(|b| b.starts.len())
+        };
+        // shrd eax, ebx, 7; cmp eax, ebx; jne: in the block. Before a jump on the
+        // carry, by nothing, of 16 bits, and of memory: the interpreter's.
+        assert_eq!(block_of(&[0x0f, 0xac, 0xd8, 0x07, 0x39, 0xd8, 0x75, 0x00, 0x0f, 0x05]), Some(3));
+        // After an addition, whose flags the host had (found by OpenSSL's rounds:
+        // the translator's own check of what it reasoned stopped it).
+        assert_eq!(block_of(&[0x01, 0xd8, 0x0f, 0xac, 0xd8, 0x07, 0x39, 0xd8, 0x75, 0x00, 0x0f, 0x05]), Some(4));
+        assert_eq!(block_of(&[0x0f, 0xac, 0xd8, 0x07, 0x72, 0x00, 0x0f, 0x05]), None);
+        assert_eq!(block_of(&[0x0f, 0xac, 0xd8, 0x07, 0x0f, 0xac, 0xd8, 0x03, 0x72, 0x00, 0x0f, 0x05]), None);
+        assert_eq!(block_of(&[0x0f, 0xac, 0xd8, 0x20, 0x39, 0xd8, 0x75, 0x00, 0x0f, 0x05]), None);
+        assert_eq!(block_of(&[0x66, 0x0f, 0xac, 0xd8, 0x07, 0x39, 0xd8, 0x75, 0x00, 0x0f, 0x05]), None);
+        assert_eq!(block_of(&[0x0f, 0xac, 0x18, 0x07, 0x39, 0xd8, 0x75, 0x00, 0x0f, 0x05]), None);
+    }
+
+    #[test]
     fn bit_scans_and_negation() {
         // BSF, BSR, and both with F3h in front (the same, on a CPU without TZCNT and
         // LZCNT), of EBX and RBX into EAX and RAX, of memory; of a zero the register is
@@ -2316,6 +2371,40 @@ mod tests {
                 assert_eq!(c.reg[RDX], if bci == -1 { 2 } else { 1 }, "{} bytes, the method at {method:#x}, {low}, round {round}, entry_bci {bci}", code.len());
             }
             assert!(jit.stats.forgotten + jit.stats.beside >= 1, "the method at {method:#x}: no store was refused");
+        }
+    }
+
+    #[test]
+    fn instructions_behind_vex_in_a_block() {
+        // As OpenSSL's AVX rounds have them (R123): vmovdqu xmm0, [rsi]; vpshufb
+        // xmm0, xmm0, xmm1; vpaddd xmm2, xmm0, [rsi+1] (memory at no multiple of
+        // 16); vmovdqa [rsi+16], xmm2; vpalignr xmm3, xmm2, xmm0, 4; vpsrld xmm4,
+        // xmm3, 7; vpxor xmm5, xmm4, xmm3; syscall.
+        let code = [
+            0xc5, 0xfa, 0x6f, 0x06, 0xc4, 0xe2, 0x79, 0x00, 0xc1, 0xc5, 0xf9, 0xfe, 0x56, 0x01, 0xc5, 0xf9, 0x7f, 0x56, 0x10,
+            0xc4, 0xe3, 0x69, 0x0f, 0xd8, 0x04, 0xc5, 0xd9, 0x72, 0xd3, 0x07, 0xc5, 0xd9, 0xef, 0xeb, 0x0f, 0x05,
+        ];
+        let data: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(37) ^ 0x5a).collect();
+        let m = guest(&code, &data);
+        assert_eq!(translate(&m, CODE, false).map(|b| b.starts.len()), Some(7), "all seven are in the block");
+        let (c, m) = checked(&code, &data, &|c| {
+            c.reg[RSI] = DATA;
+            c.xmm[2] = 0x8003_0201_0f0e_0d0c;
+            c.xmm[3] = 0x0706_0504_ff00_0908;
+            // Every upper half holds something: those written are zero after.
+            c.ymm = [0x1111_2222_3333_4444; 32];
+        });
+        for (i, upper) in c.ymm.chunks(2).enumerate().take(8) {
+            let written = matches!(i, 0 | 2 | 3 | 4 | 5);
+            assert_eq!(upper, if written { [0, 0] } else { [0x1111_2222_3333_4444; 2] }, "the upper half of YMM{i}");
+        }
+        // What was stored is XMM2, and is not nothing.
+        let stored = (m.read_u64(DATA + 16).unwrap(), m.read_u64(DATA + 24).unwrap());
+        assert_eq!(stored, (c.xmm[4], c.xmm[5]));
+        assert_ne!(stored, (0, 0));
+        // Of 256 bits, with W, and with a prefix before it: not read.
+        for code in [&[0xc5, 0xdd, 0xef, 0xeb, 0x0f, 0x05][..], &[0xc4, 0xe1, 0xd9, 0xef, 0xeb, 0x0f, 0x05], &[0x66, 0xc5, 0xd9, 0xef, 0xeb, 0x0f, 0x05]] {
+            assert!(translate(&guest(code, &[]), CODE, false).is_none(), "{code:02x?}");
         }
     }
 
