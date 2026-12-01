@@ -10423,3 +10423,39 @@ mechanical, in one card.
 (With R127 merged, at the merge of this card's branch: its three rows, MOVNTDQ,
 MOVNTPS and MOVNTPD, are in the trial too, 93 cases, and none of 128 bits behind
 VEX is left to the interpreter in MOVNTDQ's.)
+
+## R129: what is mechanical, together (2026-12-01)
+
+The owner, 2026-12-01: what is mechanical goes in together, one card and one run
+of the suites; what needs something new goes one at a time. With the vectors'
+check whole (R128), a wrong one among many is stopped in its own case.
+
+- **What "mechanical" is here**: a row whose translation is one instruction of
+  the host's of a shape the translator already writes (two vectors into one,
+  element by element; or one into one), or a form behind VEX of a row whose
+  legacy form is translated. Nothing that writes flags, nothing of 256 bits,
+  nothing that chooses by what an operand holds.
+- **The rows**: saturated additions and subtractions of bytes and words
+  (PADDSB, PADDSW, PADDUSB, PADDUSW, PSUBSB, PSUBSW, PSUBUSB, PSUBUSW), the
+  rounded averages (PAVGB, PAVGW), the smaller and the larger of every width
+  and sign there is (PMINSW, PMAXSW; PMINSB, PMINSD, PMINUW, PMINUD, PMAXSB,
+  PMAXSD, PMAXUW, PMAXUD), the lower halves of products (PMULLW, PMULLD), the
+  comparisons of 64 bits (PCMPEQQ, PCMPGTQ), the absolute values (PABSB,
+  PABSW, PABSD), the layings side by side of floats (UNPCKLPS, UNPCKLPD,
+  UNPCKHPS, UNPCKHPD): each in its legacy form and behind VEX at 128 bits. And
+  behind VEX the four whose legacy forms were there: MOVHPS and MOVHPD from
+  memory with MOVLHPS, MOVLPS and MOVLPD from memory, PMOVMSKB, SHUFPS.
+- **Hypothesis**: every one of their cases passes the check with blocks made at
+  once, and none of 128 bits is left to the interpreter in them; the container
+  suites pass by the three ways (but for the test of timer signals by the
+  checked JIT, which R127 found to depend on the load). No work is known that
+  these make faster: nothing is claimed of speed, and `bench` is run to see
+  that nothing is slower.
+- **How it is held**: the vectors' trial with every one of these cases; each
+  new instruction of the host's set beside what an assembler makes of its name
+  (as the others are); wrong translations made on purpose, a sample.
+- **Next move for each result**: a case differs → that row is put right or
+  taken out of the card, and said. All pass → the next card is what needs
+  something new, chosen by a work that shows it (256 bits, the comparisons of
+  strings, the packed arithmetic of floats).
+- **Cut-off**: today.
