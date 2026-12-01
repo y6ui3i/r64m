@@ -10268,3 +10268,35 @@ of 3,387 million instructions (143 million before).
 **Next**: the 1.4 times, which `sha256` and (K) share: what an instruction left
 to the interpreter costs (60 ns, R122) and what the two stores cost, each
 measured by taking it away. And, a card of its own, the hole above.
+
+## R127: the 1.4 times of `sha256` and of `math`'s functions, divided (2026-12-01)
+
+Both are in blocks but for a few instructions, and both take about 1.4 times
+what they take by `--cpu=v1` (0.42 s for 0.31 s; 0.78 s for 0.57 s).
+
+- **What could be in it**, each to be taken away and the work timed again: (a)
+  the instructions still left to the interpreter: MOVNTDQ 4.2 million in
+  `sha256` (the filling of the 64 MB before the hashing), STMXCSR 1.0 million
+  and CMPSD 0.5 million in (K), at the 60 ns apiece R122 found; whether v1 has
+  the same MOVNTDQ was never counted; (b) the two stores that make an upper
+  half zero after every instruction behind VEX; (c) that the AVX code is simply
+  more work for the host than the plain code (nothing to take away: what is
+  left when (a) and (b) are gone).
+- **Hypothesis**: (a) is most of `sha256`'s (4.2 million at 60 ns is 0.25 s,
+  more than the whole difference, so either v1 pays it too or it is most of
+  it), and about half of (K)'s; (b) is small, a few percent.
+- **What is changed from before**: for (b), a build with the two stores taken
+  out, for timing alone and thrown away (it is wrong: an upper half would
+  stay). For (a): MOVNTDQ into blocks (a store of 128 bits at a multiple of 16,
+  as MOVDQA's; the hint about the cache is nothing to r64m), legacy and behind
+  VEX; CMPSD and CMPSS (the scalar comparison that makes a mask) in both forms,
+  where both operands are numbers, the rest left to the interpreter as the
+  arithmetic does. STMXCSR is not put in: a block's own flags of floats are in
+  the host's register until the way out, and to write MXCSR from inside one is
+  a change to that, a card of its own if the numbers ask for it.
+- **Next move for each result**: (a) is it → those instructions stay in, and
+  the works are within 1.2 of v1 or the remainder is named. (b) is more than
+  5% → the stores are made once for a register in a block, or the upper halves
+  are kept another way: its own card. Neither → (c): said, and the 1.4 stays
+  until blocks themselves are better.
+- **Cut-off**: today.
