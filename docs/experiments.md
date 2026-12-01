@@ -9855,3 +9855,194 @@ interpreter (`--jit-why`), each with its native build beside it. Until there is
 one, putting rows of R104 to R119 into blocks would be work with nothing to
 measure it by. Graviton and box64 wait for that ruler too: on the works above
 they would say again what the README says.
+
+## R122: a ruler the raised CPU moves (2026-12-01)
+
+R121: the four works of `bench` are the same by the Ivy Bridge and by `--cpu=v1`.
+Before a row of R104 to R119 is put into blocks there has to be a work that the
+rows are in.
+
+- **Candidates**: small programs for the Python image (Debian's glibc 2.41, its
+  OpenSSL and zlib; the image is there by its digest for both x86-64 and arm64,
+  so each has its native time beside it), each doing one kind of work for a
+  fraction of a second natively: (A) SHA-256 of 64 MB by `hashlib`, which is
+  OpenSSL's, chosen by CPUID among its assembly; (B) strings searched, split,
+  joined and changed in case; (C) bytes copied and replaced; (D) JSON written
+  and read; (E) numbers formatted and rounded; (F) zlib's compression and
+  CRC-32; (G) strings sorted. Each timed by the guest's own clock around the
+  work alone, by the Ivy Bridge, by v1 and natively, with what the interpreter
+  ran (`--jit-why`, `--jit-stats`).
+- **Hypothesis**: (A) is much slower by the Ivy Bridge than by v1: OpenSSL takes
+  its SSSE3 or AVX rounds, which are the interpreter's, where under v1 it takes
+  plain ones that are in blocks. (B), (C), (G) differ little: on an Ivy Bridge
+  glibc keeps to SSE2 for most of its string functions (R120). (E) has ROUNDSD
+  and (F) may have PCLMULQDQ or CRC32; how much is not guessed.
+- **What is changed from before**: nothing in r64m. Scripts of the probe are
+  outside the repository; what comes of them into it is new works of `bench`.
+- **Next move for each result**: a candidate whose time differs between the CPUs
+  by more than its spread, or whose instructions outside blocks are of the new
+  rows by more than 1% → it becomes a work of `bench`, and its list is the
+  order rows go into blocks (the card after). None does → the raised CPU costs
+  nothing that can be found by looking, the new rows are not where the speed
+  stage begins, and the next card is Graviton with QEMU and box64 on the works
+  there are, then the JIT's own cost (`compile` is 2.6 times native here).
+- **Cut-off**: today.
+
+**Result (2026-12-01): one of the seven, and it is large. SHA-256 by OpenSSL is 150 times slower by the Ivy Bridge than by v1, and it is a work of `bench` now.**
+
+The seven, once each on the Mac (the guest's own clock around the work, seconds;
+the instructions run outside blocks, of all):
+
+| | work | native | Ivy Bridge | `--cpu=v1` | outside blocks, Ivy | outside blocks, v1 |
+|---|---|---|---|---|---|---|
+| A | SHA-256 of 64 MB | 0.047 | 82.6 | 0.317 | 817 million of 2,293 (36%) | 2 million of 3,036 |
+| B | strings searched, split, joined | 0.157 | 0.237 | 0.199 | 0.6% | 0.5% |
+| C | bytes copied, replaced | 0.040 | 0.063 | 0.060 | 9.2% | 9.0% |
+| D | JSON written and read | 0.091 | 0.282 | 0.294 | 1.0% | 0.1% |
+| E | numbers formatted, rounded | 0.117 | 0.439 | 0.450 | 0.2% | 0.1% |
+| F | zlib's compression, CRC-32 | 0.013 | 0.450 | 0.452 | 4.5% | 1.8% |
+| G | strings sorted | 0.069 | 0.103 | 0.094 | 0.5% | 0.2% |
+
+- B and G looked 19% and 9% slower by the Ivy Bridge at that one run. Five runs
+  each say they are not: B 0.179 to 0.225 and 0.178 to 0.213, G 0.090 to 0.099
+  and 0.090 to 0.105. The new rows the interpreter ran in them are the four of
+  `start` (R121) and a few dozen more. So the hypothesis for B, C, G holds, and
+  E's ROUNDSD and F's PCLMULQDQ are not there to be seen.
+- **A**, as the hypothesis said, and more than was thought. As a work of `bench`
+  (`sha256`: `python3 -c` of the same, 3 rounds, medians): 51.2 s by the Ivy
+  Bridge, 0.351 s by v1 (146 times), 1.08 s by OrbStack's QEMU, 0.046 s
+  natively. By v1 r64m is 3 times as fast as that QEMU; by the Ivy Bridge it is
+  49 times slower than it. (Native is not the same work: the arm64 OpenSSL has
+  the Arm's own SHA-256 instructions, which an Ivy Bridge has no kin of.)
+- What the interpreter ran in A (`--jit-why`, of 4 MB: 57 million of 237 outside
+  blocks): SHRD by a constant (`0f ac`) 25.2 million, which is no new
+  instruction but one never put into blocks, OpenSSL's AVX rounds using it for
+  their rotations; then, all behind VEX at 128 bits: PXOR 6.3 million, PADDD
+  4.2, the shifts of group 72h (PSRLD 3.9, PSLLD 1.6) and 73h (PSRLQ 3.1),
+  PSHUFB 1.8, PSHUFD 1.6, PALIGNR 1.6, MOVDQA's store 1.0, MOVDQU's load 0.3.
+  Eleven rows and SHRD are all of it.
+- What it costs is not only the interpreter's own time: each of those
+  instructions ends a block and the next begins where no block does (37.4
+  million blocks entered for 180 million instructions in them, 37.3 million
+  ways out arriving "where no block begins"). 51 s over 817 million
+  instructions is about 60 ns each, far more than the interpreter takes for one
+  instruction of a trace. How those 60 ns divide (leaving, the flags settled,
+  the look for a block, the interpreter itself) was not measured.
+- F is 34 times native by both CPUs, with 2% to 5% outside blocks: not the
+  raised CPU's, and not looked into (the arm64 zlib may have the Arm's CRC-32
+  and r64m's x86 one a table; said, not shown).
+- A mistake of the way, caught: the first `sha256` round said QEMU took 54.4 s,
+  the same as r64m. r64m was still registered with `binfmt_misc` (the command
+  that takes it off was piped to `head -1`, which ended it before it did), so
+  the side called `qemu` was r64m. Taken off for certain, shown by `xtask
+  status`, and that side run again: 1.08 s. R121's QEMU times were taken with
+  r64m off (its status was printed then).
+
+**Next**: SHRD and the eleven VEX rows into blocks, with `sha256` as the measure
+and v1's 0.35 s as what there is to reach; and, as a thing of its own, what an
+instruction left to the interpreter costs when it is in a loop (60 ns), since
+every row not yet translated pays it. Until then a program that takes OpenSSL's
+or another library's AVX paths is far slower by r64m's default CPU than by
+`--cpu=v1`: said in the README with this pull request.
+
+## R123: SHRD and the rows of OpenSSL's AVX SHA-256 into blocks (2026-12-01)
+
+R122: `sha256` takes 51 s by the Ivy Bridge and 0.35 s by `--cpu=v1`, and what the
+interpreter is left with is SHRD by a constant and eleven rows behind VEX at 128
+bits.
+
+- **Hypothesis**: with those in blocks, `sha256` by the Ivy Bridge is within
+  twice v1's time (the AVX rounds are no more instructions than the plain ones:
+  2,293 million for 3,036), and under 1% of its instructions are outside blocks.
+- **What is changed from before**: the translator reads an instruction behind
+  VEX (two bytes or three, 128 bits, W clear, no prefix before it) where the
+  row is one whose legacy form it already translates and that is of whole
+  numbers: MOVDQA and MOVDQU both ways, PAND, PANDN, POR, PXOR, the packed
+  additions, subtractions, comparisons and layings side by side, PMULUDQ,
+  PSHUFD, the shifts by a constant; and two it had not in any form, behind VEX
+  only: PSHUFB and PALIGNR. Three things differ from the legacy forms and are
+  all there is to it: the first source is a register of its own, memory need
+  not be at a multiple of 16 (but for MOVDQA), and the upper half of the
+  register written is made zero. Not under `--cpu=v1`. And SHRD of a register
+  by a constant, at 32 and 64 bits, where its flags are read by nothing (as the
+  rotations are): one instruction of the host's.
+- **How it is held**: the interpreter is held to hal by the vectors; blocks are
+  held to the interpreter by `--jit-check`, on the vectors' own programs for
+  these rows with every block made at once, and on the container suites by the
+  three ways.
+- **Next move for each result**: within twice → the next rows by `--jit-why` on
+  another work of the kind (AES, a TLS handshake), and the README's table
+  measured again. Still far → `--jit-why` and `--jit-stats` again: what is
+  left, or what the blocks cost (the two stores that zero an upper half are
+  the first thing looked at). A program differs under `--jit-check` → that
+  row's translation is wrong; put right, and said.
+- **Cut-off**: today.
+
+**Result (2026-12-01): `sha256` by the Ivy Bridge is 0.43 s where it was 51 s: 1.4 times v1's, and 0.3% of its instructions are outside blocks.**
+
+`cargo xtask bench --against v1 sha256` on the Mac, 3 rounds, medians: 0.432 s
+by the Ivy Bridge (51.2 s before, R122), 0.316 s by `--cpu=v1`. QEMU's 1.08 s was
+not taken again: against R122's, r64m by its default CPU is 2.5 times as fast as
+it where it was 49 times slower. The digest is the host's own `hashlib`'s for
+the same bytes. Outside blocks: 6.3 million of 2,299 million instructions (817
+million before).
+
+- Both halves of the hypothesis hold. Why it is 1.4 times v1's and not the same
+  was not looked into: the two stores that zero an upper half after each
+  instruction behind VEX are the first thing to look at, as the card said, and
+  what is left to the interpreter is the next.
+- What is left there: MOVNTDQ (`66 0f e7`), 4.2 million: the store that goes
+  round the cache, which glibc's `memset` takes for the 64 MB the work fills
+  first (by the Ivy Bridge and by v1 alike, as far as was seen: not counted
+  under v1). Nothing else is above 0.1 million.
+- Held, as the card said: (1) every program of the vectors (380) by `--jit-check
+  --jit-now` ends with 0, the check now comparing the upper halves too, which it
+  did not; (2) a trial of the vectors' tests runs the 37 cases of the rows
+  translated behind VEX that way, and fails if an instruction of 128 bits
+  behind VEX is left to the interpreter in them (but in the stores' own case,
+  whose program stores beside its code and is the interpreter's for that, the
+  legacy stores as well); (3) unit tests: seven instructions as OpenSSL has them
+  in one block, with every upper half full before and those written zero
+  after, memory at no multiple of 16, and the three forms not read (256 bits,
+  W, a prefix before); SHRD under every condition after it, at both widths, by
+  every count, with another register and with itself; (4) under `--cpu=v1`
+  the translator refuses what the interpreter does, said with the bytes; (5)
+  `sha256` of 1 MB by `--jit-check`: no difference.
+- That the check sees a wrong translation was tried by making eight: PXOR's and
+  PADDD's first source the register written, PSHUFB's mask without its top bit,
+  PALIGNR's halves the other way about, the shift's source, the upper half of
+  the wrong register made zero, and the upper halves not made zero at all: each
+  stopped by `--jit-check` on the vectors' programs, in the row's own case. And
+  SHRD's two registers the other way about: stopped by its unit test. The
+  eighth, memory behind VEX asked to be at a multiple of 16, changes nothing
+  that can be seen (the instruction is then the interpreter's, which gives the
+  same): it is slower, not wrong.
+- A mistake of the way, caught by the translator's own check: SHRD left the
+  host's flags as the instruction before it had them, and said nothing of it,
+  so the translator's reasoning about a jump after it would have been of flags
+  that are not SHRD's. The check stopped r64m at the first of OpenSSL's rounds
+  (after an addition); the unit test had only programs that begin with SHRD,
+  and has that case now, which fails without the fix.
+- A second mistake, caught by the container suites: SHRD was said to the
+  translator's reasoning to be a writer of all six flags, so that a SHRD before
+  another was taken to have dead flags because of the second; but a SHRD is in a
+  block only where its own flags are dead, and the second, before a jump that
+  read them, was not in it. The block then ended with flags that were neither's.
+  Nothing wrong came of it that was seen (the interpreter ran the second next,
+  which writes them all), but the checked JIT said so in SHA-512's rounds
+  (`RFLAGS 0x287 -> 0x216`, a block of 62 instructions) and nginx stopped
+  there: one case of 405 failed at the first run, `goal` by the checked JIT.
+  SHRD is now as the rotations are to that reasoning: no writer. The unit test
+  has two SHRD before a jump, which fails without the fix. After it, eight of
+  `hashlib`'s digests by `--jit-check` are the host's, and **`cargo xtask
+  container`: 405 pass, 0 fail, by the three ways.** `sha256` is 0.423 s and
+  0.311 s by v1 with that fix (the numbers above are from before it).
+- The cache of translations is another's under `--cpu=v1`: blocks made by the
+  Ivy Bridge may hold instructions the older CPU has not.
+
+**Next**: the same again on other work of the kind, one card each: what a TLS
+handshake leaves the interpreter (AES and the carry-less multiplication behind
+VEX, by the look of OpenSSL's choices), SHA-512's rows, MOVNTDQ; and the 1.4
+times. Graviton, QEMU 9.2.2 and box64 are measured when more of R104 to R119 is
+in blocks, not before (the owner, 2026-12-01: to measure now would not be
+fair to r64m), and the README's table with them.
