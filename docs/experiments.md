@@ -10268,3 +10268,31 @@ of 3,387 million instructions (143 million before).
 **Next**: the 1.4 times, which `sha256` and (K) share: what an instruction left
 to the interpreter costs (60 ns, R122) and what the two stores cost, each
 measured by taking it away. And, a card of its own, the hole above.
+
+## R128: the vectors' programs with their code on a page of its own (2026-12-01)
+
+R126 found that 38 of the vectors' 380 programs, run by blocks, are the
+interpreter's but for a handful of instructions: they store into their data,
+which is on the page their code begins on, and r64m forgets that page's blocks.
+So the check of blocks against the interpreter held nothing of the rows that
+write their operand, and a legacy form broken in R126 passed it.
+
+- **What is changed**: the generator puts a program's code at the first multiple
+  of 16 KB after its data (the largest page r64m's hosts have), where it was
+  put straight after it. Nothing else of a program changes; every address of
+  code does, so every trace is taken again on hal (`cargo xtask vectors hal`),
+  and the six cases of what the CPU refuses, whose handler's address is worked
+  out from where the code is.
+- **Hypothesis**: (a) every trace taken again differs from the one kept only in
+  the addresses of code (RIP, and what a call or a fault says of it); (b) r64m's
+  interpreter prints the new traces as it printed the old (386 cases); (c) by
+  blocks made at once, no program has its page's blocks forgotten, and the
+  rows that write their operand run in blocks: the ten cases taken out of the
+  trial in R126 go back in, and pass the check.
+- **Next move for each result**: (a) a trace differs in more than addresses →
+  that case looked at before anything is kept: either hal is not the same
+  machine it was, or the program is not the same but for its addresses. (b)
+  fails → r64m has something that depends on where code is: found. (c) a store
+  row differs under the check → a wrong translation that was there unseen:
+  put right, and said, each one.
+- **Cut-off**: today.
