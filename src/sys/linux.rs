@@ -335,11 +335,23 @@ fn epoll_ctl(m: &Mem, epoll: u64, op: u64, fd: u64, event: u64) -> Result<u64, u
 /// `epoll_wait` and `epoll_pwait`: the events the kernel gives are written to the
 /// guest in its 12 bytes each.
 fn epoll_wait(m: &mut Mem, epoll: u64, events: u64, most: u64, timeout: u64, mask: u64, mask_size: u64) -> Result<u64, u64> {
+    epoll_waited(m, libc::SYS_epoll_pwait, epoll, events, most, timeout, mask, mask_size)
+}
+
+/// `epoll_pwait2` (R137): the same, the time to wait a place where seconds and
+/// nanoseconds are, or nothing for as long as it takes.
+fn epoll_wait_nanoseconds(m: &mut Mem, epoll: u64, events: u64, most: u64, time: u64, mask: u64, mask_size: u64) -> Result<u64, u64> {
+    let time = buf(m, time, if time == 0 { 0 } else { 16 })?;
+    epoll_waited(m, 441, epoll, events, most, time, mask, mask_size)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn epoll_waited(m: &mut Mem, call: c_long, epoll: u64, events: u64, most: u64, timeout: u64, mask: u64, mask_size: u64) -> Result<u64, u64> {
     if most == 0 || most > 1 << 16 {
         return Err(EINVAL);
     }
     let mut host = vec![[0u64; 2]; most as usize];
-    let n = raw(libc::SYS_epoll_pwait, [epoll, host.as_mut_ptr() as u64, most, timeout, p(m, mask)?, mask_size])?;
+    let n = raw(call, [epoll, host.as_mut_ptr() as u64, most, timeout, p(m, mask)?, mask_size])?;
     for (i, event) in host.iter().take(n as usize).enumerate() {
         let at = events + 12 * i as u64;
         m.write_u32(at, event[0] as u32).map_err(|_| EFAULT)?;
@@ -1107,6 +1119,64 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
         55 => same(m, libc::SYS_getsockopt, 0b1_1000),
         213 => raw(libc::SYS_epoll_create1, [0; 6]),
         232 => epoll_wait(m, a[0], a[1], a[2], a[3], 0, 8),
+        441 => epoll_wait_nanoseconds(m, a[0], a[1], a[2], a[3], a[4], a[5]),
+        // POSIX timers (R137): the kernel's own. The signal a timer sends is the
+        // host's to this process or to the thread named, and reaches the guest as
+        // any signal does, with what the kernel says of it (that it is a
+        // timer's, which, and its value), laid out the same on both.
+        222 => same(m, libc::SYS_timer_create, 0b110),
+        223 => same(m, libc::SYS_timer_settime, 0b1100),
+        224 => same(m, libc::SYS_timer_gettime, 0b10),
+        225 => same(m, libc::SYS_timer_getoverrun, 0),
+        226 => same(m, libc::SYS_timer_delete, 0),
+        227 => same(m, libc::SYS_clock_settime, 0b10),
+        // The clock's adjustment, read or set: laid out the same on both.
+        159 => same(m, libc::SYS_adjtimex, 0b1),
+        305 => same(m, libc::SYS_clock_adjtime, 0b10),
+        // POSIX message queues: the kernel's own.
+        240 => p(m, a[0]).and_then(|name| p(m, a[3]).and_then(|about| raw(libc::SYS_mq_open, [name, open_flags(a[1], true), a[2], about, 0, 0]))),
+        241 => same(m, libc::SYS_mq_unlink, 0b1),
+        242 => same(m, libc::SYS_mq_timedsend, 0b10010),
+        243 => same(m, libc::SYS_mq_timedreceive, 0b11010),
+        244 => same(m, libc::SYS_mq_notify, 0b10),
+        245 => same(m, libc::SYS_mq_getsetattr, 0b110),
+        // futex_waitv: several words waited on at once. Each is told as three
+        // words, the second the address.
+        449 => {
+            if a[1] == 0 || a[1] > 128 {
+                return Some(Err(EINVAL));
+            }
+            let mut words = Vec::with_capacity(a[1] as usize);
+            for i in 0..a[1] {
+                let at = a[0] + 24 * i;
+                let (Ok(value), Ok(address), Ok(rest)) = (m.read_u64(at), m.read_u64(at + 8), m.read_u64(at + 16)) else { return Some(Err(EFAULT)) };
+                match buf(m, address, 4) {
+                    Ok(host) => words.push([value, host, rest]),
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+            p(m, a[3]).and_then(|until| raw(449, [words.as_ptr() as u64, a[1], a[2], until, a[4], 0]))
+        }
+        // The table of segments of the process's own (modify_ldt): read, there is
+        // none; to write one is for code of 16 and 32 bits, which r64m does not run.
+        154 if matches!(a[0], 0 | 2) => Ok(0),
+        154 => Err(ENOSYS),
+        303 => same(m, libc::SYS_name_to_handle_at, 0b1110),
+        // What reaches into the kernel or the machine itself, refused as a container
+        // of Docker's refuses it whatever it is given (R137: asked of hal, each
+        // one): bpf, perf_event_open, userfaultfd, io_uring's three, syslog, the
+        // kernel's modules, swap, reboot, acct, kexec, the kernel's keys, quotas,
+        // vhangup, the ports of the machine, lookup_dcookie, kcmp, the moving of
+        // pages between nodes, fanotify, open_by_handle_at, the setting of the
+        // time and of the host's names, pivot_root. r64m is for containers
+        // (ADR 0017), and says what one says.
+        321 | 298 | 323 | 425..=427 | 103 | 175 | 176 | 313 | 167 | 168 | 169 | 163 | 246 | 320 | 248..=250 | 179 | 443 | 153 | 172 | 173 | 212 | 312 | 279 | 256 | 300 | 301
+        | 304 | 164 | 170 | 171 | 155 => Err(libc::EPERM as u64),
+        // Not there, on purpose, and said so without a word: rseq (the kernel would
+        // be given addresses of the guest's code to go back to, which mean nothing
+        // to it; a C library goes on without); clone3 (a container says the same,
+        // so that `clone` is taken, which is there).
+        334 | 435 => Err(ENOSYS),
         233 => epoll_ctl(m, a[0], a[1], a[2], a[3]),
         270 => {
             // (The set is behind the pointer the last argument points at.)

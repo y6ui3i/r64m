@@ -157,3 +157,4 @@ number passes the file's last, a new file is begun.
 - R134: scheduling, priority, and memory kept in (2026-12-02)
 - R135: the calls of files (2026-12-02)
 - R136: who a process is, signals with what they carry, and processes by their descriptors (2026-12-02)
+- R137: timers, POSIX message queues, and what is refused on purpose (2026-12-02)

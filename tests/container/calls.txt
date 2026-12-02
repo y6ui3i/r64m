@@ -102,3 +102,69 @@ execveat under no directory: EBADF; with a flag there is not: EINVAL
 process_vm_readv of itself: 16 "in this process"; process_vm_writev: 15 "written across"; from nowhere: EFAULT; of nobody: ESRCH
 restart_syscall with nothing to begin again: EINTR
 ? 0
+$c timers
+timer_create ok; set for 20 ms: ok, it had been unset 1; timer_gettime ok: some of it left 1, no interval 1
+it rang 1 time: a timer's 1, the timer made 1, the value 1234
+after it rang, unset 1
+every 5 ms: five and more 1; stopped ok, it had an interval of 5 ms 1; none after 1; timer_getoverrun says a count 1
+at a moment: ok, rang 1
+for one thread: ok, a second timer with another number 1, rang on that thread 1, the value 99
+for a thread that is not: EINVAL; on a clock that is not: EINVAL; with nothing said of how to tell: ok, deleted ok
+timer_delete ok, again: EINVAL; timer_gettime of it: EINVAL; timer_settime from nowhere: EFAULT
+clock_settime: EPERM; of the clock that only goes on: EPERM
+epoll_pwait2 with nothing ready, 2 ms: 0; with one ready: 1, what was asked 1, its word 1122334455667788; with a time that is none: EINVAL
+futex_waitv on two words that are as said, until 5 ms on: ETIMEDOUT; with one that is not as said: EAGAIN; on none: EINVAL
+? 0
+$c mqueue
+mq_open ok; to make what is there: EEXIST; what is not there: ENOENT; with room for no message: EINVAL
+mq_getsetattr ok: flags 800, at most 3 messages of 16 bytes, 0 there
+sent ok, ok, ok; to a full queue: EAGAIN; a message too long: EMSGSIZE; with a priority too high: EINVAL
+3 there
+into too little room: EMSGSIZE
+received 5 bytes "high" of priority 30
+received 7 bytes "middle" of priority 9
+received 4 bytes "low" of priority 1
+from an empty queue: EAGAIN; to wait: ok, it was 800; waited 20 ms: ETIMEDOUT
+mq_notify ok, again while one is asked: EBUSY; told 1 time with the value 55; then received "from the child"; taking back what is no longer asked: ok
+mq_unlink ok, again: ENOENT; the descriptor still sends: ok; closed: EBADF
+? 0
+$c refused
+bpf: EPERM
+perf_event_open: EPERM
+userfaultfd: EPERM
+io_uring_setup: EPERM
+io_uring_enter: EPERM
+io_uring_register: EPERM
+syslog: EPERM
+init_module: EPERM
+delete_module: EPERM
+adjtimex, to read: ok
+swapon: EPERM
+reboot: EPERM
+acct: EPERM
+kexec_load: EPERM
+add_key: EPERM
+keyctl: EPERM
+quotactl: EPERM
+vhangup: EPERM
+iopl: EPERM
+ioperm: EPERM
+modify_ldt, to read: ok
+lookup_dcookie: EPERM
+name_to_handle_at: EOPNOTSUPP
+kcmp of itself: EPERM
+move_pages: EPERM
+migrate_pages: EPERM
+fanotify_init: EPERM
+open_by_handle_at: EPERM
+clock_adjtime: ok
+settimeofday: EPERM
+sethostname: EPERM
+setdomainname: EPERM
+pivot_root: EPERM
+? 0
+$c not_there
+! waits all: ptrace and seccomp, which r64m has not written (R137)
+seccomp, asked whether it can let a call by: ok
+ptrace, a child asking to be traced: ok
+? 0
