@@ -408,6 +408,28 @@ pub fn fault(c: &mut Cpu, m: &mut Mem, s: &mut Sys, stop: &Stop) -> Option<bool>
     Some(false)
 }
 
+/// A filter of calls answered TRAP (R139): SIGSYS, as the kernel forces it, with
+/// what it says of the call: which (and of which architecture), from where, and the
+/// filter's datum. For the guest's handler if it has one and has not blocked the
+/// signal; `false` if it has not, and then the process is to end by the signal.
+pub fn seccomp_trap(c: &mut Cpu, m: &mut Mem, s: &mut Sys, number: u64, datum: u32) -> bool {
+    let signal = libc::SIGSYS as u64;
+    let action = s.proc().actions[signal as usize];
+    if action[0] <= 1 || s.blocked >> (signal - 1) & 1 != 0 {
+        return false;
+    }
+    let mut info = [0u8; 128];
+    info[0..4].copy_from_slice(&(signal as u32).to_le_bytes());
+    info[4..8].copy_from_slice(&datum.to_le_bytes());
+    // SYS_SECCOMP.
+    info[8..12].copy_from_slice(&1u32.to_le_bytes());
+    info[16..24].copy_from_slice(&c.rip.to_le_bytes());
+    info[24..28].copy_from_slice(&(number as u32).to_le_bytes());
+    info[28..32].copy_from_slice(&super::seccomp::ARCH_X86_64.to_le_bytes());
+    let blocked = s.blocked;
+    enter(c, m, s, signal, &info, action, [0, 0, 0], blocked)
+}
+
 /// The process ends as `signal` ends one that does nothing about it.
 pub fn die_of(signal: i32) -> ! {
     unsafe {

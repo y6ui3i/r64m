@@ -260,6 +260,10 @@ fn main() {
     // `R64M_CACHE` to the first r64m, which the guest is not shown, and by the option
     // to every r64m a program starts.
     let cache = args.iter().take_while(|a| a.starts_with("--")).position(|a| a.starts_with("--cache=")).map(|i| args.remove(i)["--cache=".len()..].to_string());
+    // The filters of calls a program had when it started this one (R139): not the
+    // options' to carry on, but what the program has then.
+    let seccomp = args.iter().take_while(|a| a.starts_with("--")).position(|a| a.starts_with("--seccomp=")).map(|i| args.remove(i)["--seccomp=".len()..].to_string());
+    own_options.retain(|o| !o.starts_with("--seccomp="));
     let cache = cache.or_else(|| {
         let dir = std::env::var("R64M_CACHE").ok().filter(|d| !d.is_empty())?;
         own_options.insert(0, format!("--cache={dir}"));
@@ -435,6 +439,9 @@ fn main() {
     };
     system.set_auxv(elf::aux_vector(&mem, rsp));
     system.options = own_options;
+    if let Some(text) = &seccomp {
+        system.seccomp = sys::seccomp::Seccomp::from_text(text).unwrap_or_else(|| fail(format_args!("--seccomp=: not a list of filters")));
+    }
     system.program = std::fs::canonicalize(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| path.clone());
     let mut lines = std::io::BufWriter::new(std::io::stdout().lock());
     let mut blocks = if jit {

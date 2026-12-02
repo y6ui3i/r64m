@@ -15,6 +15,7 @@
 mod linux;
 #[cfg(target_os = "linux")]
 pub mod signal;
+pub mod seccomp;
 
 use crate::cpu::{Cpu, RAX, RDI, RDX, RSI};
 use crate::elf::INTERP_AT;
@@ -71,6 +72,9 @@ pub struct Proc {
     /// The System V segments attached (`shmat`): where, and how long each is.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     segments: std::collections::BTreeMap<u64, u64>,
+    /// The filters a thread gave to every thread at once (SECCOMP_FILTER_FLAG_TSYNC,
+    /// R139): each thread takes them at its next call.
+    seccomp_given: Option<seccomp::Seccomp>,
     /// Each thread's robust list (`set_robust_list`, R133): by the thread's number,
     /// where the list's head is in the guest's memory. The kernel walks a thread's
     /// list when the thread ends; the list is of the guest's addresses, which the
@@ -123,6 +127,10 @@ pub struct Sys {
     /// What a new thread of the guest's is to run: r64m's own loop, given by `main`,
     /// with the thread's registers, its handle on the memory and its `Sys`.
     pub thread: Option<fn(Cpu, Mem, Sys)>,
+    /// The thread's filters of calls (R139), and the number of the filters given to
+    /// every thread at once that it has taken.
+    pub seccomp: seccomp::Seccomp,
+    seccomp_seen: u64,
     /// The guest's pages whose mapping or protection a call has just changed: blocks
     /// made from them are to be forgotten before the program goes on (ADR 0016).
     pub changed: Option<(u64, u64)>,
@@ -133,7 +141,7 @@ impl Sys {
     pub fn new(out: Output, brk: u64) -> Sys {
         // A gap under the interpreter, as much as a stack: nothing of the two meets.
         let mmap_top = INTERP_AT - (256 << 20);
-        let proc = Proc { brk, brk_start: brk, mmap_top, actions: [[0; 4]; 65], named: BTreeSet::new(), segments: Default::default(), robust: Default::default(), rings: Default::default(), auxv: Vec::new() };
+        let proc = Proc { brk, brk_start: brk, mmap_top, actions: [[0; 4]; 65], named: BTreeSet::new(), segments: Default::default(), robust: Default::default(), rings: Default::default(), seccomp_given: None, auxv: Vec::new() };
         #[allow(unused_mut)]
         let mut s = Sys {
             out,
@@ -146,6 +154,8 @@ impl Sys {
             options: Vec::new(),
             program: String::new(),
             thread: None,
+            seccomp: Default::default(),
+            seccomp_seen: 0,
             changed: None,
         };
         #[cfg(target_os = "linux")]
@@ -168,6 +178,8 @@ impl Sys {
             options: self.options.clone(),
             program: self.program.clone(),
             thread: self.thread,
+            seccomp: self.seccomp.clone(),
+            seccomp_seen: self.seccomp_seen,
             changed: None,
         }
     }
@@ -231,6 +243,196 @@ pub fn attend(c: &mut Cpu) {
     signal::attend(c);
     #[cfg(not(target_os = "linux"))]
     let _ = c;
+}
+
+/// How many times a thread has given its filters to every thread (`TSYNC`).
+static SECCOMP_GIVEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What the guest's filters say of a call (R139): `None` if it is to be made;
+/// else what `call` is to answer, the call not made.
+fn filtered(c: &mut Cpu, m: &mut Mem, s: &mut Sys, number: u64, args: [u64; 6]) -> Option<Option<Exit>> {
+    use seccomp::*;
+    let given = SECCOMP_GIVEN.load(std::sync::atomic::Ordering::Acquire);
+    if given != s.seccomp_seen {
+        let filters = s.proc().seccomp_given.clone();
+        if let Some(filters) = filters {
+            s.seccomp = filters;
+        }
+        s.seccomp_seen = given;
+    }
+    if s.seccomp.strict {
+        // read, write, exit, rt_sigreturn: anything else ends the process.
+        if matches!(number, 0 | 1 | 15 | 60) {
+            return None;
+        }
+        process_ends(m, s);
+        killed_by(libc::SIGKILL);
+    }
+    if s.seccomp.filters.is_empty() {
+        return None;
+    }
+    let answer = s.seccomp.answer(&data(number, c.rip, args));
+    let datum = answer & 0xffff;
+    match answer & 0xffff_0000 {
+        RET_ALLOW | RET_LOG => None,
+        RET_ERRNO => {
+            c.reg[RAX] = (datum.min(4095) as u64).wrapping_neg();
+            Some(None)
+        }
+        // Nobody is told: neither a tracer nor a listener of the filter's (not
+        // written: R139). The kernel's answer then.
+        RET_TRACE | RET_USER_NOTIF => {
+            c.reg[RAX] = ENOSYS.wrapping_neg();
+            Some(None)
+        }
+        // SIGSYS, which says which call and from where; the registers as they were
+        // (the A register holds the call's number again).
+        RET_TRAP => {
+            #[cfg(target_os = "linux")]
+            if !signal::seccomp_trap(c, m, s, number, datum) {
+                process_ends(m, s);
+                killed_by(libc::SIGSYS);
+            }
+            Some(None)
+        }
+        // The thread, unless it is the last; then, and for an action there is not,
+        // the process, by SIGSYS.
+        RET_KILL_THREAD if live_threads() > 1 => Some(Some(Exit::Thread(0))),
+        _ => {
+            process_ends(m, s);
+            killed_by(libc::SIGSYS);
+        }
+    }
+}
+
+/// How many threads the process has, as the kernel counts them.
+fn live_threads() -> usize {
+    std::fs::read_dir("/proc/self/task").map_or(1, |d| d.count())
+}
+
+/// The process ends as `signal` ends one.
+fn killed_by(signal: i32) -> ! {
+    #[cfg(target_os = "linux")]
+    signal::die_of(signal);
+    #[cfg(not(target_os = "linux"))]
+    std::process::exit(128 + signal)
+}
+
+/// `seccomp` (R139), and `prctl`'s two of it.
+pub(crate) fn seccomp_call(m: &mut Mem, s: &mut Sys, op: u64, flags: u64, args: u64) -> Result<u64, u64> {
+    use seccomp::*;
+    // The mode the host's kernel has the process in: a container's filter puts it
+    // in the mode of filters before the guest has any.
+    let host_mode = host_seccomp_mode;
+    match op {
+        // The strict mode: only where no filter is, the host's included.
+        0 => {
+            if flags != 0 || args != 0 || host_mode() != 0 || s.seccomp.on() {
+                return Err(EINVAL);
+            }
+            s.seccomp.strict = true;
+            Ok(0)
+        }
+        1 => {
+            const TSYNC: u64 = 1;
+            const NEW_LISTENER: u64 = 8;
+            const TSYNC_ESRCH: u64 = 16;
+            if flags & !0x3f != 0 || flags & (TSYNC | NEW_LISTENER) == TSYNC | NEW_LISTENER && flags & TSYNC_ESRCH == 0 {
+                return Err(EINVAL);
+            }
+            let len = m.read_u16(args).map_err(|_| EFAULT)? as usize;
+            let at = m.read_u64(args + 8).map_err(|_| EFAULT)?;
+            if len == 0 || len > 4096 {
+                return Err(EINVAL);
+            }
+            // As the kernel asks: no new privileges, or the right to administer the
+            // system.
+            if !no_new_privileges() && !may_administer() {
+                return Err(libc::EACCES as u64);
+            }
+            let mut bytes = vec![0u8; 8 * len];
+            m.read_bytes(at, &mut bytes).map_err(|_| EFAULT)?;
+            let filter: Vec<Insn> = bytes
+                .chunks(8)
+                .map(|b| Insn { code: u16::from_le_bytes([b[0], b[1]]), jt: b[2], jf: b[3], k: u32::from_le_bytes([b[4], b[5], b[6], b[7]]) })
+                .collect();
+            if !check(&filter) || s.seccomp.strict {
+                return Err(EINVAL);
+            }
+            // A descriptor for a listener of USER_NOTIF: not written (R139).
+            if flags & NEW_LISTENER != 0 {
+                return Err(ENOSYS);
+            }
+            s.seccomp.add(filter)?;
+            if flags & TSYNC != 0 {
+                let mut p = s.proc();
+                p.seccomp_given = Some(s.seccomp.clone());
+                drop(p);
+                s.seccomp_seen = SECCOMP_GIVEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+            }
+            Ok(0)
+        }
+        2 => {
+            if flags != 0 {
+                return Err(EINVAL);
+            }
+            let action = m.read_u32(args).map_err(|_| EFAULT)?;
+            if known(action) { Ok(0) } else { Err(libc::EOPNOTSUPP as u64) }
+        }
+        // The sizes of what a listener reads and writes, and of what a filter reads.
+        3 => {
+            if flags != 0 {
+                return Err(EINVAL);
+            }
+            let sizes: Vec<u8> = [80u16, 24, 64].iter().flat_map(|n| n.to_le_bytes()).collect();
+            m.write_bytes(args, &sizes).map_err(|_| EFAULT)?;
+            Ok(0)
+        }
+        _ => Err(EINVAL),
+    }
+}
+
+/// `prctl(PR_GET_SECCOMP)`: the guest's filters, or the host's mode.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn seccomp_mode(s: &Sys) -> u64 {
+    if !s.seccomp.filters.is_empty() {
+        return 2;
+    }
+    host_seccomp_mode()
+}
+
+/// The mode of seccomp the host's kernel has r64m's process in.
+fn host_seccomp_mode() -> u64 {
+    #[cfg(target_os = "linux")]
+    return unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) }.max(0) as u64;
+    #[cfg(not(target_os = "linux"))]
+    0
+}
+
+/// Has the process been told it gains no privileges (`PR_SET_NO_NEW_PRIVS`)?
+fn no_new_privileges() -> bool {
+    #[cfg(target_os = "linux")]
+    return unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) } == 1;
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// Has the thread the capability CAP_SYS_ADMIN, in effect?
+#[cfg(not(target_os = "linux"))]
+fn may_administer() -> bool {
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn may_administer() -> bool {
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: i32,
+    }
+    let header = Header { version: 0x2008_0522, pid: 0 };
+    let mut data = [0u32; 6];
+    unsafe { libc::syscall(libc::SYS_capget, &header as *const Header, data.as_mut_ptr()) == 0 && data[0] >> 21 & 1 != 0 }
 }
 
 /// The process is about to end, by its own doing (`exit_group`, a fault nothing
@@ -321,6 +523,12 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys) -> Option<Exit> {
     let (a, b, d) = (c.reg[RDI], c.reg[RSI], c.reg[RDX]);
     let (e, f, g) = (c.reg[R10], c.reg[R8], c.reg[R9]);
     let number = c.reg[RAX];
+    // The guest's filters of calls first, as the kernel's come before the call.
+    if s.seccomp.on() || SECCOMP_GIVEN.load(std::sync::atomic::Ordering::Acquire) != s.seccomp_seen {
+        if let Some(done) = filtered(c, m, s, number, [a, b, d, e, f, g]) {
+            return done;
+        }
+    }
     // `--calls`: each call as it is made and, on a line of its own, what it answered
     // (a call that waits is seen waiting).
     let said = SAY_CALLS.load(std::sync::atomic::Ordering::Relaxed);
@@ -355,6 +563,7 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys) -> Option<Exit> {
         30 => shmat(m, s, a, b, d),
         #[cfg(target_os = "linux")]
         67 => shmdt(m, s, a),
+        317 => seccomp_call(m, s, a, b, d),
         #[cfg(target_os = "linux")]
         206 => io_setup(m, s, a, b),
         #[cfg(target_os = "linux")]

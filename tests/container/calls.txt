@@ -192,3 +192,37 @@ refused: uselib EPERM, ustat EPERM, sysfs EPERM, _sysctl EPERM, create_module EP
 refused: nfsservctl EPERM, getpmsg EPERM, putpmsg EPERM, afs_syscall EPERM, tuxcall EPERM, security EPERM, vserver EPERM
 not there: set_thread_area ENOSYS, get_thread_area ENOSYS, epoll_ctl_old ENOSYS, epoll_wait_old ENOSYS
 ? 0
+$c seccomp
+actions there are: 80000000:ok 0:ok 30000:ok 50000:ok 7fc00000:ok 7ff00000:ok 7ffc0000:ok 7fff0000:ok 12340000:EOPNOTSUPP
+sizes ok: 80 24 64
+mode 2; an operation there is not: EINVAL
+a filter without no_new_privs: EACCES
+refused: of no length EINVAL, a jump out of it EINVAL, not ending in a return EINVAL, a load of half a word EINVAL, a load past the data EINVAL, a load not at a multiple of four EINVAL, a division by nothing EINVAL, a word of memory there is not EINVAL, the remainder EINVAL, a flag there is not EINVAL
+ERRNO: installed ok, getppid -1 errno 77; one of 9999: ok, getuid -1 errno 4095; mode now 2
+ERRNO: ended with 0
+TRAP: the call says 102 (its own number); the signal says code 1, data 42, call 102, architecture c000003e, from somewhere 1
+TRAP: ended with 0
+TRAP with no handler: ended by signal 31
+KILL_PROCESS: ended by signal 31
+KILL_THREAD, the only thread: ended by signal 31
+KILL_THREAD among threads: the threads left 1, and this one goes on
+KILL_THREAD among threads: ended with 3
+an action there is not: ended by signal 31
+LOG lets it by 1; TRACE with no tracer: -1 errno 38; USER_NOTIF with nobody to tell: -1 errno 38
+LOG, TRACE, USER_NOTIF: ended with 0
+two of a kind: -1 errno 9 (the newer)
+TRAP before ERRNO: the signal came 1
+which stands: ended with 0
+by the arguments: ok; a write to 2: EBADF; to 1 it goes
+by the arguments: ended with 0
+worked out: ok, getppid -1 errno 5; by the length: ok, getuid -1 errno 64
+worked out: ended with 0
+a child of the filtered: -1 errno 33
+after execve, getppid: errno 33
+across fork and execve: ended with 0
+TSYNC: 0; the other thread's getppid had errno 44
+TSYNC: ended with 0
+strict, in a container: EINVAL
+strict with a flag: EINVAL
+strict: ended with 0
+? 0

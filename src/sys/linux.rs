@@ -984,6 +984,10 @@ fn execve_of(m: &Mem, s: &Sys, name: Vec<u8>, argv: u64, envp: u64) -> Result<u6
     for option in &s.options {
         args.push(CString::new(option.as_bytes()).map_err(|_| EINVAL)?);
     }
+    // The guest's filters of calls go on into the program it starts (R139).
+    if s.seccomp.on() {
+        args.push(CString::new(format!("--seccomp={}", s.seccomp.to_text())).map_err(|_| EINVAL)?);
+    }
     // The name the program is given for itself need not be its path.
     args.push(c"--argv0".to_owned());
     args.push(given.first().cloned().unwrap_or_else(|| file.clone()));
@@ -1516,6 +1520,13 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
             // a number; PR_SET_NAME and PR_GET_NAME take sixteen bytes.
             2 | 37 => buf(m, a[1], 4).and_then(|to| raw(libc::SYS_prctl, [a[0], to, 0, 0, 0, 0])),
             15 | 16 => buf(m, a[1], 16).and_then(|name| raw(libc::SYS_prctl, [a[0], name, 0, 0, 0, 0])),
+            // PR_GET_SECCOMP, PR_SET_SECCOMP: the guest's filters are r64m's (R139).
+            21 => Ok(super::seccomp_mode(s)),
+            22 => match a[1] {
+                1 => super::seccomp_call(m, s, 0, 0, 0),
+                2 => super::seccomp_call(m, s, 1, 0, a[2]),
+                _ => Err(EINVAL),
+            },
             _ => Err(EINVAL),
         },
 
