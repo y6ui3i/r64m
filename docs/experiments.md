@@ -170,3 +170,9 @@ number passes the file's last, a new file is begun.
 - R147: which checks are left (2026-12-02)
 - R148: a register moved by a constant stays checked (2026-12-02)
 - R149: the checks' ways out made small (2026-12-02)
+- R150: mremap by the host's own (2026-12-02)
+
+### [R151 to R200](experiments/R151-R200.md)
+
+- R151: SIGBUS where r64m reads or writes the guest's memory (2026-12-02)
+- R152: madvise of what fork does with a page (2026-12-02)

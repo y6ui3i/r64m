@@ -16,7 +16,7 @@
 use std::cell::Cell;
 use std::io;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The guest's page: x86's.
@@ -49,6 +49,27 @@ pub enum Access {
 pub struct Fault {
     pub addr: u64,
     pub access: Access,
+    /// The page is mapped and may be had, but the host has nothing there (a file's
+    /// page beyond its end): SIGBUS, not SIGSEGV (R151).
+    pub bus: bool,
+}
+
+impl Fault {
+    pub fn at(addr: u64, access: Access) -> Fault {
+        Fault { addr, access, bus: false }
+    }
+}
+
+thread_local! {
+    /// The signal and the host's address of the last access of r64m's own to the
+    /// guest's memory that the host refused (R151): set by the handler of faults
+    /// as it sends the thread on at `store_or_not`'s second ending.
+    static HOST_REFUSED: Cell<(i32, usize)> = const { Cell::new((0, 0)) };
+}
+
+/// For the handler of faults (R151): what refused the copy it sends on.
+pub fn note_refused(signal: i32, host: usize) {
+    HOST_REFUSED.with(|r| r.set((signal, host)));
 }
 
 /// A run of the guest's pages mapped with one protection.
@@ -188,6 +209,15 @@ pub struct Mem {
 // that thread.
 unsafe impl Send for Mem {}
 
+/// A page of the guest's has been marked MADV_DONTFORK in this process (R152): a
+/// child of fork then looks at what the host gave it (`after_fork`).
+static DONT_FORK: AtomicBool = AtomicBool::new(false);
+
+/// For `madvise`: a page has been marked MADV_DONTFORK.
+pub fn note_dont_fork() {
+    DONT_FORK.store(true, Ordering::Relaxed);
+}
+
 const NOWHERE: Region = Region { start: 0, end: 0, prot: 0 };
 
 /// x86 has no page that can be written or run but not read: any mapping with a
@@ -292,6 +322,45 @@ impl Mem {
             seen: self.seen,
             shared: Some(shared),
             with_others: self.with_others,
+        }
+    }
+
+    /// In a child of fork (R152): the guest's pages the host did not give it (marked
+    /// MADV_DONTFORK) are taken out of the list, which is the parent's, and the
+    /// reservation put back where they were. The host's own list of the child's
+    /// mappings says which: what of the guest's memory it has no line for.
+    #[cfg(target_os = "linux")]
+    pub fn after_fork(&mut self) {
+        if !DONT_FORK.load(Ordering::Relaxed) {
+            return;
+        }
+        self.sync();
+        let (lo, hi) = (self.base as u64, self.base as u64 + self.size);
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+        let mut have: Vec<(u64, u64)> = maps
+            .lines()
+            .filter_map(|line| {
+                let (a, b) = line.split_whitespace().next()?.split_once('-')?;
+                let (a, b) = (u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(b, 16).ok()?);
+                (b > lo && a < hi).then(|| (a.max(lo) - lo, b.min(hi) - lo))
+            })
+            .collect();
+        have.sort_unstable();
+        let mut gone = Vec::new();
+        for r in &self.regions {
+            let mut at = r.start;
+            for &(a, b) in have.iter().filter(|&&(a, b)| a < r.end && b > r.start) {
+                if a > at {
+                    gone.push((at, a));
+                }
+                at = at.max(b);
+            }
+            if at < r.end {
+                gone.push((at, r.end));
+            }
+        }
+        for (a, b) in gone {
+            let _ = self.unmap(a, b - a);
         }
     }
 
@@ -610,8 +679,11 @@ impl Mem {
         if self.shared.is_some() {
             return self.store_shared(addr, from);
         }
-        // The list allowed it, and the host is at least as open as the list.
-        unsafe { ptr::copy_nonoverlapping(from.as_ptr(), self.host(addr), from.len()) };
+        // The list allowed it, and the host is at least as open as the list; but a
+        // page may have nothing there (R151), as `copy_out` says.
+        if unsafe { store_or_not(self.host(addr), from.as_ptr(), from.len()) } == 0 {
+            return Err(self.refused(addr, from.len(), Access::Write));
+        }
         self.ordered();
         Ok(())
     }
@@ -629,10 +701,14 @@ impl Mem {
                 self.ordered();
                 return Ok(());
             }
+            let refused = self.refused(addr, from.len(), Access::Write);
+            if refused.bus {
+                return Err(refused);
+            }
             self.renew();
             self.check(addr, from.len() as u64, Access::Write)?;
         }
-        Err(Fault { addr, access: Access::Write })
+        Err(Fault::at(addr, Access::Write))
     }
 
     /// Writes the low `bits` of `new` at `addr` if what is there is still `old`, as
@@ -656,7 +732,7 @@ impl Mem {
         if self.shared.is_some() && unsafe { may_store(at) } == 0 {
             self.renew();
             self.check(addr, bytes as u64, Access::Write)?;
-            return Err(Fault { addr, access: Access::Write });
+            return Err(Fault::at(addr, Access::Write));
         }
         const ORDER: Ordering = Ordering::SeqCst;
         Ok(unsafe {
@@ -682,7 +758,7 @@ impl Mem {
         if self.shared.is_some() && unsafe { may_store(at) } == 0 {
             self.renew();
             self.check(addr, 16, Access::Write)?;
-            return Err(Fault { addr, access: Access::Write });
+            return Err(Fault::at(addr, Access::Write));
         }
         Ok(unsafe { swap_pair(at, old, new) })
     }
@@ -821,12 +897,26 @@ impl Mem {
         Some(Ok(()))
     }
 
+    /// The list allows it; and the host has the bytes, but where a file's mapping
+    /// runs past the file's end, or a shared mapping past its memory's (R151): so
+    /// the copy is one that can be refused, and is SIGBUS then.
     #[inline(always)]
     fn copy_out(&self, addr: u64, into: &mut [u8], access: Access) -> Result<(), Fault> {
         self.check(addr, into.len() as u64, access)?;
-        unsafe { ptr::copy_nonoverlapping(self.host(addr), into.as_mut_ptr(), into.len()) };
+        if unsafe { store_or_not(into.as_mut_ptr(), self.host(addr), into.len()) } == 0 {
+            return Err(self.refused(addr, into.len(), access));
+        }
         self.ordered();
         Ok(())
+    }
+
+    /// The fault of an access of `len` bytes at `addr` that the host refused: at the
+    /// byte it refused, SIGBUS where it was the host's (R151).
+    #[cold]
+    fn refused(&self, addr: u64, len: usize, access: Access) -> Fault {
+        let (signal, host) = HOST_REFUSED.with(|r| r.get());
+        let at = (host as u64).wrapping_sub(self.base as u64).clamp(addr, addr + len as u64 - 1);
+        Fault { addr: at, access, bus: signal == libc::SIGBUS }
     }
 
     pub fn read_u8(&self, addr: u64) -> Result<u8, Fault> {
@@ -885,11 +975,11 @@ impl Mem {
         // access of no bytes it was allowed, and r64m read from before the guest's
         // memory and died of it, where the guest should have been told.)
         if len != 0 && addr == u64::MAX {
-            return Err(Fault { addr, access });
+            return Err(Fault::at(addr, access));
         }
         let end = addr.saturating_add(len);
         if let Some(at) = self.walk(addr, end, |prot| allows(prot, access)) {
-            return Err(Fault { addr: at, access });
+            return Err(Fault::at(at, access));
         }
         // Remembered if it lies in one region (a region found here allows the access),
         // in place of the one found longer ago.
@@ -1132,7 +1222,7 @@ mod tests {
     }
 
     fn fault(addr: u64, access: Access) -> Fault {
-        Fault { addr, access }
+        Fault::at(addr, access)
     }
 
     /// Does the host itself refuse a read (`write` false) or a write at `addr`? Asked

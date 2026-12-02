@@ -1410,7 +1410,7 @@ mod tests {
             c.reg[RSI] = 0x90_0000;
             c.reg[RAX] = 0x7fff_ffff;
             let Event::Stop(stop) = jit.run(&mut c, &mut m) else { panic!("it went on") };
-            assert_eq!(stop, Stop::Fault(crate::mem::Fault { addr: 0x90_0000, access: Access::Read }));
+            assert_eq!(stop, Stop::Fault(crate::mem::Fault::at(0x90_0000, Access::Read)));
             // On the second instruction, the first done and counted.
             assert_eq!((c.rip, c.steps, c.reg[RAX], c.reg[RBX]), (CODE + 3, 1, 0x8000_0000, 0));
             assert_eq!(jit.stats.faults, 1);
@@ -1461,7 +1461,7 @@ mod tests {
             c.reg[RBX] = 50;
             c.reg[RSI] = 0x90_0000;
             let Event::Stop(stop) = jit.run(&mut c, &mut m) else { panic!("it went on") };
-            assert_eq!(stop, Stop::Fault(crate::mem::Fault { addr: 0x90_0000, access: Access::Read }));
+            assert_eq!(stop, Stop::Fault(crate::mem::Fault::at(0x90_0000, Access::Read)));
             // Fifty rounds of three, and RIP on the load, with the flags of the last
             // SUB (zero, parity) settled for whoever looks.
             assert_eq!((c.rip, c.steps, c.reg[RDX]), (CODE + 8, 150, 50));
@@ -3333,7 +3333,7 @@ mod tests {
         c.reg[RBX] = 100;
         c.reg[RSI] = 0x90_0000;
         let Event::Stop(stop) = jit.run(&mut c, &mut m) else { panic!("it went on") };
-        assert_eq!(stop, Stop::Fault(crate::mem::Fault { addr: 0x90_0000, access: Access::Write }));
+        assert_eq!(stop, Stop::Fault(crate::mem::Fault::at(0x90_0000, Access::Write)));
         assert_eq!((c.rip, c.steps, c.reg[RDX]), (CODE + 8, 3, 1));
     }
 
@@ -3709,7 +3709,7 @@ mod tests {
             let xmm = c.xmm;
             c.reg[RSI] = 0x90_0000;
             let Event::Stop(stop) = jit.run(&mut c, &mut m) else { panic!("it went on") };
-            assert_eq!(stop, Stop::Fault(crate::mem::Fault { addr: 0x90_0000, access }));
+            assert_eq!(stop, Stop::Fault(crate::mem::Fault::at(0x90_0000, access)));
             assert_eq!((c.rip, c.steps, c.reg[RDX], c.xmm), (CODE + 3, 1, 1, xmm));
             assert_eq!(jit.stats.faults, 1);
         }

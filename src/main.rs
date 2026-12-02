@@ -465,6 +465,10 @@ fn main() {
     }
     system.program = std::fs::canonicalize(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| path.clone());
     let mut lines = std::io::BufWriter::new(std::io::stdout().lock());
+    // The handler of faults, whatever runs the guest: r64m's own reads and writes of
+    // the guest's memory are ones the host may refuse (R151), and the interpreter
+    // makes them too.
+    jit::handle_faults().unwrap_or_else(|e| fail(format_args!("the handler of faults: {e}")));
     let mut blocks = if jit {
         // With the check every repetition is a step, as the check counts them.
         c.rep_whole = !jit_check;

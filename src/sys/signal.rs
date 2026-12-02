@@ -399,6 +399,8 @@ pub fn fault(c: &mut Cpu, m: &mut Mem, s: &mut Sys, stop: &Stop) -> Option<bool>
         // page's: the CPU's general protection, which the kernel says as SI_KERNEL
         // with no address (R142).
         Stop::Fault(f) if ((f.addr as i64) << 16 >> 16) as u64 != f.addr => (libc::SIGSEGV as u64, 0x80, 0, 13, 0),
+        // A page that may be had with nothing there (R151): SIGBUS, BUS_ADRERR.
+        Stop::Fault(f) if f.bus => (libc::SIGBUS as u64, 2, f.addr, 14, 4 | (f.access == Access::Write) as u64 * 2 | 1),
         Stop::Fault(f) => {
             // Where nothing is mapped, SEGV_MAPERR; where something is and the access
             // is not allowed, PROT_NONE too, SEGV_ACCERR (R142: PROT_NONE was said
@@ -493,6 +495,7 @@ pub fn signal_of(stop: &Stop) -> i32 {
         Stop::Divide => libc::SIGFPE,
         Stop::Undefined => libc::SIGILL,
         Stop::Breakpoint => libc::SIGTRAP,
+        Stop::Fault(f) if f.bus => libc::SIGBUS,
         _ => libc::SIGSEGV,
     }
 }
