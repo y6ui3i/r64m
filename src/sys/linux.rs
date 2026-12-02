@@ -507,6 +507,9 @@ fn fork(c: &mut Cpu, m: &mut Mem, s: &mut Sys, flags: u64, stack: u64, parent_ti
             if flags & CLONE_CHILD_CLEARTID != 0 {
                 s.clear_tid = child_tid;
             }
+            // A child has no robust list until it says one (the kernel gives it
+            // none), and its parent's threads are not in it.
+            s.proc().robust.clear();
             Ok(0)
         }
         pid => {
@@ -595,10 +598,117 @@ fn ask_x86_order() -> bool {
 /// to it any more, and the kernel will give those of the process to another.
 pub fn thread_ends(m: &mut Mem, s: &Sys) {
     super::signal::host_mask(libc::SIG_SETMASK, !0);
+    // Its robust list first, as the kernel has the order (R133).
+    let tid = unsafe { libc::gettid() };
+    let head = s.proc().robust.remove(&tid);
+    if let Some(head) = head {
+        robust_death(m, head, tid as u32);
+    }
     if s.clear_tid != 0 && m.write_u32(s.clear_tid, 0).is_ok() {
         // FUTEX_WAKE, one waiter.
         let _ = raw(libc::SYS_futex, [m.base() as u64 + s.clear_tid, 1, 1, 0, 0, 0]);
     }
+}
+
+/// The process ends by its own doing: every thread's robust list is walked, as the
+/// kernel walks each as each thread ends (R133). The other threads still run: what
+/// they do to their lists meanwhile is not waited for, and the walk is of no more
+/// entries than the kernel's.
+pub fn process_ends(m: &mut Mem, s: &Sys) {
+    let lists: Vec<(i32, u64)> = std::mem::take(&mut s.proc().robust).into_iter().collect();
+    for (tid, head) in lists {
+        robust_death(m, head, tid as u32);
+    }
+}
+
+/// A thread's robust list, walked as the kernel walks it when the thread ends
+/// (`exit_robust_list`). The head is three words: the first entry (the list is a
+/// ring that ends at the head), how far from an entry its lock's word is, and an
+/// entry the thread was taking or letting go of when it ended, which may not be in
+/// the ring. An entry's lowest bit says its lock is one that passes priority on.
+fn robust_death(m: &mut Mem, head: u64, tid: u32) {
+    const MOST: usize = 2048;
+    let (Ok(mut entry), Ok(offset), Ok(pending)) = (m.read_u64(head), m.read_u64(head.wrapping_add(8)), m.read_u64(head.wrapping_add(16))) else {
+        return;
+    };
+    let mut walked = 0;
+    while entry & !1 != head && walked < MOST {
+        // The next is read before this one's lock is let go: its owner may free it.
+        let next = m.read_u64(entry & !1);
+        if entry != pending {
+            lock_of_the_dead(m, (entry & !1).wrapping_add(offset), tid, entry & 1 != 0, false);
+        }
+        let Ok(next) = next else { break };
+        entry = next;
+        walked += 1;
+    }
+    if pending != 0 {
+        lock_of_the_dead(m, (pending & !1).wrapping_add(offset), tid, pending & 1 != 0, true);
+    }
+}
+
+/// One lock of a thread that has ended (`handle_futex_death`): if its word says the
+/// thread owns it, the word is made to say that the owner died, keeping the bit
+/// that says somebody waits, and one who waits is woken. (Of a lock that passes
+/// priority on, the kernel's own state wakes the waiter as the host's thread ends.)
+fn lock_of_the_dead(m: &mut Mem, at: u64, tid: u32, passes_priority: bool, pending: bool) {
+    const WAITERS: u32 = 0x8000_0000;
+    const OWNER_DIED: u32 = 0x4000_0000;
+    const OWNER: u32 = 0x3fff_ffff;
+    if at % 4 != 0 {
+        return;
+    }
+    let wake = |m: &Mem| {
+        // FUTEX_WAKE, one waiter, by a key that finds one in any process.
+        let _ = raw(libc::SYS_futex, [m.base() as u64 + at, 1, 1, 0, 0, 0]);
+    };
+    loop {
+        let Ok(word) = m.read_u32(at) else { return };
+        // Ended between letting the word go and telling the one who waits.
+        if pending && !passes_priority && word == 0 {
+            wake(m);
+            return;
+        }
+        if word & OWNER != tid {
+            return;
+        }
+        match m.swap_if(at, 32, word as u64, (word & WAITERS | OWNER_DIED) as u64) {
+            Ok(true) => {
+                if !passes_priority && word & WAITERS != 0 {
+                    wake(m);
+                }
+                return;
+            }
+            Ok(false) => {}
+            Err(_) => return,
+        }
+    }
+}
+
+/// `get_robust_list`: where a thread's list is and how long its head, for a thread
+/// of this process (0: the one that asks). Of another process's it is not said: its
+/// addresses are of that process's memory.
+fn get_robust_list(m: &mut Mem, s: &Sys, thread: u64, head_at: u64, len_at: u64) -> Result<u64, u64> {
+    let tid = if thread == 0 { unsafe { libc::gettid() } } else { thread as i32 };
+    let head = match s.proc().robust.get(&tid) {
+        Some(&head) => head,
+        None if std::path::Path::new(&format!("/proc/self/task/{tid}")).exists() => 0,
+        None => return Err(libc::ESRCH as u64),
+    };
+    m.write_u64(head_at, head).map_err(|_| EFAULT)?;
+    m.write_u64(len_at, 24).map_err(|_| EFAULT)?;
+    Ok(0)
+}
+
+/// Will this signal, sent by the process to itself, end it: nothing is asked to be
+/// done about it, it is one that ends a process when nothing is, and the thread
+/// that sends it has not blocked it? (Another thread may have it open when this one
+/// has not: then the process ends too, and that is not seen here.)
+fn ends_the_process(s: &Sys, signal: u64) -> bool {
+    // Those that do nothing or stop when nothing is asked: SIGCHLD, SIGCONT,
+    // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG, SIGWINCH.
+    const SPARED: u64 = 1 << 16 | 1 << 17 | 1 << 18 | 1 << 19 | 1 << 20 | 1 << 21 | 1 << 22 | 1 << 27;
+    (1..=64).contains(&signal) && SPARED >> (signal - 1) & 1 == 0 && s.proc().actions[signal as usize][0] == 0 && (signal == 9 || s.blocked >> (signal - 1) & 1 == 0)
 }
 
 /// The end of the guest's first thread while others go on (see `sys::end_thread`).
@@ -967,8 +1077,28 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
         58 => fork(c, m, s, CLONE_VM | CLONE_VFORK, 0, 0, 0, 0),
         59 => execve(m, s, a[0], a[1], a[2]),
         61 => same(m, libc::SYS_wait4, 0b1010),
-        62 => same(m, libc::SYS_kill, 0),
-        200 => same(m, libc::SYS_tkill, 0),
+        // A signal the process sends itself that will end it (`abort` does): its
+        // threads' robust lists are walked first, since nothing of r64m runs after
+        // (R133).
+        62 | 200 | 234 => {
+            let me = unsafe { libc::getpid() } as u64;
+            let (to_me, signal) = match n {
+                62 => (a[0] == me || a[0] == 0, a[1]),
+                200 => (std::path::Path::new(&format!("/proc/self/task/{}", a[0] as i32)).exists(), a[1]),
+                _ => (a[0] == me, a[2]),
+            };
+            if to_me && ends_the_process(s, signal) {
+                process_ends(m, s);
+            }
+            raw(match n { 62 => libc::SYS_kill, 200 => libc::SYS_tkill, _ => libc::SYS_tgkill }, a)
+        }
+        // set_robust_list: the head is three words (R133).
+        273 if a[1] != 24 => Err(EINVAL),
+        273 => {
+            s.proc().robust.insert(unsafe { libc::gettid() }, a[0]);
+            Ok(0)
+        }
+        274 => get_robust_list(m, s, a[0], a[1], a[2]),
         // rt_sigpending: what the kernel holds back, and what r64m has noted and not
         // yet delivered because the guest blocks it.
         127 => same(m, libc::SYS_rt_sigpending, 1).and_then(|done| {
@@ -998,7 +1128,6 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
             }
             Ok(signal)
         })(),
-        234 => same(m, libc::SYS_tgkill, 0),
         247 => same(m, libc::SYS_waitid, 0b1_0100),
         _ => return None,
     })
