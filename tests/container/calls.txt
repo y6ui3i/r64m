@@ -1,0 +1,170 @@
+#! needs /usr/bin/gcc
+# System calls asked for by themselves (R134 on; ADR 0023): C programs of `tests/c`,
+# each compiled where it runs and held to what the real machine printed (hal, three
+# times in each of the two images and the same every time). Run in two images,
+# Alpine's with musl and Debian's with glibc.
+$c sched
+policy 0, its parameter ok 0
+policy 0: priorities 0 to 0
+policy 1: priorities 1 to 99
+policy 2: priorities 1 to 99
+policy 3: priorities 0 to 0
+policy 5: priorities 0 to 0
+no such policy: EINVAL
+to batch: ok, now 3
+a priority where the policy has none: EINVAL
+to a real-time policy: EPERM
+back to the usual: ok
+of nobody: ESRCH
+the interval: ok, a time 1
+getpriority says 20; nicer by 7: ok, then 13; back to 0: EACCES, then 13
+of no such kind: EINVAL
+getaffinity gives a size 1 and some CPU 1
+narrowed to one: ok, and it is the one 1 of 1
+to none: EINVAL
+back to all: ok
+getattr ok: size 48, policy 0, nice 7, priority 0
+setattr with nice 3: EPERM, getpriority then 13
+a size too small: E2BIG
+? 0
+$c memlock
+mlock of two pages: ok, munlock: ok, of ten bytes inside a page: ok, of nothing: ok
+mlock into what is not mapped: ENOMEM, munlock of it: ENOMEM
+mlock2 on fault: ok, with a flag there is not: EINVAL
+mlockall of what there is: ok, munlockall: ok, mlockall of nothing: EINVAL
+mincore ok: the three written are in 1 1 1, and the answer is a byte a page 1
+mincore from inside a page: EINVAL, of what is not mapped: ENOMEM, into nowhere: EFAULT
+get_mempolicy EPERM: the default 0
+set_mempolicy to the default: EPERM, to none there is: EPERM; mbind to the default: EPERM, from inside a page: EPERM
+pkey_mprotect with no key: ok, with a key that was not given: EINVAL; a key asked for: ENOSPC
+? 0
+$c files
+creat ok: mode 640, 16 bytes written, then 16 long; again: ok, and it is 0 long, mode 640
+utime ok: 1000 2000; utimes ok: 3000.500000000 4000.250000000; futimesat ok: 5000 6000
+utime to now ok: later than 6000 1; of nothing: ENOENT; with a million microseconds: EINVAL
+mknod of a fifo ok: a fifo 1, mode 600; again: EEXIST; mknodat of a file ok: a file 1, mode 644; under nothing: ENOENT
+getdents: .(4) ..(4) fifo(1) made(8) plain(8)
+getdents at the end, into 8 bytes: 0; of a file: ENOTDIR
+readahead ok, of a pipe: EINVAL; sync 0, syncfs ok, of nothing: EBADF
+pwritev2 at 4: 5; preadv2 at 2: 9 "23A" "BCDE9a"; where the file stands: 9 "012" "3ABCDE", and it stands at 9; with a flag there is not: EOPNOTSUPP
+copy_file_range from 4: 12, the place then 16, "ABCDE9abcdef"; into a pipe: EINVAL
+tee 7: "through" (7); splice into a file 8: "through "; out of it from 2: 4 "roug", the place then 6; vmsplice 2: "vm"; with no pipe: EINVAL
+memfd_create ok: 14 bytes, a file 1, named /memfd:name (deleted), closed at exec 1; sealed ok, the seals c, a write then: EPERM; with a flag there is not: EINVAL
+close_range to close at exec ok: 1 1 0; closed ok: -1 -1 0; the last before the first: EINVAL
+openat2 ok; beneath, by way of ..: ok; beneath, out and in again: EXDEV; no symlinks, of one: ELOOP; a size too small: EINVAL; a mode with nothing to make: EINVAL
+fchmodat2 ok: mode 604; of a symlink itself: EOPNOTSUPP; with a flag there is not: EINVAL
+? 0
+$c watch
+setxattr ok; to make what is there: EEXIST; to replace what is not: ENODATA; fsetxattr ok; of a link itself: EPERM
+getxattr through the link 5 "first"; how long the second is: 12; into too little: ERANGE; fgetxattr 12 "second value"; of the link itself: ENODATA; of none: ENODATA
+listxattr: user.one user.two
+flistxattr: user.one user.two
+llistxattr of the link:
+listxattr into too little: ERANGE
+removexattr ok, again: ENODATA; fremovexattr ok; of the link itself: EPERM; left:
+inotify_init ok, inotify_init1 ok, closed at exec 1; with a flag there is not: EINVAL
+add_watch ok, of the same again the same number 1, of nothing: ENOENT
+nothing has happened: EAGAIN
+  100 new
+  2 new
+  8 new
+  40 new
+  80 renamed
+  200 renamed
+  40000100 dir
+the two halves of the renaming are told as one 1
+rm_watch ok, and told of it: 8000; again: EINVAL
+? 0
+$c identity
+uid 0, euid 0, gid 0, egid 0
+capget with no version: ok, and the kernel's version is told 20080522
+capget ok: may chown 1, kill 1, be the system's administrator 0, set the clock 0
+personality asked: 0; set to one without the random layout: it was ffffffffffffffff, and is 0
+unshare of the mounts: EPERM; of nothing: EPERM; of what cannot be: EPERM
+setns to its own: EPERM; to nothing: EPERM
+mount: EPERM; umount2 of what is not mounted: EPERM; of nothing: EPERM
+setfsuid: it was 0, and then 1000; setfsgid: it was 0, and then 1000
+capset without chown: ok, and then 0 (permitted still 1); given up for good: ok, and taken back: EPERM
+chroot: ok; to nothing: ENOENT
+setregid: ok, gid 1000, egid 2000; setreuid: ok, uid 1000, euid 2000; back to root: EPERM; the effective to the real: ok, euid 1000
+as another user: capabilities 0, chroot: ENOENT, setregid to root: EPERM
+? 0
+$c process
+rt_sigqueueinfo ok: signal 10, code -1, value 4242, from me 1
+rt_tgsigqueueinfo ok: signal 12, code -7, value 77
+with a code only the kernel may give: ok; to nobody: EPERM
+pidfd_open ok, closed at exec 1, nothing to read while it runs 1; pidfd_send_signal ok; then readable 1, and it ended with 10
+to one that has ended: ESRCH; pidfd_open of nobody: ESRCH; with a flag there is not: EINVAL
+clone3: ENOSYS; with a size too small: ENOSYS
+run by its descriptor
+run by a name under a directory
+execveat under no directory: EBADF; with a flag there is not: EINVAL
+process_vm_readv of itself: 16 "in this process"; process_vm_writev: 15 "written across"; from nowhere: EFAULT; of nobody: ESRCH
+restart_syscall with nothing to begin again: EINTR
+? 0
+$c timers
+timer_create ok; set for 20 ms: ok, it had been unset 1; timer_gettime ok: some of it left 1, no interval 1
+it rang 1 time: a timer's 1, the timer made 1, the value 1234
+after it rang, unset 1
+every 5 ms: five and more 1; stopped ok, it had an interval of 5 ms 1; none after 1; timer_getoverrun says a count 1
+at a moment: ok, rang 1
+for one thread: ok, a second timer with another number 1, rang on that thread 1, the value 99
+for a thread that is not: EINVAL; on a clock that is not: EINVAL; with nothing said of how to tell: ok, deleted ok
+timer_delete ok, again: EINVAL; timer_gettime of it: EINVAL; timer_settime from nowhere: EFAULT
+clock_settime: EPERM; of the clock that only goes on: EPERM
+epoll_pwait2 with nothing ready, 2 ms: 0; with one ready: 1, what was asked 1, its word 1122334455667788; with a time that is none: EINVAL
+futex_waitv on two words that are as said, until 5 ms on: ETIMEDOUT; with one that is not as said: EAGAIN; on none: EINVAL
+? 0
+$c mqueue
+mq_open ok; to make what is there: EEXIST; what is not there: ENOENT; with room for no message: EINVAL
+mq_getsetattr ok: flags 800, at most 3 messages of 16 bytes, 0 there
+sent ok, ok, ok; to a full queue: EAGAIN; a message too long: EMSGSIZE; with a priority too high: EINVAL
+3 there
+into too little room: EMSGSIZE
+received 5 bytes "high" of priority 30
+received 7 bytes "middle" of priority 9
+received 4 bytes "low" of priority 1
+from an empty queue: EAGAIN; to wait: ok, it was 800; waited 20 ms: ETIMEDOUT
+mq_notify ok, again while one is asked: EBUSY; told 1 time with the value 55; then received "from the child"; taking back what is no longer asked: ok
+mq_unlink ok, again: ENOENT; the descriptor still sends: ok; closed: EBADF
+? 0
+$c refused
+bpf: EPERM
+perf_event_open: EPERM
+userfaultfd: EPERM
+io_uring_setup: EPERM
+io_uring_enter: EPERM
+io_uring_register: EPERM
+syslog: EPERM
+init_module: EPERM
+delete_module: EPERM
+adjtimex, to read: ok
+swapon: EPERM
+reboot: EPERM
+acct: EPERM
+kexec_load: EPERM
+add_key: EPERM
+keyctl: EPERM
+quotactl: EPERM
+vhangup: EPERM
+iopl: EPERM
+ioperm: EPERM
+modify_ldt, to read: ok
+lookup_dcookie: EPERM
+name_to_handle_at: EOPNOTSUPP
+kcmp of itself: EPERM
+move_pages: EPERM
+migrate_pages: EPERM
+fanotify_init: EPERM
+open_by_handle_at: EPERM
+clock_adjtime: ok
+settimeofday: EPERM
+sethostname: EPERM
+setdomainname: EPERM
+pivot_root: EPERM
+? 0
+$c not_there
+! waits all: ptrace and seccomp, which r64m has not written (R137)
+seccomp, asked whether it can let a call by: ok
+ptrace, a child asking to be traced: ok
+? 0

@@ -153,3 +153,8 @@ number passes the file's last, a new file is begun.
 - R130: what processes and threads share, as tests (2026-12-01)
 - R131: the check does not hold a block to memory that other processes write (2026-12-02)
 - R132: System V's semaphores and message queues (2026-12-02)
+- R133: robust lists (2026-12-02)
+- R134: scheduling, priority, and memory kept in (2026-12-02)
+- R135: the calls of files (2026-12-02)
+- R136: who a process is, signals with what they carry, and processes by their descriptors (2026-12-02)
+- R137: timers, POSIX message queues, and what is refused on purpose (2026-12-02)

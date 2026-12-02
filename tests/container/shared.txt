@@ -1,5 +1,5 @@
 #! needs /usr/bin/gcc
-# What processes and threads share (R130, R132; ADR 0023): nine C programs of `tests/c`,
+# What processes and threads share (R130, R132, R133; ADR 0023): eleven C programs of `tests/c`,
 # each compiled where it runs and held to what the real machine printed (hal,
 # 2026-12-01, three times in each of the two images and the same every time). The
 # file is run in two images, Alpine's with musl and Debian's with glibc, as the cases
@@ -62,4 +62,20 @@ the queue is empty: nothing, ENOMSG 1
 IPC_SET 0: mode 640, room 4096, received by me last 1
 waited for: type 9, 15 bytes, "from the child"
 removed 0, the one waiting ended with 7, and it is gone: 1
+? 0
+$c robust
+get_robust_list 0: a list 1, of 24 bytes
+a thread returned: the next lock says EOWNERDEAD, made consistent 0, unlocked 0, then 0; the owner had written 1
+a thread ended by pthread_exit: the next lock says EOWNERDEAD, made consistent 0, unlocked 0, then 0; the owner had written 2
+a process ended by _exit (ended with 0): the next lock says EOWNERDEAD, made consistent 0, unlocked 0, then 0; the owner had written 10
+a process ended by exit (ended with 0): the next lock says EOWNERDEAD, made consistent 0, unlocked 0, then 0; the owner had written 11
+a process ended by abort (ended by signal 6): the next lock says EOWNERDEAD, made consistent 0, unlocked 0, then 0; the owner had written 12
+a process ended by a fault (ended by signal 11): the next lock says EOWNERDEAD, made consistent 0, unlocked 0, then 0; the owner had written 13
+not made consistent: EOWNERDEAD, unlocked 0, and then ENOTRECOVERABLE
+waiting while the owner ended: EOWNERDEAD
+? 0
+$c robust_killed
+! waits all: a process ended from outside runs nothing more, and r64m cannot walk its robust list as the kernel does (R133)
+the owner ended by signal 9: the next lock says EOWNERDEAD
+the owner ended by signal 15: the next lock says EOWNERDEAD
 ? 0

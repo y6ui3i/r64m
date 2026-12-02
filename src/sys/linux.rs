@@ -172,8 +172,15 @@ fn fcntl(m: &Mem, fd: u64, cmd: u64, arg: u64) -> Result<u64, u64> {
         // F_DUPFD, F_GETFD, F_SETFD, F_DUPFD_CLOEXEC, F_GETFL; F_SETOWN, F_GETOWN.
         0 | 1 | 2 | 1030 | F_GETFL | 8 | 9 => arg,
         F_SETFL => open_flags(arg, true),
-        // F_GETLK, F_SETLK, F_SETLKW: a structure that is the same on both.
-        5..=7 => p(m, arg)?,
+        // F_SETSIG, F_GETSIG; F_SETLEASE, F_GETLEASE, F_NOTIFY; F_SETPIPE_SZ,
+        // F_GETPIPE_SZ; F_ADD_SEALS, F_GET_SEALS (R135: found by `memfd_create`'s
+        // seals, which the test asked and were refused): a number, or nothing.
+        10 | 11 | 1024..=1026 | 1031..=1034 => arg,
+        // F_GETLK, F_SETLK, F_SETLKW, and the three of locks that are an open
+        // file's (F_OFD_GETLK and its kin): a structure that is the same on both.
+        // F_SETOWN_EX, F_GETOWN_EX: two numbers. The four of hints about how
+        // long what is written will live: a word.
+        5..=7 | 36..=38 | 15 | 16 | 1035..=1038 => p(m, arg)?,
         _ => return Err(EINVAL),
     };
     let done = raw(libc::SYS_fcntl, [fd, cmd, arg, 0, 0, 0])?;
@@ -328,11 +335,23 @@ fn epoll_ctl(m: &Mem, epoll: u64, op: u64, fd: u64, event: u64) -> Result<u64, u
 /// `epoll_wait` and `epoll_pwait`: the events the kernel gives are written to the
 /// guest in its 12 bytes each.
 fn epoll_wait(m: &mut Mem, epoll: u64, events: u64, most: u64, timeout: u64, mask: u64, mask_size: u64) -> Result<u64, u64> {
+    epoll_waited(m, libc::SYS_epoll_pwait, epoll, events, most, timeout, mask, mask_size)
+}
+
+/// `epoll_pwait2` (R137): the same, the time to wait a place where seconds and
+/// nanoseconds are, or nothing for as long as it takes.
+fn epoll_wait_nanoseconds(m: &mut Mem, epoll: u64, events: u64, most: u64, time: u64, mask: u64, mask_size: u64) -> Result<u64, u64> {
+    let time = buf(m, time, if time == 0 { 0 } else { 16 })?;
+    epoll_waited(m, 441, epoll, events, most, time, mask, mask_size)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn epoll_waited(m: &mut Mem, call: c_long, epoll: u64, events: u64, most: u64, timeout: u64, mask: u64, mask_size: u64) -> Result<u64, u64> {
     if most == 0 || most > 1 << 16 {
         return Err(EINVAL);
     }
     let mut host = vec![[0u64; 2]; most as usize];
-    let n = raw(libc::SYS_epoll_pwait, [epoll, host.as_mut_ptr() as u64, most, timeout, p(m, mask)?, mask_size])?;
+    let n = raw(call, [epoll, host.as_mut_ptr() as u64, most, timeout, p(m, mask)?, mask_size])?;
     for (i, event) in host.iter().take(n as usize).enumerate() {
         let at = events + 12 * i as u64;
         m.write_u32(at, event[0] as u32).map_err(|_| EFAULT)?;
@@ -507,6 +526,9 @@ fn fork(c: &mut Cpu, m: &mut Mem, s: &mut Sys, flags: u64, stack: u64, parent_ti
             if flags & CLONE_CHILD_CLEARTID != 0 {
                 s.clear_tid = child_tid;
             }
+            // A child has no robust list until it says one (the kernel gives it
+            // none), and its parent's threads are not in it.
+            s.proc().robust.clear();
             Ok(0)
         }
         pid => {
@@ -595,9 +617,208 @@ fn ask_x86_order() -> bool {
 /// to it any more, and the kernel will give those of the process to another.
 pub fn thread_ends(m: &mut Mem, s: &Sys) {
     super::signal::host_mask(libc::SIG_SETMASK, !0);
+    // Its robust list first, as the kernel has the order (R133).
+    let tid = unsafe { libc::gettid() };
+    let head = s.proc().robust.remove(&tid);
+    if let Some(head) = head {
+        robust_death(m, head, tid as u32);
+    }
     if s.clear_tid != 0 && m.write_u32(s.clear_tid, 0).is_ok() {
         // FUTEX_WAKE, one waiter.
         let _ = raw(libc::SYS_futex, [m.base() as u64 + s.clear_tid, 1, 1, 0, 0, 0]);
+    }
+}
+
+/// The process ends by its own doing: every thread's robust list is walked, as the
+/// kernel walks each as each thread ends (R133). The other threads still run: what
+/// they do to their lists meanwhile is not waited for, and the walk is of no more
+/// entries than the kernel's.
+pub fn process_ends(m: &mut Mem, s: &Sys) {
+    let lists: Vec<(i32, u64)> = std::mem::take(&mut s.proc().robust).into_iter().collect();
+    for (tid, head) in lists {
+        robust_death(m, head, tid as u32);
+    }
+}
+
+/// A thread's robust list, walked as the kernel walks it when the thread ends
+/// (`exit_robust_list`). The head is three words: the first entry (the list is a
+/// ring that ends at the head), how far from an entry its lock's word is, and an
+/// entry the thread was taking or letting go of when it ended, which may not be in
+/// the ring. An entry's lowest bit says its lock is one that passes priority on.
+fn robust_death(m: &mut Mem, head: u64, tid: u32) {
+    const MOST: usize = 2048;
+    let (Ok(mut entry), Ok(offset), Ok(pending)) = (m.read_u64(head), m.read_u64(head.wrapping_add(8)), m.read_u64(head.wrapping_add(16))) else {
+        return;
+    };
+    let mut walked = 0;
+    while entry & !1 != head && walked < MOST {
+        // The next is read before this one's lock is let go: its owner may free it.
+        let next = m.read_u64(entry & !1);
+        if entry != pending {
+            lock_of_the_dead(m, (entry & !1).wrapping_add(offset), tid, entry & 1 != 0, false);
+        }
+        let Ok(next) = next else { break };
+        entry = next;
+        walked += 1;
+    }
+    if pending != 0 {
+        lock_of_the_dead(m, (pending & !1).wrapping_add(offset), tid, pending & 1 != 0, true);
+    }
+}
+
+/// One lock of a thread that has ended (`handle_futex_death`): if its word says the
+/// thread owns it, the word is made to say that the owner died, keeping the bit
+/// that says somebody waits, and one who waits is woken. (Of a lock that passes
+/// priority on, the kernel's own state wakes the waiter as the host's thread ends.)
+fn lock_of_the_dead(m: &mut Mem, at: u64, tid: u32, passes_priority: bool, pending: bool) {
+    const WAITERS: u32 = 0x8000_0000;
+    const OWNER_DIED: u32 = 0x4000_0000;
+    const OWNER: u32 = 0x3fff_ffff;
+    if at % 4 != 0 {
+        return;
+    }
+    let wake = |m: &Mem| {
+        // FUTEX_WAKE, one waiter, by a key that finds one in any process.
+        let _ = raw(libc::SYS_futex, [m.base() as u64 + at, 1, 1, 0, 0, 0]);
+    };
+    loop {
+        let Ok(word) = m.read_u32(at) else { return };
+        // Ended between letting the word go and telling the one who waits.
+        if pending && !passes_priority && word == 0 {
+            wake(m);
+            return;
+        }
+        if word & OWNER != tid {
+            return;
+        }
+        match m.swap_if(at, 32, word as u64, (word & WAITERS | OWNER_DIED) as u64) {
+            Ok(true) => {
+                if !passes_priority && word & WAITERS != 0 {
+                    wake(m);
+                }
+                return;
+            }
+            Ok(false) => {}
+            Err(_) => return,
+        }
+    }
+}
+
+/// `mincore` (R134): for each of the guest's pages from `addr`, a byte whose lowest
+/// bit says the page is in memory. The pages are the host's, and it is asked.
+fn mincore(m: &mut Mem, addr: u64, len: u64, into: u64) -> Result<u64, u64> {
+    let page = super::PAGE;
+    if addr % page != 0 {
+        return Err(EINVAL);
+    }
+    let pages = len.div_ceil(page);
+    buf(m, into, pages)?;
+    if m.check(into, pages, crate::mem::Access::Write).is_err() {
+        return Err(EFAULT);
+    }
+    if pages == 0 {
+        return Ok(0);
+    }
+    if m.check(addr, pages * page, crate::mem::Access::Read).is_err() {
+        // Mapped, and not to be read, is in the kernel's eyes mapped all the same;
+        // r64m's list has no other word for it here, and the kernel says ENOMEM
+        // only of what is not mapped. What is mapped and closed is asked below.
+        if !m.mapped_in(addr, addr + pages * page) {
+            return Err(libc::ENOMEM as u64);
+        }
+    }
+    // By the host's pages, which may be larger than the guest's: each of the
+    // guest's pages is in memory if the host's page under it is.
+    let host_page = m.host_page();
+    let (first, last) = (addr & !(host_page - 1), (addr + pages * page).next_multiple_of(host_page));
+    let mut host = vec![0u8; ((last - first) / host_page) as usize];
+    raw(libc::SYS_mincore, [m.base() as u64 + first, last - first, host.as_mut_ptr() as u64, 0, 0, 0])?;
+    let answer: Vec<u8> = (0..pages).map(|i| host[((addr + i * page - first) / host_page) as usize] & 1).collect();
+    m.write_bytes(into, &answer).map_err(|_| EFAULT)?;
+    Ok(0)
+}
+
+/// `utime` (seconds), `utimes` and `futimesat` (seconds and microseconds), as the
+/// call arm64 has for all three (R135): the two times, or now for both where none
+/// are given.
+fn times(m: &Mem, n: u64, a: [u64; 6]) -> Result<u64, u64> {
+    let (dir, path, times) = if n == 261 { (a[0], a[1], a[2]) } else { (AT_FDCWD, a[0], a[1]) };
+    let mut ts = [0u64; 4];
+    if times != 0 {
+        for i in 0..2u64 {
+            let (seconds, micro) = if n == 132 {
+                (m.read_u64(times + 8 * i).map_err(|_| EFAULT)?, 0)
+            } else {
+                (m.read_u64(times + 16 * i).map_err(|_| EFAULT)?, m.read_u64(times + 16 * i + 8).map_err(|_| EFAULT)?)
+            };
+            if micro >= 1_000_000 {
+                return Err(EINVAL);
+            }
+            ts[2 * i as usize] = seconds;
+            ts[2 * i as usize + 1] = micro * 1000;
+        }
+    }
+    raw(libc::SYS_utimensat, [dir, p(m, path)?, if times == 0 { 0 } else { ts.as_ptr() as u64 }, 0, 0, 0])
+}
+
+/// The older `getdents` (R135): the directory's entries as the kernel gave them
+/// before the newer call. An entry is as long in both forms; the older has the
+/// name one byte earlier and the entry's kind as its last byte, where the newer
+/// has the kind before the name. So the newer call fills the guest's room and each
+/// entry is turned about where it lies.
+fn getdents(m: &mut Mem, fd: u64, into: u64, room: u64) -> Result<u64, u64> {
+    let host = buf(m, into, room)?;
+    let got = raw(libc::SYS_getdents64, [fd, host, room, 0, 0, 0])?;
+    let mut entries = vec![0u8; got as usize];
+    m.read_bytes(into, &mut entries).map_err(|_| EFAULT)?;
+    let mut at = 0;
+    while at + 19 <= entries.len() {
+        let len = u16::from_le_bytes([entries[at + 16], entries[at + 17]]) as usize;
+        if len < 20 || at + len > entries.len() {
+            break;
+        }
+        let kind = entries[at + 18];
+        entries.copy_within(at + 19..at + len, at + 18);
+        entries[at + len - 1] = kind;
+        at += len;
+    }
+    m.write_bytes(into, &entries).map_err(|_| EFAULT)?;
+    Ok(got)
+}
+
+/// `get_robust_list`: where a thread's list is and how long its head, for a thread
+/// of this process (0: the one that asks). Of another process's it is not said: its
+/// addresses are of that process's memory.
+fn get_robust_list(m: &mut Mem, s: &Sys, thread: u64, head_at: u64, len_at: u64) -> Result<u64, u64> {
+    let tid = if thread == 0 { unsafe { libc::gettid() } } else { thread as i32 };
+    let head = match s.proc().robust.get(&tid) {
+        Some(&head) => head,
+        None if std::path::Path::new(&format!("/proc/self/task/{tid}")).exists() => 0,
+        None => return Err(libc::ESRCH as u64),
+    };
+    m.write_u64(head_at, head).map_err(|_| EFAULT)?;
+    m.write_u64(len_at, 24).map_err(|_| EFAULT)?;
+    Ok(0)
+}
+
+/// Will this signal, sent by the process to itself, end it: nothing is asked to be
+/// done about it, it is one that ends a process when nothing is, and the thread
+/// that sends it has not blocked it? (Another thread may have it open when this one
+/// has not: then the process ends too, and that is not seen here.)
+fn ends_the_process(s: &Sys, signal: u64) -> bool {
+    // Those that do nothing or stop when nothing is asked: SIGCHLD, SIGCONT,
+    // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG, SIGWINCH.
+    const SPARED: u64 = 1 << 16 | 1 << 17 | 1 << 18 | 1 << 19 | 1 << 20 | 1 << 21 | 1 << 22 | 1 << 27;
+    (1..=64).contains(&signal) && SPARED >> (signal - 1) & 1 == 0 && s.proc().actions[signal as usize][0] == 0 && (signal == 9 || s.blocked >> (signal - 1) & 1 == 0)
+}
+
+/// The thread is about to let these signals in. If one of them waits at the kernel
+/// and will end the process, what r64m does for a process that ends is done first.
+pub fn about_to_let_in(m: &mut Mem, s: &Sys, let_in: u64) {
+    let mut waits = 0u64;
+    unsafe { libc::syscall(libc::SYS_rt_sigpending, &mut waits as *mut u64, 8usize) };
+    if (1..=64).any(|signal| (waits & let_in) >> (signal - 1) & 1 != 0 && ends_the_process(s, signal)) {
+        process_ends(m, s);
     }
 }
 
@@ -615,6 +836,39 @@ pub fn end_thread(m: &mut Mem, s: &Sys, code: i32) -> ! {
 /// refused here first, while there is still a program to tell.
 fn execve(m: &Mem, s: &Sys, path: u64, argv: u64, envp: u64) -> Result<u64, u64> {
     let name = string(m, path, 4096)?;
+    execve_of(m, s, name, argv, envp)
+}
+
+/// `execveat` (R136): the program by a name under a directory's descriptor, or by
+/// its own descriptor where the name is empty and that is asked (AT_EMPTY_PATH).
+/// The kernel's own name for what a descriptor holds is the path r64m is started
+/// again with.
+fn execveat(m: &Mem, s: &Sys, dir: u64, path: u64, argv: u64, envp: u64, flags: u64) -> Result<u64, u64> {
+    const EMPTY_PATH: u64 = 0x1000;
+    const NOFOLLOW: u64 = 0x100;
+    if flags & !(EMPTY_PATH | NOFOLLOW) != 0 {
+        return Err(EINVAL);
+    }
+    let name = string(m, path, 4096)?;
+    let held = |fd: u64| -> Result<(), u64> { if unsafe { libc::fcntl(fd as i32, libc::F_GETFD) } < 0 { Err(libc::EBADF as u64) } else { Ok(()) } };
+    let name = if name.first() == Some(&b'/') || (dir == AT_FDCWD && !name.is_empty()) {
+        name
+    } else if name.is_empty() {
+        if flags & EMPTY_PATH == 0 {
+            return Err(ENOENT);
+        }
+        held(dir)?;
+        format!("/proc/self/fd/{}", dir as i32).into_bytes()
+    } else {
+        held(dir)?;
+        let mut under = format!("/proc/self/fd/{}/", dir as i32).into_bytes();
+        under.extend(name);
+        under
+    };
+    execve_of(m, s, name, argv, envp)
+}
+
+fn execve_of(m: &Mem, s: &Sys, name: Vec<u8>, argv: u64, envp: u64) -> Result<u64, u64> {
     if name.is_empty() {
         return Err(ENOENT);
     }
@@ -761,6 +1015,73 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
         268 => same(m, libc::SYS_fchmodat, 0b10),
         269 => same(m, libc::SYS_faccessat, 0b10),
         280 => same(m, libc::SYS_utimensat, 0b110),
+        // The calls of files that arm64 has only in their newer forms (R135): each
+        // is its newer kin with what the older one left unsaid.
+        // creat: open, to write, made if it is not there and emptied if it is.
+        85 => open(m, s, AT_FDCWD, a[0], 0o1101, a[1]),
+        // utime (seconds), utimes and futimesat (seconds and microseconds): the
+        // two times, or now for both where none are given.
+        132 | 235 | 261 => times(m, n, a),
+        133 => p(m, a[0]).and_then(|path| raw(libc::SYS_mknodat, [AT_FDCWD, path, a[1], a[2], 0, 0])),
+        259 => same(m, libc::SYS_mknodat, 0b10),
+        78 => getdents(m, a[0], a[1], a[2]),
+        // And those that are the same on both.
+        187 => same(m, libc::SYS_readahead, 0),
+        162 => same(m, libc::SYS_sync, 0),
+        306 => same(m, libc::SYS_syncfs, 0),
+        // Extended attributes: of a path, of a link itself, of a descriptor.
+        188 => same(m, libc::SYS_setxattr, 0b111),
+        189 => same(m, libc::SYS_lsetxattr, 0b111),
+        190 => same(m, libc::SYS_fsetxattr, 0b110),
+        191 => same(m, libc::SYS_getxattr, 0b111),
+        192 => same(m, libc::SYS_lgetxattr, 0b111),
+        193 => same(m, libc::SYS_fgetxattr, 0b110),
+        194 => same(m, libc::SYS_listxattr, 0b11),
+        195 => same(m, libc::SYS_llistxattr, 0b11),
+        196 => same(m, libc::SYS_flistxattr, 0b10),
+        197 => same(m, libc::SYS_removexattr, 0b11),
+        198 => same(m, libc::SYS_lremovexattr, 0b11),
+        199 => same(m, libc::SYS_fremovexattr, 0b10),
+        253 => raw(libc::SYS_inotify_init1, [0; 6]),
+        294 => same(m, libc::SYS_inotify_init1, 0),
+        254 => same(m, libc::SYS_inotify_add_watch, 0b10),
+        255 => same(m, libc::SYS_inotify_rm_watch, 0),
+        275 => same(m, libc::SYS_splice, 0b1010),
+        276 => same(m, libc::SYS_tee, 0),
+        278 => vector(m, libc::SYS_vmsplice, a[0], a[1], a[2], a[3]),
+        319 => same(m, libc::SYS_memfd_create, 0b1),
+        326 => same(m, libc::SYS_copy_file_range, 0b1010),
+        327 | 328 => {
+            if a[2] > 1024 {
+                return Some(Err(EINVAL));
+            }
+            let mut pieces = Vec::with_capacity(a[2] as usize);
+            for i in 0..a[2] {
+                let (at, len) = (m.read_u64(a[1] + 16 * i), m.read_u64(a[1] + 16 * i + 8));
+                let (Ok(at), Ok(len)) = (at, len) else { return Some(Err(EFAULT)) };
+                match buf(m, at, len) {
+                    Ok(host) => pieces.push(libc::iovec { iov_base: host as *mut libc::c_void, iov_len: len as usize }),
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+            raw(if n == 327 { libc::SYS_preadv2 } else { libc::SYS_pwritev2 }, [a[0], pieces.as_ptr() as u64, a[2], a[3], a[4], a[5]])
+        }
+        436 => same(m, libc::SYS_close_range, 0),
+        // openat2: how to open is three words, the first the flags, which the two
+        // kernels number differently in four places.
+        437 => {
+            if a[3] < 24 {
+                return Some(Err(EINVAL));
+            }
+            let mut how = vec![0u8; a[3].min(4096) as usize];
+            if m.read_bytes(a[2], &mut how).is_err() {
+                return Some(Err(EFAULT));
+            }
+            let flags = u64::from_le_bytes(how[..8].try_into().expect("eight"));
+            how[..8].copy_from_slice(&open_flags(flags, true).to_le_bytes());
+            p(m, a[1]).and_then(|path| raw(libc::SYS_openat2, [a[0], path, how.as_ptr() as u64, how.len() as u64, 0, 0]))
+        }
+        452 => same(m, 452, 0b10),
         285 => same(m, libc::SYS_fallocate, 0),
         292 => raw(libc::SYS_dup3, [a[0], a[1], open_flags(a[2], true), 0, 0, 0]),
         293 => buf(m, a[0], 8).and_then(|fds| raw(libc::SYS_pipe2, [fds, open_flags(a[1], true), 0, 0, 0, 0])),
@@ -798,6 +1119,64 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
         55 => same(m, libc::SYS_getsockopt, 0b1_1000),
         213 => raw(libc::SYS_epoll_create1, [0; 6]),
         232 => epoll_wait(m, a[0], a[1], a[2], a[3], 0, 8),
+        441 => epoll_wait_nanoseconds(m, a[0], a[1], a[2], a[3], a[4], a[5]),
+        // POSIX timers (R137): the kernel's own. The signal a timer sends is the
+        // host's to this process or to the thread named, and reaches the guest as
+        // any signal does, with what the kernel says of it (that it is a
+        // timer's, which, and its value), laid out the same on both.
+        222 => same(m, libc::SYS_timer_create, 0b110),
+        223 => same(m, libc::SYS_timer_settime, 0b1100),
+        224 => same(m, libc::SYS_timer_gettime, 0b10),
+        225 => same(m, libc::SYS_timer_getoverrun, 0),
+        226 => same(m, libc::SYS_timer_delete, 0),
+        227 => same(m, libc::SYS_clock_settime, 0b10),
+        // The clock's adjustment, read or set: laid out the same on both.
+        159 => same(m, libc::SYS_adjtimex, 0b1),
+        305 => same(m, libc::SYS_clock_adjtime, 0b10),
+        // POSIX message queues: the kernel's own.
+        240 => p(m, a[0]).and_then(|name| p(m, a[3]).and_then(|about| raw(libc::SYS_mq_open, [name, open_flags(a[1], true), a[2], about, 0, 0]))),
+        241 => same(m, libc::SYS_mq_unlink, 0b1),
+        242 => same(m, libc::SYS_mq_timedsend, 0b10010),
+        243 => same(m, libc::SYS_mq_timedreceive, 0b11010),
+        244 => same(m, libc::SYS_mq_notify, 0b10),
+        245 => same(m, libc::SYS_mq_getsetattr, 0b110),
+        // futex_waitv: several words waited on at once. Each is told as three
+        // words, the second the address.
+        449 => {
+            if a[1] == 0 || a[1] > 128 {
+                return Some(Err(EINVAL));
+            }
+            let mut words = Vec::with_capacity(a[1] as usize);
+            for i in 0..a[1] {
+                let at = a[0] + 24 * i;
+                let (Ok(value), Ok(address), Ok(rest)) = (m.read_u64(at), m.read_u64(at + 8), m.read_u64(at + 16)) else { return Some(Err(EFAULT)) };
+                match buf(m, address, 4) {
+                    Ok(host) => words.push([value, host, rest]),
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+            p(m, a[3]).and_then(|until| raw(449, [words.as_ptr() as u64, a[1], a[2], until, a[4], 0]))
+        }
+        // The table of segments of the process's own (modify_ldt): read, there is
+        // none; to write one is for code of 16 and 32 bits, which r64m does not run.
+        154 if matches!(a[0], 0 | 2) => Ok(0),
+        154 => Err(ENOSYS),
+        303 => same(m, libc::SYS_name_to_handle_at, 0b1110),
+        // What reaches into the kernel or the machine itself, refused as a container
+        // of Docker's refuses it whatever it is given (R137: asked of hal, each
+        // one): bpf, perf_event_open, userfaultfd, io_uring's three, syslog, the
+        // kernel's modules, swap, reboot, acct, kexec, the kernel's keys, quotas,
+        // vhangup, the ports of the machine, lookup_dcookie, kcmp, the moving of
+        // pages between nodes, fanotify, open_by_handle_at, the setting of the
+        // time and of the host's names, pivot_root. r64m is for containers
+        // (ADR 0017), and says what one says.
+        321 | 298 | 323 | 425..=427 | 103 | 175 | 176 | 313 | 167 | 168 | 169 | 163 | 246 | 320 | 248..=250 | 179 | 443 | 153 | 172 | 173 | 212 | 312 | 279 | 256 | 300 | 301
+        | 304 | 164 | 170 | 171 | 155 => Err(libc::EPERM as u64),
+        // Not there, on purpose, and said so without a word: rseq (the kernel would
+        // be given addresses of the guest's code to go back to, which mean nothing
+        // to it; a C library goes on without); clone3 (a container says the same,
+        // so that `clone` is taken, which is there).
+        334 | 435 => Err(ENOSYS),
         233 => epoll_ctl(m, a[0], a[1], a[2], a[3]),
         270 => {
             // (The set is behind the pointer the last argument points at.)
@@ -867,6 +1246,64 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
             if a[0] != 0 && m.write_u64(a[0], now.tv_sec as u64).is_err() { Err(EFAULT) } else { Ok(now.tv_sec as u64) }
         }
         204 => same(m, libc::SYS_sched_getaffinity, 0b100),
+        // The rest of scheduling and priority (R134): the kernel's own, a guest's
+        // thread being one of the host's. What they are given is laid out the same
+        // on both.
+        203 => same(m, libc::SYS_sched_setaffinity, 0b100),
+        142 => same(m, libc::SYS_sched_setparam, 0b10),
+        143 => same(m, libc::SYS_sched_getparam, 0b10),
+        144 => same(m, libc::SYS_sched_setscheduler, 0b100),
+        145 => same(m, libc::SYS_sched_getscheduler, 0),
+        146 => same(m, libc::SYS_sched_get_priority_max, 0),
+        147 => same(m, libc::SYS_sched_get_priority_min, 0),
+        148 => same(m, libc::SYS_sched_rr_get_interval, 0b10),
+        140 => same(m, libc::SYS_getpriority, 0),
+        141 => same(m, libc::SYS_setpriority, 0),
+        314 => same(m, libc::SYS_sched_setattr, 0b10),
+        315 => same(m, libc::SYS_sched_getattr, 0b10),
+        // Memory kept in (R134). A range is the host's own pages, and the kernel
+        // keeps them or says it may not; what the guest has not mapped is not
+        // there to keep, whatever the host has under it.
+        149 | 150 | 325 => {
+            let page = super::PAGE;
+            let (start, end) = (a[0] & !(page - 1), a[0].saturating_add(a[1]).saturating_add(page - 1) & !(page - 1));
+            if n == 325 && a[2] & !1 != 0 {
+                Err(EINVAL)
+            } else if end == start {
+                Ok(0)
+            } else if m.check(start, end - start, crate::mem::Access::Read).is_err() {
+                Err(libc::ENOMEM as u64)
+            } else {
+                let at = m.base() as u64 + start;
+                match n {
+                    149 => raw(libc::SYS_mlock, [at, end - start, 0, 0, 0, 0]),
+                    150 => raw(libc::SYS_munlock, [at, end - start, 0, 0, 0, 0]),
+                    _ => raw(libc::SYS_mlock2, [at, end - start, a[2], 0, 0, 0]),
+                }
+            }
+        }
+        // All of it, now and to come: the flags are looked at as the kernel looks
+        // at them, and nothing more is done. To ask the host would be to keep in
+        // all of r64m with the guest, its blocks and its reservation, and to count
+        // that against what the guest may keep.
+        151 => match a[0] {
+            1 | 2 | 3 | 5 | 6 | 7 => Ok(0),
+            _ => Err(EINVAL),
+        },
+        152 => Ok(0),
+        27 => mincore(m, a[0], a[1], a[2]),
+        // Where memory is to come from (the policy of NUMA): the kernel's, with
+        // the addresses handed over.
+        238 => same(m, libc::SYS_set_mempolicy, 0b10),
+        239 if a[4] & 2 != 0 => buf(m, a[3], 1).and_then(|at| p(m, a[0]).and_then(|mode| p(m, a[1]).and_then(|nodes| raw(libc::SYS_get_mempolicy, [mode, nodes, a[2], at, a[4], 0])))),
+        239 => same(m, libc::SYS_get_mempolicy, 0b11),
+        237 => buf(m, a[0], a[1]).and_then(|at| p(m, a[3]).and_then(|nodes| raw(libc::SYS_mbind, [at, a[1], a[2], nodes, a[4], a[5]]))),
+        // Protection keys: the processor r64m says it is has none. Without a key
+        // it is `mprotect`, which is where the guest's memory is kept; a key is
+        // none that was given; and none is to be had.
+        329 if a[3] as i32 != -1 => Err(EINVAL),
+        330 => Err(libc::ENOSPC as u64),
+        331 => Err(EINVAL),
         24 => same(m, libc::SYS_sched_yield, 0),
         228 => same(m, libc::SYS_clock_gettime, 0b10),
         229 => same(m, libc::SYS_clock_getres, 0b10),
@@ -966,9 +1403,77 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
         57 => fork(c, m, s, 0, 0, 0, 0, 0),
         58 => fork(c, m, s, CLONE_VM | CLONE_VFORK, 0, 0, 0, 0),
         59 => execve(m, s, a[0], a[1], a[2]),
+        322 => execveat(m, s, a[0], a[1], a[2], a[3], a[4]),
+        // Who the process is and what it may do (R136): the kernel's own, the
+        // guest's process being one of the host's.
+        113 => same(m, libc::SYS_setreuid, 0),
+        114 => same(m, libc::SYS_setregid, 0),
+        122 => same(m, libc::SYS_setfsuid, 0),
+        123 => same(m, libc::SYS_setfsgid, 0),
+        125 => same(m, libc::SYS_capget, 0b11),
+        126 => same(m, libc::SYS_capset, 0b11),
+        135 => same(m, libc::SYS_personality, 0),
+        161 => same(m, libc::SYS_chroot, 0b1),
+        272 => same(m, libc::SYS_unshare, 0),
+        308 => same(m, libc::SYS_setns, 0),
+        165 => same(m, libc::SYS_mount, 0b10111),
+        166 => same(m, libc::SYS_umount2, 0b1),
+        // A signal with what it carries, which is laid out the same on both.
+        129 => same(m, libc::SYS_rt_sigqueueinfo, 0b100),
+        297 => same(m, libc::SYS_rt_tgsigqueueinfo, 0b1000),
+        434 => same(m, libc::SYS_pidfd_open, 0),
+        424 => same(m, libc::SYS_pidfd_send_signal, 0b100),
+        // The memory of a process, read and written by another: of this process's
+        // own, both lists are the guest's. Another process's addresses are of its
+        // own memory, which lies elsewhere in its host's than this one's does:
+        // not known from here, and refused as one that may not be looked into.
+        310 | 311 => {
+            if a[0] != unsafe { libc::getpid() } as u64 {
+                return Some(if std::path::Path::new(&format!("/proc/{}", a[0] as i32)).exists() { Err(libc::EPERM as u64) } else { Err(libc::ESRCH as u64) });
+            }
+            let list = |at: u64, count: u64| -> Result<Vec<libc::iovec>, u64> {
+                if count > 1024 {
+                    return Err(EINVAL);
+                }
+                let mut pieces = Vec::with_capacity(count as usize);
+                for i in 0..count {
+                    let base = m.read_u64(at + 16 * i).map_err(|_| EFAULT)?;
+                    let len = m.read_u64(at + 16 * i + 8).map_err(|_| EFAULT)?;
+                    pieces.push(libc::iovec { iov_base: buf(m, base, len)? as *mut libc::c_void, iov_len: len as usize });
+                }
+                Ok(pieces)
+            };
+            match (list(a[1], a[2]), list(a[3], a[4])) {
+                (Ok(local), Ok(remote)) => raw(if n == 310 { libc::SYS_process_vm_readv } else { libc::SYS_process_vm_writev }, [a[0], local.as_ptr() as u64, a[2], remote.as_ptr() as u64, a[4], a[5]]),
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            }
+        }
+        // restart_syscall is the kernel's own, for a call a signal broke off; asked
+        // for with none broken off, it says so.
+        219 => Err(libc::EINTR as u64),
         61 => same(m, libc::SYS_wait4, 0b1010),
-        62 => same(m, libc::SYS_kill, 0),
-        200 => same(m, libc::SYS_tkill, 0),
+        // A signal the process sends itself that will end it (`abort` does): its
+        // threads' robust lists are walked first, since nothing of r64m runs after
+        // (R133).
+        62 | 200 | 234 => {
+            let me = unsafe { libc::getpid() } as u64;
+            let (to_me, signal) = match n {
+                62 => (a[0] == me || a[0] == 0, a[1]),
+                200 => (std::path::Path::new(&format!("/proc/self/task/{}", a[0] as i32)).exists(), a[1]),
+                _ => (a[0] == me, a[2]),
+            };
+            if to_me && ends_the_process(s, signal) {
+                process_ends(m, s);
+            }
+            raw(match n { 62 => libc::SYS_kill, 200 => libc::SYS_tkill, _ => libc::SYS_tgkill }, a)
+        }
+        // set_robust_list: the head is three words (R133).
+        273 if a[1] != 24 => Err(EINVAL),
+        273 => {
+            s.proc().robust.insert(unsafe { libc::gettid() }, a[0]);
+            Ok(0)
+        }
+        274 => get_robust_list(m, s, a[0], a[1], a[2]),
         // rt_sigpending: what the kernel holds back, and what r64m has noted and not
         // yet delivered because the guest blocks it.
         127 => same(m, libc::SYS_rt_sigpending, 1).and_then(|done| {
@@ -998,7 +1503,6 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
             }
             Ok(signal)
         })(),
-        234 => same(m, libc::SYS_tgkill, 0),
         247 => same(m, libc::SYS_waitid, 0b1_0100),
         _ => return None,
     })

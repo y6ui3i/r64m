@@ -97,6 +97,7 @@ fn stopped(stop: cpu::Stop, c: &mut cpu::Cpu, mem: &mut mem::Mem, system: &mut s
         let words: Vec<String> = (0..24).filter_map(|i| mem.read::<8>(c.reg[cpu::RSP] + 8 * i).ok()).map(|w| format!("{:x}", u64::from_le_bytes(w))).collect();
         eprintln!("r64m: thread {}, on its stack: {}", sys::thread_number(), words.join(" "));
     }
+    sys::process_ends(mem, system);
     sys::die_of(&stop)
 }
 
@@ -116,6 +117,7 @@ fn thread(mut c: cpu::Cpu, mut mem: mem::Mem, mut system: sys::Sys) {
             Ok(Went::Syscall) => {
                 match sys::call(&mut c, &mut mem, &mut system) {
                     Some(sys::Exit::Group(code)) => {
+                        sys::process_ends(&mut mem, &system);
                         jit::cache::save();
                         std::process::exit(code)
                     }
@@ -588,6 +590,7 @@ fn main() {
             s.running as f64 / 1e9
         );
     }
+    sys::process_ends(&mut mem, &system);
     jit::cache::save();
     account(path, blocks.as_ref(), c.steps);
     std::process::exit(code);

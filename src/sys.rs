@@ -71,6 +71,12 @@ pub struct Proc {
     /// The System V segments attached (`shmat`): where, and how long each is.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     segments: std::collections::BTreeMap<u64, u64>,
+    /// Each thread's robust list (`set_robust_list`, R133): by the thread's number,
+    /// where the list's head is in the guest's memory. The kernel walks a thread's
+    /// list when the thread ends; the list is of the guest's addresses, which the
+    /// host's kernel cannot follow, so r64m walks it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    robust: std::collections::BTreeMap<i32, u64>,
     /// The auxiliary vector the program was started with, as the kernel keeps it
     /// for `/proc/self/auxv`: the stack's own words may be written over.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -122,7 +128,7 @@ impl Sys {
     pub fn new(out: Output, brk: u64) -> Sys {
         // A gap under the interpreter, as much as a stack: nothing of the two meets.
         let mmap_top = INTERP_AT - (256 << 20);
-        let proc = Proc { brk, brk_start: brk, mmap_top, actions: [[0; 4]; 65], named: BTreeSet::new(), segments: Default::default(), auxv: Vec::new() };
+        let proc = Proc { brk, brk_start: brk, mmap_top, actions: [[0; 4]; 65], named: BTreeSet::new(), segments: Default::default(), robust: Default::default(), auxv: Vec::new() };
         #[allow(unused_mut)]
         let mut s = Sys {
             out,
@@ -222,11 +228,23 @@ pub fn attend(c: &mut Cpu) {
     let _ = c;
 }
 
+/// The process is about to end, by its own doing (`exit_group`, a fault nothing
+/// handles, a signal it sends itself that ends it): what the kernel would do for
+/// each of its threads as it ends is done here first (R133: the robust lists).
+/// A process ended from outside ends without this: it runs nothing more.
+pub fn process_ends(m: &mut Mem, s: &Sys) {
+    #[cfg(target_os = "linux")]
+    linux::process_ends(m, s);
+    #[cfg(not(target_os = "linux"))]
+    let _ = (m, s);
+}
+
 /// Enters the guest's handlers for the signals that wait. A frame that cannot be
 /// written ends the process as a fault on its stack does.
 pub fn deliver(c: &mut Cpu, m: &mut Mem, s: &mut Sys) {
     #[cfg(target_os = "linux")]
     if !signal::deliver(c, m, s) {
+        process_ends(m, s);
         signal::die_of(libc::SIGSEGV);
     }
     #[cfg(not(target_os = "linux"))]
@@ -308,6 +326,8 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys) -> Option<Exit> {
         1 => write(m, s, a, b, d),
         9 => mmap(m, s, a, b, d, e, f, g),
         10 => mprotect(m, s, a, b, d),
+        // pkey_mprotect with no key (R134).
+        329 if e as i32 == -1 => mprotect(m, s, a, b, d),
         11 => munmap(m, s, a, b),
         12 => Ok(brk(m, s, a)),
         13 => sigaction(m, s, a, b, d, e),
@@ -373,6 +393,7 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys) -> Option<Exit> {
     #[cfg(target_os = "linux")]
     if let Some(during) = s.waited_with.take() {
         if !signal::deliver_after_wait(c, m, s, during) {
+            process_ends(m, s);
             signal::die_of(libc::SIGSEGV);
         }
     }
@@ -857,6 +878,13 @@ fn sigprocmask(m: &mut Mem, s: &mut Sys, how: u64, new: u64, old: u64, size: u64
         };
         // SIGKILL and SIGSTOP are never blocked.
         s.blocked &= !(1 << 8 | 1 << 18);
+        // A signal that waits and will end the process the moment it is let in:
+        // the robust lists are walked now, nothing of r64m running after (R133:
+        // musl's `abort` sends its signal with signals blocked and then lets it in).
+        #[cfg(target_os = "linux")]
+        if was & !s.blocked != 0 {
+            linux::about_to_let_in(m, s, was & !s.blocked);
+        }
         block_on_host(s.blocked);
     }
     if old != 0 {
