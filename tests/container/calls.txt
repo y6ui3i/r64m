@@ -616,3 +616,29 @@ prlimit of its own RLIMIT_NOFILE: 0
 setrlimit with soft above hard: errno 22
 setrlimit of a limit that is none: errno 22
 ? 0
+$c waiting
+waitid WEXITED|WNOWAIT: 0, CLD_EXITED 1, status 5, the child 1
+  and then waitpid reaps it: 1, status 5
+waitpid with none: -1, ECHILD 1
+waitpid WNOHANG of a child running: 0
+waitpid WUNTRACED: 1, stopped 1 by 19
+waitpid WCONTINUED: 1, continued 1
+  killed by 15
+  waitid of its own group: 0, the grandchild 1, status 9
+setsid in a child: a session of its own 1, its group the same 1
+  setsid again: -1, EPERM 1
+posix_spawn: 0, it ended with 4
+? 0
+$c clone_flags
+! waits all: a child of clone that shares memory with its parent (CLONE_VM, with or without CLONE_VFORK, as posix_spawn makes one), its descriptors (CLONE_FILES) or its directory (CLONE_FS), or ends with another signal than SIGCHLD, is the host's fork or a thread of r64m's (R160)
+clone CLONE_VM|CLONE_VFORK: the parent sees the child's write 1, it ended with 7
+clone CLONE_VM: the parent sees the child's write 1, it ended with 7
+clone without CLONE_VM: the parent sees it 0
+clone CLONE_FILES: the child's close is the parent's 1
+clone without it: the parent's is open 1
+clone CLONE_FS: the parent's directory is /usr
+clone without it: /tmp
+clone CLONE_PARENT_SETTID: the child's number written 1
+clone ending with SIGUSR1: waitpid without __WALL -1, with __WALL 1, status 3, SIGUSR1 came 1
+posix_spawn of nothing: ENOENT 1
+? 0
