@@ -37,8 +37,6 @@ opened by the handler 1 times; the store's first half 4 of 4, second half 4 of 4
 a page closed again in the middle of a loop that writes it: opened 2 times, last byte 1
 ? 0
 $c far_addresses
-! waits jit: translated code adds the address to the base of the guest's memory and Arm ignores the top byte: an address that is not canonical reaches a page that is (R142)
-! waits jit_check: translated code adds the address to the base of the guest's memory and Arm ignores the top byte: an address that is not canonical reaches a page that is (R142)
 read of 0x8000000000010000: signal 11, code 128, at 0
 write of 0x8000000000010000: signal 11, code 128, at 0
 read of 0x100000000010000: signal 11, code 128, at 0

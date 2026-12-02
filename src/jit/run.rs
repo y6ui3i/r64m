@@ -642,7 +642,12 @@ impl Jit {
             let pc = c.fault_pc;
             let block = &self.blocks[self.blocks.partition_point(|b| b.code as u64 <= pc) - 1];
             let word = ((pc - block.code as u64) / 4) as u32;
-            let i = block.starts.partition_point(|&(start, _)| start <= word) - 1;
+            // A check's way out names its instruction by the address (R149).
+            let i = if c.fault_addr & !0xffff == crate::jit::translate::CHECKED {
+                (c.fault_addr & 0xffff) as usize
+            } else {
+                block.starts.partition_point(|&(start, _)| start <= word) - 1
+            };
             c.rip = block.at(i);
             c.steps += i as u64;
             self.stats.in_blocks += i as u64;

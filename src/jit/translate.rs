@@ -22,7 +22,7 @@
 use super::a64::{self, Aes, Cond, Fp, FpSize, Lane, Logic, Mem as Op, Shift, Size, V3, VLogic, VShift};
 use super::{BASE, CPU, HOST, KEPT_D8, LEFT_AT_END, LEFT_FOR_THE_INTERPRETER, RAN, REASON, TABLE, TABLE_BITS, XMM_LOADED};
 use crate::cpu::{Cpu, REC_ADC, REC_ADD, REC_ADD_BY_RESULT, REC_BSF, REC_BSR, REC_CARRY_GIVEN, REC_FLOAT, REC_IMUL, REC_KEEP, REC_LOGIC, REC_MUL, REC_SBB, REC_SHIFT, REC_SUB, REC_SUB_BY_RESULT};
-use crate::mem::Mem;
+use crate::mem::{Mem, PAGE};
 use std::mem::offset_of;
 
 /// The most instructions in one block.
@@ -97,6 +97,81 @@ pub struct Built {
     /// Where the code of the block's own instructions ends: what comes after is
     /// ways out that are run only when taken.
     pub body: u32,
+}
+
+/// What an address was made of (R146): a register and a displacement, or a constant.
+#[derive(Clone, Copy)]
+enum Made {
+    Reg(u8, i64),
+    Const(u64),
+}
+
+/// The address a check's way out loads from (R149), with the instruction's number in
+/// the block in its low bits: bits 52 to 55 are set, so no host has it.
+pub const CHECKED: u64 = 0x00f0 << 48;
+
+/// How far from a checked register an address may be and not be checked (R146).
+const NEAR: u64 = 1 << 20;
+const _: () = assert!(2 * NEAR + 64 <= crate::mem::GUARD);
+
+/// The general registers a host instruction may write, as a mask: more than it
+/// does rather than fewer (R146). Rd or Rt; for loads and stores also a second
+/// register a pair loads, the status or old value an exclusive store or a
+/// compare-and-swap writes, and the base register where the address is written
+/// back to it.
+pub fn may_write(w: u32) -> u32 {
+    let bit = |r: u32| 1u32 << (r & 31);
+    let (rt, rn, rt2, rs) = (bit(w), bit(w >> 5), bit(w >> 10), bit(w >> 16));
+    if w >> 25 & 0b101 != 0b100 {
+        return rt;
+    }
+    match w >> 27 & 7 {
+        // Exclusive and ordered loads and stores, compare-and-swap.
+        0b001 => rt | rt2 | rs,
+        // Pairs: written back where bit 23 is set (before or after).
+        0b101 => rt | rt2 | if w >> 23 & 1 != 0 { rn } else { 0 },
+        0b111 => {
+            if w >> 24 & 1 != 0 {
+                rt
+            } else if w >> 21 & 1 != 0 {
+                // A register's offset, or an atomic operation (which has Rs).
+                rt | if w >> 10 & 3 == 0 { rs } else { 0 }
+            } else if w >> 10 & 1 != 0 {
+                // Written back, before or after.
+                rt | rn
+            } else {
+                rt
+            }
+        }
+        _ => rt | rt2 | rs | rn,
+    }
+}
+
+/// What `w` adds to register `r` if it is an ADD or a SUB of 64 bits of an
+/// immediate, not setting the flags, of the register to itself (R148).
+fn moved_by(w: u32, r: u8) -> Option<i64> {
+    let to_itself = w & 31 == r as u32 && w >> 5 & 31 == r as u32;
+    if w & 0xbf80_0000 != 0x9100_0000 || !to_itself {
+        return None;
+    }
+    let imm = (w >> 10 & 0xfff) as i64 * if w >> 22 & 1 != 0 { 4096 } else { 1 };
+    Some(if w >> 30 & 1 != 0 { -imm } else { imm })
+}
+
+/// Whether `w`, at `here`, is a jump to a place in `[start, end]` (R146). A jump
+/// that is not written yet (a distance of nothing) goes out of the block.
+fn jumps_within(w: u32, here: usize, start: usize, end: usize) -> bool {
+    let distance = if w & 0xfc00_0000 == 0x1400_0000 {
+        ((w << 6) as i32) >> 6
+    } else if w & 0xff00_0010 == 0x5400_0000 || w & 0x7e00_0000 == 0x3400_0000 {
+        ((w << 8) as i32) >> 13
+    } else if w & 0x7e00_0000 == 0x3600_0000 {
+        ((w << 13) as i32) >> 18
+    } else {
+        return false;
+    };
+    let to = here as i64 + distance as i64;
+    distance != 0 && to >= start as i64 && to <= end as i64
 }
 
 /// The instruction of a lookup that takes an address's low `bits` for its place.
@@ -1020,6 +1095,17 @@ struct Emit<'a> {
     /// The instruction being translated: where it is, and how many of the block
     /// came before it (for a way out to the interpreter from inside it).
     now: (u64, usize),
+    /// Where the instruction being translated begins in `w`.
+    ins_start: usize,
+    /// The checks of addresses (R143): where each one's jump is, and which of the
+    /// block's instructions it is in.
+    checks: Vec<(usize, usize)>,
+    /// For each of the guest's general registers, where in `w` a check of an
+    /// address that was it and a displacement within `NEAR` ended (R146).
+    checked: [Option<usize>; 16],
+    /// What the last address worked out by `address` was made of, the register it
+    /// is in, and where in `w` it was done.
+    addr_from: Option<(Made, u8, usize)>,
     /// The landings of returns written so far (`Built::pads`).
     pads: Vec<(u32, u64)>,
     /// With `--jit-count`: the counters of the ways out before the block's last
@@ -1084,6 +1170,7 @@ impl Emit<'_> {
     /// was released or the store that releases. Either way one instruction touches
     /// the memory, and a fault is at it.
     fn mem(&mut self, size: Size, op: Op, rt: u8, at: u8) {
+        self.held(at);
         if !self.ordered {
             return self.put(a64::mem_reg(size, op, rt, BASE, at));
         }
@@ -1102,6 +1189,7 @@ impl Emit<'_> {
     /// upper half of all 128 bits): the host's ordered accesses are of general
     /// registers. A register loaded is not changed before its last load.
     fn fmem(&mut self, size: FpSize, load: bool, rt: u8, at: u8) {
+        self.held(at);
         if !self.ordered {
             return self.put(a64::fp_mem(size, load, rt, BASE, at));
         }
@@ -1137,6 +1225,12 @@ impl Emit<'_> {
     /// guest's own if the address is just that, else `T1`, made here.
     fn address(&mut self, base: Option<u8>, index: Option<(u8, u32)>, disp: i64) -> u8 {
         let at = self.address_in_segment(base, index, disp);
+        self.addr_from = match (base, index) {
+            _ if self.seg != 0 => None,
+            (Some(r), None) if r < 16 => Some((Made::Reg(r, disp), at, self.w.len())),
+            (None, None) => Some((Made::Const(disp as u64), at, self.w.len())),
+            _ => None,
+        };
         if self.seg == 0 {
             return at;
         }
@@ -1286,7 +1380,93 @@ impl Emit<'_> {
     fn host_address(&mut self, rm: Rm) {
         let Rm::Mem { base, index, disp } = rm else { unreachable!("an operand in memory") };
         let at = self.address(base, index, disp);
+        self.held(at);
         self.put(a64::arith(true, false, false, T1, BASE, at, 0));
+    }
+
+    /// The instruction being translated is the interpreter's if the address in `at`
+    /// is not within the guest's memory (R143): the host's address is the base and
+    /// the guest's address added, and one past the memory's end reached the host's
+    /// own (Arm's Linux ignores an address's top byte, so one that is not canonical
+    /// reached a page of the guest's that its low bits name). The interpreter has
+    /// x86's answer. By T5, as `at_a_multiple`; the host's flags are not touched.
+    /// (An access that begins in the memory and runs past its end faults in its last
+    /// page, which is never mapped.)
+    ///
+    /// Not where it need not be (R146): an address that is a constant within the
+    /// memory, or a register checked in an earlier instruction of the block and not
+    /// written since and a displacement within `NEAR`, which is within `2 * NEAR` of
+    /// the memory if it is outside it, where nothing is ever mapped (`mem::GUARD`):
+    /// there the host faults, and the interpreter has the instruction as here.
+    fn held(&mut self, at: u8) {
+        let made = if at < 16 {
+            Some(Made::Reg(at, 0))
+        } else {
+            self.addr_from.filter(|&(_, reg, word)| reg == at && !self.written_since(word, at)).map(|f| f.0)
+        };
+        let near = match made {
+            Some(Made::Const(c)) if c < self.m.size() - PAGE => return,
+            Some(Made::Reg(r, disp)) if disp.unsigned_abs() <= NEAR => Some((r, disp)),
+            _ => None,
+        };
+        // (Moved since only by constants, which count against `NEAR` too: R148.)
+        if let Some((r, disp)) = near
+            && let Some(word) = self.checked[r as usize].filter(|&word| word <= self.ins_start)
+            && self.moved_since(word, r).is_some_and(|moved| (disp + moved).unsigned_abs() <= NEAR)
+        {
+            return;
+        }
+        let near = near.map(|(r, _)| r);
+        let bits = self.m.size().trailing_zeros();
+        self.put(a64::ubfx(T5, at, bits, 64 - bits));
+        self.checks.push((self.w.len(), self.now.1));
+        self.put(a64::cbz(true, true, T5, 0));
+        // The register the address was made of is checked from here, if it has not
+        // been written since the address was made of it.
+        if let Some(r) = near
+            && (at == r || self.addr_from.is_some_and(|(_, _, word)| !self.written_since(word, r)))
+        {
+            self.checked[r as usize] = Some(self.w.len());
+        }
+    }
+
+    /// What the host's instructions written from `word` on add to register `r`, if
+    /// none writes it otherwise than by adding or taking away a constant (R148).
+    fn moved_since(&self, word: usize, r: u8) -> Option<i64> {
+        let mut moved = 0i64;
+        for &w in &self.w[word.min(self.w.len())..] {
+            if may_write(w) >> r & 1 == 0 {
+                continue;
+            }
+            moved += moved_by(w, r)?;
+        }
+        Some(moved)
+    }
+
+    /// Whether a host instruction written from `word` on may write register `r`.
+    fn written_since(&self, word: usize, r: u8) -> bool {
+        self.w[word.min(self.w.len())..].iter().any(|&w| may_write(w) >> r & 1 != 0)
+    }
+
+    /// The instruction at `at`, the `n`th of the block, begins (R146): a register
+    /// checked in the one before is checked no more if that one's code has a jump
+    /// within itself, where a check may not have been run.
+    fn begin(&mut self, at: u64, n: usize) {
+        let (start, end) = (self.ins_start, self.w.len());
+        if n > 0 && self.w[start..end].iter().enumerate().any(|(i, &w)| jumps_within(w, start + i, start, end)) {
+            for c in &mut self.checked {
+                if c.is_some_and(|word| word > start) {
+                    *c = None;
+                }
+            }
+        }
+        self.now = (at, n);
+        self.ins_start = end;
+    }
+
+    /// Nothing is checked from here (a loop of the host's within an instruction).
+    fn forget_checked(&mut self) {
+        self.checked = [None; 16];
     }
 
     /// CMPXCHG of memory and a register (R054), with LOCK or without: the host's
@@ -1339,6 +1519,8 @@ impl Emit<'_> {
         self.bail(&[down, begun, many], at, n);
         let none = self.w.len();
         self.put(a64::nop());
+        // The registers go round: none is checked within the loop (R146).
+        self.forget_checked();
         let top = self.w.len();
         let element = size(bits);
         let from = if moves {
@@ -2304,7 +2486,7 @@ pub fn translate(m: &Mem, rip: u64, exact: bool) -> Option<Built> {
 /// The same; with `ordered`, for a process that has more than one thread: every load
 /// and store of the guest's memory keeps x86's order between threads.
 pub fn translate_as(m: &Mem, rip: u64, exact: bool, ordered: bool) -> Option<Built> {
-    let mut e = Emit { w: Vec::new(), ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: Vec::new(), later: None, host: true, bails: Vec::new(), now: (0, 0), vex: false, pads: Vec::new(), outs: Vec::new(), lookups: Vec::new(), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new) };
+    let mut e = Emit { w: Vec::new(), ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: Vec::new(), later: None, host: true, bails: Vec::new(), now: (0, 0), ins_start: 0, checks: Vec::new(), checked: [None; 16], addr_from: None, vex: false, pads: Vec::new(), outs: Vec::new(), lookups: Vec::new(), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new) };
     let mut starts = Vec::new();
     let mut taken: Vec<Taken> = Vec::new();
     let mut sse = false;
@@ -2344,7 +2526,7 @@ pub fn translate_as(m: &Mem, rip: u64, exact: bool, ordered: bool) -> Option<Bui
             _ => false,
         };
         starts.push((e.w.len() as u32, at));
-        e.now = (at, starts.len() - 1);
+        e.begin(at, starts.len() - 1);
         let next = at.wrapping_add(ins.len as u64);
         let (bits, reg, field) = (ins.size, ins.reg, ins.reg & 7);
         let (wide, small) = (bits == 64, bits < 32);
@@ -2937,6 +3119,14 @@ pub fn translate_as(m: &Mem, rip: u64, exact: bool, ordered: bool) -> Option<Bui
         e.w[jump] |= ((e.w.len() - jump) as u32 & 0x7_ffff) << 5;
         e.bail_out(at, n);
     }
+    // And the checks' ways out (R149): a load from an address no host has, which
+    // names the instruction; the handler of faults keeps the address.
+    for (jump, n) in std::mem::take(&mut e.checks) {
+        e.w[jump] |= ((e.w.len() - jump) as u32 & 0x7_ffff) << 5;
+        e.put(a64::movz(true, T5, n as u16, 0));
+        e.put(a64::movk(true, T5, (CHECKED >> 48) as u16, 48));
+        e.put(a64::mem_imm(Size::X, Op::Load, a64::ZR, T5, 0));
+    }
     // And what the ways out to constant addresses go to until they are joined.
     for (branch, rip) in std::mem::take(&mut e.outs) {
         e.hand_over(branch, rip);
@@ -2999,13 +3189,78 @@ impl Emit<'_> {
     /// PUSH of a register's 64 bits: stored first, so that a fault finds RSP as it was.
     fn push(&mut self, src: u8) {
         self.put(a64::arith_imm(true, true, false, T1, RSP, 8, false));
+        // The address is RSP less 8, and RSP is moved by a SUB of 8 (not given T1,
+        // which is the same): a checked RSP stays checked (R148).
+        self.addr_from = Some((Made::Reg(RSP, -8), T1, self.w.len()));
         self.mem(Size::X, Op::Store, src, T1);
-        self.put(a64::mov(true, RSP, T1));
+        self.put(a64::arith_imm(true, true, false, RSP, RSP, 8, false));
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// R146: the registers a host instruction may write, as the checks of
+    /// addresses are taken back by them. Never fewer than it writes.
+    #[test]
+    fn what_a_host_instruction_may_write() {
+        use super::a64::{self, Mem as Op, Size};
+        use super::may_write;
+        // A load writes its register, not the base or the index of its address.
+        assert_eq!(may_write(a64::mem_reg(Size::X, Op::Load, 0, 20, 4)), 1 << 0);
+        assert_eq!(may_write(a64::mem_imm(Size::X, Op::Load, 3, 19, 8)), 1 << 3);
+        // A store is said to write its register (more than it does).
+        assert_eq!(may_write(a64::mem_reg(Size::W, Op::Store, 5, 20, 6)), 1 << 5);
+        // Data processing: its Rd.
+        assert_eq!(may_write(a64::arith(true, false, false, 7, 7, 1, 0)), 1 << 7);
+        assert_eq!(may_write(a64::ubfx(30, 4, 47, 17)), 1 << 30);
+        // A pair loads two; written back (after: ldp x2, x3, [x4], #16), three.
+        assert_eq!(may_write(0xa940_0c82), 1 << 2 | 1 << 3);
+        assert_eq!(may_write(0xa8c1_0c82), 1 << 2 | 1 << 3 | 1 << 4);
+        // Written back, a single register (str x0, [x1], #8 and ldr x0, [x1, #8]!).
+        assert_eq!(may_write(0xf800_8420) & 1 << 1, 1 << 1);
+        assert_eq!(may_write(0xf840_8c20) & (1 << 0 | 1 << 1), 1 << 0 | 1 << 1);
+        // Compare-and-swap and swap write the register that gets the old value.
+        assert_ne!(may_write(a64::casal(true, 2, 3, 17)) & 1 << 2, 0);
+        assert_ne!(may_write(a64::swpal(true, 3, 25, 17)) & 1 << 25, 0);
+        // An ordered load writes its register.
+        assert_ne!(may_write(a64::ldapr(Size::X, 6, 24)) & 1 << 6, 0);
+    }
+
+    /// R148: a register moved by a constant, and what is not that.
+    #[test]
+    fn a_register_moved_by_a_constant() {
+        use super::a64;
+        use super::moved_by;
+        assert_eq!(moved_by(a64::arith_imm(true, true, false, 4, 4, 8, false), 4), Some(-8));
+        assert_eq!(moved_by(a64::arith_imm(true, false, false, 4, 4, 8, false), 4), Some(8));
+        assert_eq!(moved_by(a64::arith_imm(true, false, false, 4, 4, 1, true), 4), Some(4096));
+        // Into another register, from another, of 32 bits, setting the flags: not.
+        assert_eq!(moved_by(a64::arith_imm(true, true, false, 17, 4, 8, false), 4), None);
+        assert_eq!(moved_by(a64::arith_imm(true, true, false, 4, 17, 8, false), 4), None);
+        assert_eq!(moved_by(a64::arith_imm(false, true, false, 4, 4, 8, false), 4), None);
+        assert_eq!(moved_by(a64::arith_imm(true, true, true, 4, 4, 8, false), 4), None);
+        assert_eq!(moved_by(a64::mov(true, 4, 17), 4), None);
+    }
+
+    /// R146: a jump within an instruction's code, and one that is not.
+    #[test]
+    fn jumps_within_an_instruction() {
+        use super::a64;
+        use super::jumps_within;
+        // A CBZ two words on, within [10, 20].
+        assert!(jumps_within(a64::cbz(true, false, 3, 2), 12, 10, 20));
+        // Not written yet: out of the block.
+        assert!(!jumps_within(a64::cbz(true, true, 30, 0), 12, 10, 20));
+        // Past the end, and back before the start.
+        assert!(!jumps_within(a64::b(9), 12, 10, 20));
+        assert!(jumps_within(a64::b(8), 12, 10, 20));
+        assert!(!jumps_within(a64::b(-3), 12, 10, 20));
+        assert!(jumps_within(a64::b(-2), 12, 10, 20));
+        // A B.cond, and something that is no jump.
+        assert!(jumps_within(a64::b_cond(a64::Cond::Ne, 3), 12, 10, 20));
+        assert!(!jumps_within(a64::nop(), 12, 10, 20));
+    }
+
     use super::*;
 
     fn mem_op(base: Option<u8>, index: Option<(u8, u32)>, disp: i64) -> Rm {
