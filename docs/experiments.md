@@ -181,3 +181,5 @@ number passes the file's last, a new file is begun.
 - R155: /proc of the process and of the machine, as x86-64's (2026-12-02)
 - R156: futex, operation by operation (2026-12-02)
 - R157: messages of sockets, with what they carry (2026-12-02)
+- R158: limits of resources (2026-12-02)
+- R159: RLIMIT_AS and RLIMIT_DATA held by r64m for the guest (2026-12-02)
