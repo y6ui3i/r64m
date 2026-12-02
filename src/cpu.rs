@@ -242,6 +242,9 @@ pub enum Stop {
     Protection,
     /// An instruction r64m has not been taught yet, with its bytes.
     NotWritten(String),
+    /// INT3, or INT 3: a breakpoint (R140). The instruction is done: the address is
+    /// that of the one after it.
+    Breakpoint,
     /// Never seen outside `step`: an instruction with LOCK found that another thread
     /// had written its operand between its read and its write, and is run again.
     Again,
@@ -1541,6 +1544,26 @@ impl Run<'_> {
             // HLT is the kernel's: for a program, a general protection fault (musl's
             // `abort` ends with one when the signal did not end the process).
             0xf4 => return Err(Stop::Protection),
+            // INT3: the breakpoint a debugger writes (R140), done, and SIGTRAP after.
+            0xcc => {
+                self.c.rip = self.ip;
+                self.c.steps += 1;
+                return Err(Stop::Breakpoint);
+            }
+            // INT n: INT 3 is the same; any other is the kernel's, and for a program
+            // a general protection fault (but INT 0x80, the old calls, not written).
+            0xcd => {
+                let n = self.fb()?;
+                match n {
+                    3 => {
+                        self.c.rip = self.ip;
+                        self.c.steps += 1;
+                        return Err(Stop::Breakpoint);
+                    }
+                    0x80 => return Err(Stop::NotWritten("INT 0x80".to_string())),
+                    _ => return Err(Stop::Protection),
+                }
+            }
             0xf5 => self.c.rflags ^= CF,
             0xf8 => self.c.rflags &= !CF,
             0xf9 => self.c.rflags |= CF,

@@ -164,7 +164,104 @@ setdomainname: EPERM
 pivot_root: EPERM
 ? 0
 $c not_there
-! waits all: ptrace and seccomp, which r64m has not written (R137)
 seccomp, asked whether it can let a call by: ok
 ptrace, a child asking to be traced: ok
+? 0
+$c aio
+io_setup ok: a context 1, and where it says, a ring: magic a10a10a1, room for some 1, empty 1
+io_setup into a word that is not zero: EINVAL; for no requests: EINVAL
+io_submit of two writes: 2; io_getevents 2: [1111 wrote 12, its request 1] [2222 wrote 11, its request 1]
+a read from 6: 1, 17 bytes "part, second part"
+a write of a list of two: 6; a read into a list of two from 20: 9 "art" "<list>"
+a sync that tells an eventfd: handed in 1, done 1 with 0, the eventfd told 8 of 1
+two, the second of a descriptor that is not open: 1 handed in; it alone: EBADF; an operation there is not: EINVAL; none: 0
+io_getevents with nothing done, for 5 ms: 0; asking for none at least: 0; io_pgetevents for 5 ms: 0; at least three into room for two: EINVAL; the ring is empty 1
+io_cancel of one that is done: EINVAL; io_destroy ok, again: EINVAL; io_submit to it: EINVAL
+ioprio_get 0; set to best effort, 6: ok; then 4006
+? 0
+$c left
+landlock's version: some 1; a ruleset ok; a rule ok; a rule of a kind there is not: EINVAL; restricted without no_new_privs: EPERM
+restricted: ok; reads under its directory: "inside"; reads elsewhere: EACCES; writes (not handled): ok
+memfd_secret ok: a size ok, mapped yes, "a secret"; with a flag there is not: EINVAL
+remap_file_pages of the first page to the file's third: ok, the three now CBC; of a private mapping: EINVAL; from inside a page: ok
+process_mrelease of one that is not dying: EINVAL; of nothing: EBADF
+refused: open_tree EPERM, move_mount EPERM, fsopen EPERM, fsconfig EPERM, fsmount EPERM, fspick EPERM, mount_setattr EPERM
+refused: pidfd_getfd EPERM, process_madvise EPERM, set_mempolicy_home_node EPERM
+refused: uselib EPERM, ustat EPERM, sysfs EPERM, _sysctl EPERM, create_module EPERM, get_kernel_syms EPERM, query_module EPERM
+refused: nfsservctl EPERM, getpmsg EPERM, putpmsg EPERM, afs_syscall EPERM, tuxcall EPERM, security EPERM, vserver EPERM
+not there: set_thread_area ENOSYS, get_thread_area ENOSYS, epoll_ctl_old ENOSYS, epoll_wait_old ENOSYS
+? 0
+$c seccomp
+actions there are: 80000000:ok 0:ok 30000:ok 50000:ok 7fc00000:ok 7ff00000:ok 7ffc0000:ok 7fff0000:ok 12340000:EOPNOTSUPP
+sizes ok: 80 24 64
+mode 2; an operation there is not: EINVAL
+a filter without no_new_privs: EACCES
+refused: of no length EINVAL, a jump out of it EINVAL, not ending in a return EINVAL, a load of half a word EINVAL, a load past the data EINVAL, a load not at a multiple of four EINVAL, a division by nothing EINVAL, a word of memory there is not EINVAL, the remainder EINVAL, a flag there is not EINVAL
+ERRNO: installed ok, getppid -1 errno 77; one of 9999: ok, getuid -1 errno 4095; mode now 2
+ERRNO: ended with 0
+TRAP: the call says 102 (its own number); the signal says code 1, data 42, call 102, architecture c000003e, from somewhere 1
+TRAP: ended with 0
+TRAP with no handler: ended by signal 31
+KILL_PROCESS: ended by signal 31
+KILL_THREAD, the only thread: ended by signal 31
+KILL_THREAD among threads: the threads left 1, and this one goes on
+KILL_THREAD among threads: ended with 3
+an action there is not: ended by signal 31
+LOG lets it by 1; TRACE with no tracer: -1 errno 38; USER_NOTIF with nobody to tell: -1 errno 38
+LOG, TRACE, USER_NOTIF: ended with 0
+two of a kind: -1 errno 9 (the newer)
+TRAP before ERRNO: the signal came 1
+which stands: ended with 0
+by the arguments: ok; a write to 2: EBADF; to 1 it goes
+by the arguments: ended with 0
+worked out: ok, getppid -1 errno 5; by the length: ok, getuid -1 errno 64
+worked out: ended with 0
+a child of the filtered: -1 errno 33
+after execve, getppid: errno 33
+across fork and execve: ended with 0
+TSYNC: 0; the other thread's getppid had errno 44
+TSYNC: ended with 0
+strict, in a container: EINVAL
+strict with a flag: EINVAL
+strict: ended with 0
+? 0
+$c ptrace
+after execve: stopped by 5, the status 57f
+its registers ok: rax 0, orig_rax 59, cs 33, ss 2b, the flags' bit 1 1
+options: ok
+1, a breakpoint: stopped by 5, the status 57f
+stopped just after it 1
+its siginfo ok: signal 5, code 80
+PEEKDATA of the word: 1122334455667788, ok
+POKEDATA: ok
+PEEKUSER of rip is GETREGS's 1
+PEEKDATA where nothing is: EIO
+traced: the word is now abcdef0123456789
+2, a breakpoint: stopped by 5, the status 57f
+the call's entry: stopped by 133, the status 857f
+at its entry: orig_rax 110, rax -38
+made getpid: ok
+the call's exit: stopped by 133, the status 857f
+at its exit: orig_rax 39, rax is the child's number 1
+traced: getppid answered my own number 1
+3, SIGUSR1 delivered: stopped by 10, the status a7f
+its siginfo: signal 10, code -6, from itself 1
+3, SIGUSR2 delivered: stopped by 12, the status c7f
+traced: SIGUSR1 handled 1 times, SIGUSR2 0
+4, a breakpoint: stopped by 5, the status 57f
+a single step: stopped by 5, the status 57f
+where each step began, from the first: 0 5 8 9, and then 10 (the breakpoint at 9); rax 3
+a step onto the breakpoint: stopped by 5, the status 57f
+traced: after the steps the A register is 3
+5, a breakpoint: stopped by 5, the status 57f
+GETFPREGS ok: mxcsr 1f80, xmm0 11121314 15161718 1020304 5060708
+SETFPREGS ok
+GETREGSET of the general registers ok: 216 bytes, the same rip 1
+traced: xmm1 as the parent left it dddd0004cccc0003 bbbb0002aaaa0001
+its end: ended with 7
+of one that is gone: ESRCH
+of one not traced: ESRCH
+another, after execve: stopped by 5, the status 57f
+KILL ok; then: killed by 9
+DETACH ok; then: ended with 5
 ? 0
