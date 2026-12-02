@@ -560,3 +560,37 @@ FUTEX_WAKE of a word shared with a child: 1
 FUTEX_WAKE_PRIVATE of it (not the same): 0
 futex operation 99: errno 38
 ? 0
+$c socket_messages
+sendmsg of a descriptor: 1
+recvmsg: 1
+  level 1, type 1, length 20, a new descriptor 1
+  read through it: 16
+  it says: through the pipe; close on exec 0
+recvmsg of two with MSG_CMSG_CLOEXEC: 1
+  length 24, both close on exec 1 1
+  the pair is one pipe: 1
+recvmsg with room for one: 1
+  MSG_CTRUNC 1, length 20
+recvmsg with SO_PASSCRED: 1
+  SCM_CREDENTIALS 1, this process 1, uid 0
+sendmsg of three pieces: 10
+recvmsg with MSG_PEEK: 10
+  abcd|efghij
+recvmsg into two: 10
+  abcd|efghij
+recv with MSG_DONTWAIT and nothing there: errno 11
+recvmsg of 4 bytes of 15: 4
+  MSG_TRUNC 1
+recv with MSG_TRUNC says how long: 5
+sendmmsg of three: 3
+recvmmsg: 3
+  one 3, two 3, three 5
+SOCK_SEQPACKET, the first: 5
+  the second: 6
+  first second
+bind of an abstract name: 0
+connect to it: 0
+  getsockname: 21 bytes, the name the same
+recvmsg of UDP: 3
+  udp, from the sender 1, IP_PKTINFO 1, to 127.0.0.1, on device 1
+? 0

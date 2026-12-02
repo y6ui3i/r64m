@@ -180,3 +180,4 @@ number passes the file's last, a new file is begun.
 - R154: signals, as they are delivered and as a handler sees them (2026-12-02)
 - R155: /proc of the process and of the machine, as x86-64's (2026-12-02)
 - R156: futex, operation by operation (2026-12-02)
+- R157: messages of sockets, with what they carry (2026-12-02)
