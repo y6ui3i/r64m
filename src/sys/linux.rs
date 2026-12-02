@@ -719,6 +719,54 @@ fn mincore(m: &mut Mem, addr: u64, len: u64, into: u64) -> Result<u64, u64> {
     Ok(0)
 }
 
+/// `utime` (seconds), `utimes` and `futimesat` (seconds and microseconds), as the
+/// call arm64 has for all three (R135): the two times, or now for both where none
+/// are given.
+fn times(m: &Mem, n: u64, a: [u64; 6]) -> Result<u64, u64> {
+    let (dir, path, times) = if n == 261 { (a[0], a[1], a[2]) } else { (AT_FDCWD, a[0], a[1]) };
+    let mut ts = [0u64; 4];
+    if times != 0 {
+        for i in 0..2u64 {
+            let (seconds, micro) = if n == 132 {
+                (m.read_u64(times + 8 * i).map_err(|_| EFAULT)?, 0)
+            } else {
+                (m.read_u64(times + 16 * i).map_err(|_| EFAULT)?, m.read_u64(times + 16 * i + 8).map_err(|_| EFAULT)?)
+            };
+            if micro >= 1_000_000 {
+                return Err(EINVAL);
+            }
+            ts[2 * i as usize] = seconds;
+            ts[2 * i as usize + 1] = micro * 1000;
+        }
+    }
+    raw(libc::SYS_utimensat, [dir, p(m, path)?, if times == 0 { 0 } else { ts.as_ptr() as u64 }, 0, 0, 0])
+}
+
+/// The older `getdents` (R135): the directory's entries as the kernel gave them
+/// before the newer call. An entry is as long in both forms; the older has the
+/// name one byte earlier and the entry's kind as its last byte, where the newer
+/// has the kind before the name. So the newer call fills the guest's room and each
+/// entry is turned about where it lies.
+fn getdents(m: &mut Mem, fd: u64, into: u64, room: u64) -> Result<u64, u64> {
+    let host = buf(m, into, room)?;
+    let got = raw(libc::SYS_getdents64, [fd, host, room, 0, 0, 0])?;
+    let mut entries = vec![0u8; got as usize];
+    m.read_bytes(into, &mut entries).map_err(|_| EFAULT)?;
+    let mut at = 0;
+    while at + 19 <= entries.len() {
+        let len = u16::from_le_bytes([entries[at + 16], entries[at + 17]]) as usize;
+        if len < 20 || at + len > entries.len() {
+            break;
+        }
+        let kind = entries[at + 18];
+        entries.copy_within(at + 19..at + len, at + 18);
+        entries[at + len - 1] = kind;
+        at += len;
+    }
+    m.write_bytes(into, &entries).map_err(|_| EFAULT)?;
+    Ok(got)
+}
+
 /// `get_robust_list`: where a thread's list is and how long its head, for a thread
 /// of this process (0: the one that asks). Of another process's it is not said: its
 /// addresses are of that process's memory.
@@ -915,6 +963,73 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
         268 => same(m, libc::SYS_fchmodat, 0b10),
         269 => same(m, libc::SYS_faccessat, 0b10),
         280 => same(m, libc::SYS_utimensat, 0b110),
+        // The calls of files that arm64 has only in their newer forms (R135): each
+        // is its newer kin with what the older one left unsaid.
+        // creat: open, to write, made if it is not there and emptied if it is.
+        85 => open(m, s, AT_FDCWD, a[0], 0o1101, a[1]),
+        // utime (seconds), utimes and futimesat (seconds and microseconds): the
+        // two times, or now for both where none are given.
+        132 | 235 | 261 => times(m, n, a),
+        133 => p(m, a[0]).and_then(|path| raw(libc::SYS_mknodat, [AT_FDCWD, path, a[1], a[2], 0, 0])),
+        259 => same(m, libc::SYS_mknodat, 0b10),
+        78 => getdents(m, a[0], a[1], a[2]),
+        // And those that are the same on both.
+        187 => same(m, libc::SYS_readahead, 0),
+        162 => same(m, libc::SYS_sync, 0),
+        306 => same(m, libc::SYS_syncfs, 0),
+        // Extended attributes: of a path, of a link itself, of a descriptor.
+        188 => same(m, libc::SYS_setxattr, 0b111),
+        189 => same(m, libc::SYS_lsetxattr, 0b111),
+        190 => same(m, libc::SYS_fsetxattr, 0b110),
+        191 => same(m, libc::SYS_getxattr, 0b111),
+        192 => same(m, libc::SYS_lgetxattr, 0b111),
+        193 => same(m, libc::SYS_fgetxattr, 0b110),
+        194 => same(m, libc::SYS_listxattr, 0b11),
+        195 => same(m, libc::SYS_llistxattr, 0b11),
+        196 => same(m, libc::SYS_flistxattr, 0b10),
+        197 => same(m, libc::SYS_removexattr, 0b11),
+        198 => same(m, libc::SYS_lremovexattr, 0b11),
+        199 => same(m, libc::SYS_fremovexattr, 0b10),
+        253 => raw(libc::SYS_inotify_init1, [0; 6]),
+        294 => same(m, libc::SYS_inotify_init1, 0),
+        254 => same(m, libc::SYS_inotify_add_watch, 0b10),
+        255 => same(m, libc::SYS_inotify_rm_watch, 0),
+        275 => same(m, libc::SYS_splice, 0b1010),
+        276 => same(m, libc::SYS_tee, 0),
+        278 => vector(m, libc::SYS_vmsplice, a[0], a[1], a[2], a[3]),
+        319 => same(m, libc::SYS_memfd_create, 0b1),
+        326 => same(m, libc::SYS_copy_file_range, 0b1010),
+        327 | 328 => {
+            if a[2] > 1024 {
+                return Some(Err(EINVAL));
+            }
+            let mut pieces = Vec::with_capacity(a[2] as usize);
+            for i in 0..a[2] {
+                let (at, len) = (m.read_u64(a[1] + 16 * i), m.read_u64(a[1] + 16 * i + 8));
+                let (Ok(at), Ok(len)) = (at, len) else { return Some(Err(EFAULT)) };
+                match buf(m, at, len) {
+                    Ok(host) => pieces.push(libc::iovec { iov_base: host as *mut libc::c_void, iov_len: len as usize }),
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+            raw(if n == 327 { libc::SYS_preadv2 } else { libc::SYS_pwritev2 }, [a[0], pieces.as_ptr() as u64, a[2], a[3], a[4], a[5]])
+        }
+        436 => same(m, libc::SYS_close_range, 0),
+        // openat2: how to open is three words, the first the flags, which the two
+        // kernels number differently in four places.
+        437 => {
+            if a[3] < 24 {
+                return Some(Err(EINVAL));
+            }
+            let mut how = vec![0u8; a[3].min(4096) as usize];
+            if m.read_bytes(a[2], &mut how).is_err() {
+                return Some(Err(EFAULT));
+            }
+            let flags = u64::from_le_bytes(how[..8].try_into().expect("eight"));
+            how[..8].copy_from_slice(&open_flags(flags, true).to_le_bytes());
+            p(m, a[1]).and_then(|path| raw(libc::SYS_openat2, [a[0], path, how.as_ptr() as u64, how.len() as u64, 0, 0]))
+        }
+        452 => same(m, 452, 0b10),
         285 => same(m, libc::SYS_fallocate, 0),
         292 => raw(libc::SYS_dup3, [a[0], a[1], open_flags(a[2], true), 0, 0, 0]),
         293 => buf(m, a[0], 8).and_then(|fds| raw(libc::SYS_pipe2, [fds, open_flags(a[1], true), 0, 0, 0, 0])),
@@ -1072,7 +1187,6 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
         238 => same(m, libc::SYS_set_mempolicy, 0b10),
         239 if a[4] & 2 != 0 => buf(m, a[3], 1).and_then(|at| p(m, a[0]).and_then(|mode| p(m, a[1]).and_then(|nodes| raw(libc::SYS_get_mempolicy, [mode, nodes, a[2], at, a[4], 0])))),
         239 => same(m, libc::SYS_get_mempolicy, 0b11),
-        237 if a[0] % super::PAGE != 0 => Err(EINVAL),
         237 => buf(m, a[0], a[1]).and_then(|at| p(m, a[3]).and_then(|nodes| raw(libc::SYS_mbind, [at, a[1], a[2], nodes, a[4], a[5]]))),
         // Protection keys: the processor r64m says it is has none. Without a key
         // it is `mprotect`, which is where the guest's memory is kept; a key is

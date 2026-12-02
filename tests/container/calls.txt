@@ -38,3 +38,40 @@ get_mempolicy EPERM: the default 0
 set_mempolicy to the default: EPERM, to none there is: EPERM; mbind to the default: EPERM, from inside a page: EPERM
 pkey_mprotect with no key: ok, with a key that was not given: EINVAL; a key asked for: ENOSPC
 ? 0
+$c files
+creat ok: mode 640, 16 bytes written, then 16 long; again: ok, and it is 0 long, mode 640
+utime ok: 1000 2000; utimes ok: 3000.500000000 4000.250000000; futimesat ok: 5000 6000
+utime to now ok: later than 6000 1; of nothing: ENOENT; with a million microseconds: EINVAL
+mknod of a fifo ok: a fifo 1, mode 600; again: EEXIST; mknodat of a file ok: a file 1, mode 644; under nothing: ENOENT
+getdents: .(4) ..(4) fifo(1) made(8) plain(8)
+getdents at the end, into 8 bytes: 0; of a file: ENOTDIR
+readahead ok, of a pipe: EINVAL; sync 0, syncfs ok, of nothing: EBADF
+pwritev2 at 4: 5; preadv2 at 2: 9 "23A" "BCDE9a"; where the file stands: 9 "012" "3ABCDE", and it stands at 9; with a flag there is not: EOPNOTSUPP
+copy_file_range from 4: 12, the place then 16, "ABCDE9abcdef"; into a pipe: EINVAL
+tee 7: "through" (7); splice into a file 8: "through "; out of it from 2: 4 "roug", the place then 6; vmsplice 2: "vm"; with no pipe: EINVAL
+memfd_create ok: 14 bytes, a file 1, named /memfd:name (deleted), closed at exec 1; sealed ok, the seals c, a write then: EPERM; with a flag there is not: EINVAL
+close_range to close at exec ok: 1 1 0; closed ok: -1 -1 0; the last before the first: EINVAL
+openat2 ok; beneath, by way of ..: ok; beneath, out and in again: EXDEV; no symlinks, of one: ELOOP; a size too small: EINVAL; a mode with nothing to make: EINVAL
+fchmodat2 ok: mode 604; of a symlink itself: EOPNOTSUPP; with a flag there is not: EINVAL
+? 0
+$c watch
+setxattr ok; to make what is there: EEXIST; to replace what is not: ENODATA; fsetxattr ok; of a link itself: EPERM
+getxattr through the link 5 "first"; how long the second is: 12; into too little: ERANGE; fgetxattr 12 "second value"; of the link itself: ENODATA; of none: ENODATA
+listxattr: user.one user.two
+flistxattr: user.one user.two
+llistxattr of the link:
+listxattr into too little: ERANGE
+removexattr ok, again: ENODATA; fremovexattr ok; of the link itself: EPERM; left:
+inotify_init ok, inotify_init1 ok, closed at exec 1; with a flag there is not: EINVAL
+add_watch ok, of the same again the same number 1, of nothing: ENOENT
+nothing has happened: EAGAIN
+  100 new
+  2 new
+  8 new
+  40 new
+  80 renamed
+  200 renamed
+  40000100 dir
+the two halves of the renaming are told as one 1
+rm_watch ok, and told of it: 8000; again: EINVAL
+? 0
