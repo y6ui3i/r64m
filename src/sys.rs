@@ -600,7 +600,7 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys) -> Option<Exit> {
         },
         131 => sigaltstack(m, s, a, b),
         20 => writev(m, s, a, b, d),
-        25 => mremap(m, s, a, b, d, e),
+        25 => mremap(m, s, a, b, d, e, f),
         #[cfg(target_os = "linux")]
         30 => shmat(m, s, a, b, d),
         #[cfg(target_os = "linux")]
@@ -942,11 +942,30 @@ fn mprotect(m: &mut Mem, s: &mut Sys, addr: u64, len: u64, prot: u64) -> Result<
     Ok(0)
 }
 
-/// `mremap`: a mapping made smaller where it is, or larger at a new place (if it may
-/// move) with what it held.
-fn mremap(m: &mut Mem, s: &mut Sys, old: u64, old_len: u64, new_len: u64, flags: u64) -> Result<u64, u64> {
+/// `mremap`: a mapping made smaller where it is; or larger where it is, or moved (if
+/// it may be) to a place of r64m's or one asked for, by the host's own `mremap`
+/// where the host's page is the guest's (R150), so that it is the same mapping
+/// after (a file's, a shared one); elsewhere by copying it to a new place.
+fn mremap(m: &mut Mem, s: &mut Sys, old: u64, old_len: u64, new_len: u64, flags: u64, asked: u64) -> Result<u64, u64> {
     const MAYMOVE: u64 = 1;
-    if old % PAGE != 0 || new_len == 0 || flags & !MAYMOVE != 0 {
+    const FIXED: u64 = 2;
+    const DONTUNMAP: u64 = 4;
+    if old % PAGE != 0 || new_len == 0 || flags & !7 != 0 || flags & (FIXED | DONTUNMAP) != 0 && flags & MAYMOVE == 0 {
+        return Err(EINVAL);
+    }
+    // (A length of nothing, which copies a shared mapping, is not written.)
+    if old_len == 0 {
+        return Err(EINVAL);
+    }
+    let (Some(was), Some(now)) = (old_len.checked_next_multiple_of(PAGE), new_len.checked_next_multiple_of(PAGE)) else {
+        return Err(EINVAL);
+    };
+    if flags & DONTUNMAP != 0 && was != now {
+        return Err(EINVAL);
+    }
+    // A place asked for: on a page, within what a program may have, and not over
+    // what is moved.
+    if flags & FIXED != 0 && (asked % PAGE != 0 || now > HIGHEST || asked > HIGHEST - now || asked < old + was && old < asked + now) {
         return Err(EINVAL);
     }
     // Of an address that is not mapped the answer is EFAULT whatever else is asked:
@@ -956,16 +975,22 @@ fn mremap(m: &mut Mem, s: &mut Sys, old: u64, old_len: u64, new_len: u64, flags:
     let Some(prot) = m.regions().iter().find(|r| r.start <= old && old < r.end).map(|r| r.prot & 7) else {
         return Err(EFAULT);
     };
-    let (was, now) = (old_len.next_multiple_of(PAGE), new_len.next_multiple_of(PAGE));
-    if now <= was {
+    if flags & (FIXED | DONTUNMAP) == 0 && now <= was {
         if now < was {
             m.unmap(old + now, was - now).map_err(map_errno)?;
             s.change(old + now, old + was);
         }
         return Ok(old);
     }
+    #[cfg(target_os = "linux")]
+    if m.host_page() == PAGE {
+        return mremap_by_host(m, s, old, was, now, flags, asked, prot);
+    }
     if flags & MAYMOVE == 0 {
         return Err(ENOMEM);
+    }
+    if flags & (FIXED | DONTUNMAP) != 0 {
+        return Err(EINVAL);
     }
     let proc = s.proc.clone();
     let held = proc.lock().unwrap_or_else(|e| e.into_inner());
@@ -978,6 +1003,89 @@ fn mremap(m: &mut Mem, s: &mut Sys, old: u64, old_len: u64, new_len: u64, flags:
     m.protect(to, now, prot).map_err(map_errno)?;
     m.unmap(old, was).map_err(map_errno)?;
     s.change(old, old + was);
+    s.change(to, to + now);
+    Ok(to)
+}
+
+/// `mremap` by the host's own (R150): the guest's mapping is the host's, at the base
+/// and the guest's address. Larger where it is if nothing of the guest's is after
+/// it (the host's reservation there let go first, which the host's mapping then
+/// grows over); else, if it may move, moved by the host to a place of r64m's or
+/// the one asked for, and where it was reserved again (or left, with
+/// MREMAP_DONTUNMAP, as the host leaves it). The host's errors are the guest's.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn mremap_by_host(m: &mut Mem, s: &mut Sys, old: u64, was: u64, now: u64, flags: u64, asked: u64, prot: u8) -> Result<u64, u64> {
+    const MAYMOVE: u64 = 1;
+    const FIXED: u64 = 2;
+    const DONTUNMAP: u64 = 4;
+    let host_errno = |e: MapError| match e {
+        MapError::Host(e) => e.raw_os_error().map_or(ENOMEM, |n| n as u64),
+        e => map_errno(e),
+    };
+    let from = m.base() as usize + old as usize;
+    // Reserved again at once, in the same act as what left it empty: between the
+    // two, nothing of r64m's may be put there by the host (R150's first run: r64m's
+    // own list, made longer right after, was put by the host where the mapping had
+    // been, and then reserved over).
+    let reserve = |at: usize, len: u64| unsafe {
+        libc::mmap(at as *mut libc::c_void, len as usize, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE | libc::MAP_FIXED, -1, 0);
+    };
+    let proc = s.proc.clone();
+    let held = proc.lock().unwrap_or_else(|e| e.into_inner());
+    if flags & (FIXED | DONTUNMAP) == 0 {
+        m.sync();
+        let room = old + now <= HIGHEST && !m.mapped_in(old + was, old + now);
+        if room {
+            let grown = m.adopt(old + was, now - was, prot, |after| {
+                if unsafe { libc::munmap(after as *mut libc::c_void, (now - was) as usize) } != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let got = unsafe { libc::mremap(from as *mut libc::c_void, was as usize, now as usize, 0) };
+                if got == libc::MAP_FAILED {
+                    let e = std::io::Error::last_os_error();
+                    reserve(after as usize, now - was);
+                    return Err(e);
+                }
+                Ok(())
+            });
+            match grown.map_err(host_errno) {
+                Ok(()) => {
+                    drop(held);
+                    s.change(old, old + now);
+                    return Ok(old);
+                }
+                // No room in the host's mapping where it is: moved, if it may be.
+                Err(ENOMEM) if flags & MAYMOVE != 0 => {}
+                Err(e) => return Err(e),
+            }
+        } else if flags & MAYMOVE == 0 {
+            return Err(ENOMEM);
+        }
+    }
+    let to = if flags & FIXED != 0 { asked } else { place(m, &held, now)? };
+    let how = libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED | if flags & DONTUNMAP != 0 { 4 } else { 0 };
+    m.adopt(to, now, prot, |host| {
+        let got = unsafe { libc::mremap(from as *mut libc::c_void, was as usize, now as usize, how, host as *mut libc::c_void) };
+        if got == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        if flags & DONTUNMAP == 0 {
+            reserve(from, was);
+        }
+        Ok(())
+    })
+    .map_err(host_errno)?;
+    // Where it was: reserved again, as nothing of the guest's; or, kept, its
+    // translations forgotten all the same (its pages are new).
+    if flags & DONTUNMAP == 0 {
+        m.unmap(old, was).map_err(map_errno)?;
+    }
+    s.change(old, old + was);
+    // The host's protection where it is now, as the guest's (a page of translated
+    // code was kept from writes where it was).
+    m.protect(to, now, prot).map_err(map_errno)?;
+    drop(held);
     s.change(to, to + now);
     Ok(to)
 }
@@ -1457,12 +1565,14 @@ ffffff7000-fffffff000 rw-p 00000000 00:00 0                              [stack]
         // Smaller: where it is, the rest gone.
         assert_eq!(ask(&mut c, &mut m, &mut s, 25, &[at, 3 * 4096, 2 * 4096, 0]), at);
         assert!(m.read_u64(at + 2 * 4096).is_err());
-        // Larger, not allowed to move: refused. Allowed: somewhere else, with what it
-        // held, and the old place gone.
-        assert_eq!(ask(&mut c, &mut m, &mut s, 25, &[at, 2 * 4096, 5 * 4096, 0]), ENOMEM.wrapping_neg());
         // Of what is not mapped: EFAULT, whether or not it may move.
         assert_eq!(ask(&mut c, &mut m, &mut s, 25, &[at + 2 * 4096, 4096, 2 * 4096, 0]), EFAULT.wrapping_neg());
         assert_eq!(ask(&mut c, &mut m, &mut s, 25, &[at + 2 * 4096, 4096, 2 * 4096, 1]), EFAULT.wrapping_neg());
+        // Larger, with something just after it and not allowed to move: refused
+        // (with room it grows where it is, by the host's own on Linux: R150).
+        // Allowed: somewhere else, with what it held, and the old place gone.
+        assert_eq!(ask(&mut c, &mut m, &mut s, 9, &[at + 2 * 4096, 4096, 1, 0x32, u64::MAX, 0]), at + 2 * 4096);
+        assert_eq!(ask(&mut c, &mut m, &mut s, 25, &[at, 2 * 4096, 5 * 4096, 0]), ENOMEM.wrapping_neg());
         let to = ask(&mut c, &mut m, &mut s, 25, &[at, 2 * 4096, 5 * 4096, 1]);
         assert!(to != at && to % 4096 == 0);
         assert_eq!((m.read_u64(to), m.read_u64(to + 4096), m.read_u64(to + 4 * 4096)), (Ok(0x1111), Ok(0x2222), Ok(0)));

@@ -531,6 +531,7 @@ fn fork(c: &mut Cpu, m: &mut Mem, s: &mut Sys, flags: u64, stack: u64, parent_ti
             s.proc().robust.clear();
             // Nor is it traced, or a tracer of its parent's tracees (R140).
             super::trace::forked();
+            m.after_fork();
             Ok(0)
         }
         pid => {
@@ -1517,6 +1518,13 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
         // (4), which is a promise that the pages read as nothing afterwards:
         // allocators count on it. The pages are the host's (ADR 0008).
         28 if a[2] == 4 => buf(m, a[0], a[1]).and_then(|at| raw(libc::SYS_madvise, [at, a[1], 4, 0, 0, 0])),
+        // What fork does with the pages (R152): the host's, as the pages are; a page
+        // not to be given to a child is noted, that the child's list says so.
+        28 if matches!(a[2], 10 | 11 | 18 | 19) => buf(m, a[0], a[1]).and_then(|at| raw(libc::SYS_madvise, [at, a[1], a[2], 0, 0, 0])).inspect(|_| {
+            if a[2] == 10 {
+                crate::mem::note_dont_fork();
+            }
+        }),
         28 => Ok(0),
         // System V shared memory: made and asked about here (the structure is the
         // same on both); attached and detached where the guest's memory is kept.

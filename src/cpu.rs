@@ -706,7 +706,7 @@ impl Run<'_> {
             return Err(Stop::Undefined);
         }
         if i >= self.have {
-            return Err(Stop::Fault(Fault { addr: self.ip, access: Access::Fetch }));
+            return Err(Stop::Fault(Fault::at(self.ip, Access::Fetch)));
         }
         self.ip += 1;
         // Inside the `have` bytes that `code_at` found.
@@ -2002,7 +2002,7 @@ mod tests {
                     break stop;
                 }
             };
-            assert_eq!(stop, Stop::Fault(Fault { addr: DATA + 4096, access: Access::Write }));
+            assert_eq!(stop, Stop::Fault(Fault::at(DATA + 4096, Access::Write)));
             assert_eq!((c.reg[RDI], c.reg[RCX], c.rip, c.steps), (DATA + 4096, 2, CODE, 3));
             assert_eq!(m.read_u64(DATA + 4096 - 8), Ok(0x55));
         }

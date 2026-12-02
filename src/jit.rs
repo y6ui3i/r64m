@@ -379,7 +379,7 @@ unsafe fn told(start: *mut u8, len: usize) {
 
 /// Puts the handler in place for the faults a load or a store can end in. Once for
 /// the process.
-fn handle_faults() -> io::Result<()> {
+pub fn handle_faults() -> io::Result<()> {
     static DONE: std::sync::OnceLock<Result<(), i32>> = std::sync::OnceLock::new();
     let done = DONE.get_or_init(|| {
         find_window();
@@ -433,6 +433,7 @@ extern "C" fn on_fault(signal: libc::c_int, info: *mut libc::siginfo_t, context:
     // A store of r64m's own into the guest's memory that the host refused: one of
     // the two routines made to be refused (src/mem.rs), which then answers so.
     if let Some(on) = crate::mem::refused_store(at) {
+        crate::mem::note_refused(signal, if info.is_null() { 0 } else { unsafe { (*info).si_addr() as usize } });
         *pc = on as u64;
         return;
     }

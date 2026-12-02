@@ -539,8 +539,8 @@ mod tests {
         let mut code = [0u8; 2];
         m.fetch(l.entry, &mut code).unwrap();
         assert_eq!(code, [0x0f, 0x05]);
-        assert_eq!(m.write_u8(l.entry, 0), Err(Fault { addr: l.entry, access: Access::Write }));
-        assert_eq!(m.fetch(0x40_3ff8, &mut code), Err(Fault { addr: 0x40_3ff8, access: Access::Fetch }));
+        assert_eq!(m.write_u8(l.entry, 0), Err(Fault::at(l.entry, Access::Write)));
+        assert_eq!(m.fetch(0x40_3ff8, &mut code), Err(Fault::at(0x40_3ff8, Access::Fetch)));
         // A segment that begins off a page: its bytes at its address, zero before them
         // and zero after them to the end of what it has in memory, and to the page's end.
         assert_eq!(m.read_u64(0x40_3ff0), Ok(0));

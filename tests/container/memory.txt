@@ -93,7 +93,6 @@ brk below where it began: stays
 brk up over a mapping: stays
 ? 0
 $c mremap
-! waits all: mremap copies to a new place where the host could move the mapping itself: it does not grow in place, takes no place asked for, and a shared or a file's mapping is not that after (R142)
 larger where it is, with room: ok, in place, kept, the new end rw
 smaller where it is: ok, in place, the page after it -
 larger where it is, without room: ENOMEM
@@ -109,7 +108,6 @@ a private mapping of a file made larger: ok, moved
   it reads f f, and 0 after the file's end, and the page added is signal 7
 ? 0
 $c file_end
-! waits all: a page wholly beyond a file's end is the host's SIGBUS in r64m's own reading, and ends r64m (R142)
 private, the last byte of the file: read 97
 private, the byte after it: read 0
 private, the last byte of its page: read 0
@@ -160,7 +158,6 @@ MADV_DONTNEED: private 0, shared 11
 a private mapping of a file, written: mine; after MADV_DONTNEED: file
 ? 0
 $c fork_advice
-! waits all: madvise is not taken but for MADV_DONTNEED; the host's fork does not know of MADV_DONTFORK and MADV_WIPEONFORK (R142)
 MADV_DONTFORK: 0; MADV_WIPEONFORK: 0
 a page not given to the child, read there: the child was killed by signal 11
 a page wiped in the child, read there: the child ended with 0
