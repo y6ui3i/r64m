@@ -463,3 +463,44 @@ IP_ADD_MEMBERSHIP: 0
 IP_DROP_MEMBERSHIP: 0
 TCP_NODELAY of datagrams: errno 92
 ? 0
+$c signal_delivery
+kill: signal 10, SI_USER 1, from this process 1
+sigqueue: SI_QUEUE 1, the value 42
+tgkill: SI_TKILL 1
+raise: SI_TKILL 1
+a child ends: CLD_EXITED 1, from the child 1
+stopped: CLD_STOPPED 1
+going on: CLD_CONTINUED 1
+killed: CLD_KILLED 1
+stopped, SA_NOCLDSTOP: told 0
+read with SA_RESTART: 1
+read without: -1, EINTR 1
+SA_RESETHAND: caught 1, then the default 1
+SA_NODEFER: entered 3 times, nested 3 deep
+without: entered 3 times, 1 deep
+in the handler, blocked: the handler's own 1, sa_mask's 1
+blocked and sent twice: pending 1
+sigwaitinfo: 10, SI_USER 1
+again, for 20 ms: -1, EAGAIN 1 (the two were one)
+signalfd: 128 bytes, signal 10, SI_QUEUE 1, the value 42
+sigsuspend: caught 1, blocked after 1
+let in: RT1 RT1 RT1 RT0 RT0 RT0 USR2 USR1 HUP
+a pipe with no reader: -1, EPIPE 1, SIGPIPE 1
+  after exec, SigBlk HUP 0 USR1 1 USR2 0
+  after exec, SigIgn HUP 0 USR1 0 USR2 1
+  after exec, SigCgt HUP 0 USR1 0 USR2 0
+  after exec, SIGHUP's handler is the default 1
+abort with a handler that returns: killed by 6
+? 0
+$c signal_context
+a division by zero: signal 8, FPE_INTDIV 1, at the instruction 1 1
+the least by -1: signal 8, FPE_INTDIV 1, at the instruction 1
+UD2: signal 4, ILL_ILLOPN 1, at the instruction 1
+INT3: signal 5, SI_KERNEL 1, RIP after it 1
+HLT: signal 11, SI_KERNEL 1, at the instruction 1, the address said 0
+RAX after the handler gave it: 12345
+the carry kept across the handler: 1
+on its own stack: 1, SS_ONSTACK there 1, after 0
+SS_DISABLE: 1
+the floating point after a handler: the same, the x87 control word 0x37f
+? 0

@@ -605,7 +605,7 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys) -> Option<Exit> {
             Ok(()) => return None,
             Err(e) => Err(e),
         },
-        131 => sigaltstack(m, s, a, b),
+        131 => sigaltstack(m, s, a, b, c.reg[crate::cpu::RSP]),
         20 => writev(m, s, a, b, d),
         25 => mremap(m, s, a, b, d, e, f),
         #[cfg(target_os = "linux")]
@@ -1386,8 +1386,15 @@ fn sigaction(m: &mut Mem, s: &mut Sys, signal: u64, new: u64, old: u64, size: u6
 
 /// `sigaltstack`: the stack for handlers that ask for another, kept and given back.
 /// The structure: where it begins, its state (2: there is none), its size.
-fn sigaltstack(m: &mut Mem, s: &mut Sys, new: u64, old: u64) -> Result<u64, u64> {
+fn sigaltstack(m: &mut Mem, s: &mut Sys, new: u64, old: u64, rsp: u64) -> Result<u64, u64> {
+    const SS_ONSTACK: u32 = 1;
     let (was_sp, was_size) = s.alt_stack;
+    // On it now (a handler that runs there): it may not be changed, and is said so
+    // (R154).
+    let on = was_size != 0 && rsp.wrapping_sub(was_sp) < was_size;
+    if new != 0 && on {
+        return Err(1);
+    }
     if new != 0 {
         let sp = m.read_u64(new).map_err(|_| EFAULT)?;
         let state = m.read_u32(new + 8).map_err(|_| EFAULT)?;
@@ -1396,7 +1403,7 @@ fn sigaltstack(m: &mut Mem, s: &mut Sys, new: u64, old: u64) -> Result<u64, u64>
     }
     if old != 0 {
         m.write_u64(old, was_sp).map_err(|_| EFAULT)?;
-        m.write_u32(old + 8, if was_size == 0 { 2 } else { 0 }).map_err(|_| EFAULT)?;
+        m.write_u32(old + 8, if was_size == 0 { 2 } else if on { SS_ONSTACK } else { 0 }).map_err(|_| EFAULT)?;
         m.write_u64(old + 16, was_size).map_err(|_| EFAULT)?;
     }
     Ok(0)
@@ -1437,9 +1444,13 @@ fn sigprocmask(m: &mut Mem, s: &mut Sys, how: u64, new: u64, old: u64, size: u64
 /// Blocks on the host what the guest has blocked, without SIGBUS (7) and SIGSEGV
 /// (11): a fault in generated code must arrive (ADR 0014, point 7). A signal's bit is
 /// its number less one, on both.
+///
+/// And the real-time signals r64m has noted and not yet taken, which its handler
+/// kept blocked (R154): the host's kernel keeps the next of each in its queue until
+/// the one noted is taken.
 #[cfg(target_os = "linux")]
 fn block_on_host(blocked: u64) {
-    signal::host_mask(libc::SIG_SETMASK, blocked & !(1 << 6 | 1 << 10));
+    signal::host_mask(libc::SIG_SETMASK, (blocked | signal::noted() & !0u64 << 31) & !(1 << 6 | 1 << 10));
 }
 
 #[cfg(not(target_os = "linux"))]
