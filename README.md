@@ -229,8 +229,9 @@ It needs a trace from the real CPU, and so the oracle in Rust (ADR 0012).
 ## Rules of this repository
 
 Everything kept here is written in English: source comments, documentation, the ledger,
-commit messages, branch names, pull requests. An experiment gets a card in
-`docs/experiments.md` before it runs, and its result in the same place, kept or not.
+commit messages, branch names, pull requests. An experiment gets a card in the ledger
+(`docs/experiments/`, fifty cards to a file, with `docs/experiments.md` as their index)
+before it runs, and its result in the same place, kept or not.
 
 ## Building and testing
 

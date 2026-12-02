@@ -13,9 +13,11 @@ The real CPU is the oracle for behaviour (expected output taken on an x86 host u
 or by ptrace, never from another emulator's own emulation). g64m is the oracle for what
 r64m is to do and how fast.
 
-An experiment gets a card in `docs/experiments.md` before it runs (hypothesis, what
-changed, the next move for each result, the cut-off) and its result in the same place,
-whether it worked or not.
+An experiment gets a card in the ledger before it runs (hypothesis, what changed, the
+next move for each result, the cut-off) and its result in the same place, whether it
+worked or not. The ledger is `docs/experiments/`, fifty cards to a file by number: a new
+card goes at the end of the last file, with a line for it in the index,
+`docs/experiments.md`.
 
 ## `main` changes by pull request, merged by the owner
 
