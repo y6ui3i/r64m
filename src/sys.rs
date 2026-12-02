@@ -1565,12 +1565,14 @@ ffffff7000-fffffff000 rw-p 00000000 00:00 0                              [stack]
         // Smaller: where it is, the rest gone.
         assert_eq!(ask(&mut c, &mut m, &mut s, 25, &[at, 3 * 4096, 2 * 4096, 0]), at);
         assert!(m.read_u64(at + 2 * 4096).is_err());
-        // Larger, not allowed to move: refused. Allowed: somewhere else, with what it
-        // held, and the old place gone.
-        assert_eq!(ask(&mut c, &mut m, &mut s, 25, &[at, 2 * 4096, 5 * 4096, 0]), ENOMEM.wrapping_neg());
         // Of what is not mapped: EFAULT, whether or not it may move.
         assert_eq!(ask(&mut c, &mut m, &mut s, 25, &[at + 2 * 4096, 4096, 2 * 4096, 0]), EFAULT.wrapping_neg());
         assert_eq!(ask(&mut c, &mut m, &mut s, 25, &[at + 2 * 4096, 4096, 2 * 4096, 1]), EFAULT.wrapping_neg());
+        // Larger, with something just after it and not allowed to move: refused
+        // (with room it grows where it is, by the host's own on Linux: R150).
+        // Allowed: somewhere else, with what it held, and the old place gone.
+        assert_eq!(ask(&mut c, &mut m, &mut s, 9, &[at + 2 * 4096, 4096, 1, 0x32, u64::MAX, 0]), at + 2 * 4096);
+        assert_eq!(ask(&mut c, &mut m, &mut s, 25, &[at, 2 * 4096, 5 * 4096, 0]), ENOMEM.wrapping_neg());
         let to = ask(&mut c, &mut m, &mut s, 25, &[at, 2 * 4096, 5 * 4096, 1]);
         assert!(to != at && to % 4096 == 0);
         assert_eq!((m.read_u64(to), m.read_u64(to + 4096), m.read_u64(to + 4 * 4096)), (Ok(0x1111), Ok(0x2222), Ok(0)));
