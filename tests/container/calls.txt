@@ -610,7 +610,7 @@ RLIMIT_FSIZE of 4096, a write of 8192: 4096, SIGXFSZ 0
   another write: EFBIG, SIGXFSZ 1
   and with SIGXFSZ's default: killed by 25
 RLIMIT_NOFILE of 16: the last descriptor 15, then EMFILE
-RLIMIT_STACK: 8 MB
+RLIMIT_STACK read: 0, soft no more than hard 1
 prlimit of its own RLIMIT_NOFILE: 0
   soft no more than hard: 1
 setrlimit with soft above hard: errno 22

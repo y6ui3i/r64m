@@ -116,9 +116,10 @@ int main(void) {
     waitpid(child, &status, 0);
 
     /* RLIMIT_STACK, prlimit, and what is refused. */
+    /* (Its value is whoever started the process's: GitHub's runner's is not 8 MB.) */
     struct rlimit st;
-    getrlimit(RLIMIT_STACK, &st);
-    printf("RLIMIT_STACK: %s\n", st.rlim_cur == 8 * MB ? "8 MB" : "another");
+    printf("RLIMIT_STACK read: %d", getrlimit(RLIMIT_STACK, &st));
+    printf(", soft no more than hard %d\n", st.rlim_cur <= st.rlim_max);
     struct rlimit old, nw = { 1000, 2000 };
     say("prlimit of its own RLIMIT_NOFILE", prlimit(0, RLIMIT_NOFILE, 0, &old));
     printf("  soft no more than hard: %d\n", old.rlim_cur <= old.rlim_max);
