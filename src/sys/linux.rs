@@ -237,6 +237,8 @@ enum Own {
     Status,
     /// Its arguments, from its own memory (R155).
     Cmdline,
+    /// How much memory it has, the first number the guest's (R159).
+    Statm,
     /// Its memory, at the guest's addresses (R155): the host's file, whose places
     /// r64m moves by the base.
     Mem,
@@ -271,6 +273,7 @@ fn own_file(path: &[u8]) -> Option<Own> {
         "auxv" => Some(Own::Auxv),
         "status" => Some(Own::Status),
         "cmdline" => Some(Own::Cmdline),
+        "statm" => Some(Own::Statm),
         "mem" => Some(Own::Mem),
         _ => None,
     }
@@ -306,6 +309,12 @@ fn open(m: &mut Mem, s: &Sys, dir: u64, path: u64, flags: u64, mode: u64) -> Res
             m.read_bytes(from, &mut bytes).map(|()| bytes).unwrap_or_default()
         }
         Own::CpuInfo => cpuinfo().into_bytes(),
+        Own::Statm => {
+            let host = std::fs::read_to_string("/proc/self/statm").map_err(|e| e.raw_os_error().map_or(EFAULT, |n| n as u64))?;
+            let (all, _) = super::guest_vm(m, 0, 0);
+            let rest = host.split_once(' ').map_or("", |(_, rest)| rest);
+            format!("{} {rest}", all / super::PAGE).into_bytes()
+        }
         Own::Arch => b"x86_64\n".to_vec(),
         Own::Mem => unreachable!("opened above"),
         Own::Status => {
@@ -313,11 +322,15 @@ fn open(m: &mut Mem, s: &Sys, dir: u64, path: u64, flags: u64, mode: u64) -> Res
             let actions = s.proc().actions;
             let set = |f: &dyn Fn(u64) -> bool| (1..=64u64).filter(|&n| f(actions[n as usize][0])).fold(0u64, |all, n| all | 1 << (n - 1));
             let (ignored, caught) = (set(&|h| h == 1), set(&|h| h > 1));
+            let vm = super::guest_vm(m, 0, 0);
             host.lines()
                 .map(|line| match line.split_once(':').map(|(k, _)| k) {
                     Some("SigBlk") => format!("SigBlk:\t{:016x}", s.blocked),
                     Some("SigIgn") => format!("SigIgn:\t{ignored:016x}"),
                     Some("SigCgt") => format!("SigCgt:\t{caught:016x}"),
+                    // How much memory: the guest's (R159).
+                    Some("VmSize") => format!("VmSize:\t{:>8} kB", vm.0 / 1024),
+                    Some("VmData") => format!("VmData:\t{:>8} kB", vm.1 / 1024),
                     _ => line.to_string(),
                 })
                 .fold(String::new(), |all, line| all + &line + "\n")
@@ -329,6 +342,7 @@ fn open(m: &mut Mem, s: &Sys, dir: u64, path: u64, flags: u64, mode: u64) -> Res
         Own::Auxv => c"auxv",
         Own::Status => c"status",
         Own::Cmdline => c"cmdline",
+        Own::Statm => c"statm",
         Own::CpuInfo => c"cpuinfo",
         Own::Arch | Own::Mem => c"arch",
     };
@@ -394,6 +408,30 @@ fn cpuinfo() -> String {
         );
     }
     text
+}
+
+/// `getrlimit`, `setrlimit` and `prlimit64` of RLIMIT_DATA (2) or RLIMIT_AS (9)
+/// (R159): the new limits from `new` if it is given, the old to `old` if it is.
+/// A soft limit above the hard is EINVAL; a hard limit raised, EPERM (r64m does
+/// not ask whether the process may: a container's root may not).
+fn guest_limit(m: &mut Mem, s: &mut Sys, resource: u64, new: u64, old: u64) -> Result<u64, u64> {
+    let i = if resource == 2 { 0 } else { 1 };
+    let was = s.proc().limits[i];
+    if new != 0 {
+        let (cur, max) = (m.read_u64(new).map_err(|_| EFAULT)?, m.read_u64(new + 8).map_err(|_| EFAULT)?);
+        if cur > max {
+            return Err(EINVAL);
+        }
+        if max > was.1 {
+            return Err(1);
+        }
+        s.proc().limits[i] = (cur, max);
+    }
+    if old != 0 {
+        m.write_u64(old, was.0).map_err(|_| EFAULT)?;
+        m.write_u64(old + 8, was.1).map_err(|_| EFAULT)?;
+    }
+    Ok(0)
 }
 
 /// /proc/self/mem opened by the guest (R155): `read`, `write`, `pread64`,
@@ -1219,6 +1257,8 @@ fn execve_of(m: &Mem, s: &Sys, name: Vec<u8>, argv: u64, envp: u64) -> Result<u6
     if super::trace::traced() {
         args.push(c"--traced".to_owned());
     }
+    // RLIMIT_DATA and RLIMIT_AS, which are r64m's to keep (R159), likewise.
+    args.push(CString::new(format!("--limits={}", s.limits_text())).map_err(|_| EINVAL)?);
     // The guest's filters of calls go on into the program it starts (R139).
     if s.seccomp.on() {
         args.push(CString::new(format!("--seccomp={}", s.seccomp.to_text())).map_err(|_| EINVAL)?);
@@ -1617,6 +1657,9 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
         // (A JVM that is refused this goes to the old fixed page of calls for it,
         // which no process of r64m's has: R047.)
         309 => same(m, libc::SYS_getcpu, 0b11),
+        // RLIMIT_DATA and RLIMIT_AS are r64m's to keep for the guest (R159).
+        97 | 160 if matches!(a[0], 2 | 9) => guest_limit(m, s, a[0], if n == 160 { a[1] } else { 0 }, if n == 97 { a[1] } else { 0 }),
+        302 if matches!(a[1], 2 | 9) && (a[0] == 0 || a[0] == unsafe { libc::getpid() } as u64) => guest_limit(m, s, a[1], a[2], a[3]),
         97 => p(m, a[1]).and_then(|to| raw(libc::SYS_prlimit64, [0, a[0], 0, to, 0, 0])),
         98 => same(m, libc::SYS_getrusage, 0b10),
         99 => same(m, libc::SYS_sysinfo, 1),

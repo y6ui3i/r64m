@@ -281,10 +281,14 @@ fn main() {
     // The filters of calls a program had when it started this one (R139): not the
     // options' to carry on, but what the program has then.
     let seccomp = args.iter().take_while(|a| a.starts_with("--")).position(|a| a.starts_with("--seccomp=")).map(|i| args.remove(i)["--seccomp=".len()..].to_string());
+    // RLIMIT_DATA and RLIMIT_AS as the program that started this one had them
+    // (R159): not the options' to carry on.
+    let limits = args.iter().take_while(|a| a.starts_with("--")).position(|a| a.starts_with("--limits=")).map(|i| args.remove(i)["--limits=".len()..].to_string());
     // Started by a traced `execve` (R140): not the options' to carry on.
     let traced = args.iter().take_while(|a| a.starts_with("--")).position(|a| a == "--traced").map(|i| args.remove(i)).is_some();
     own_options.retain(|o| o != "--traced");
     own_options.retain(|o| !o.starts_with("--seccomp="));
+    own_options.retain(|o| !o.starts_with("--limits="));
     let cache = cache.or_else(|| {
         let dir = std::env::var("R64M_CACHE").ok().filter(|d| !d.is_empty())?;
         own_options.insert(0, format!("--cache={dir}"));
@@ -472,6 +476,11 @@ fn main() {
     system.set_auxv(elf::aux_vector(&mem, rsp));
     system.options = own_options;
     system.args_at = args_at;
+    if let Some(text) = &limits {
+        if !system.set_limits(text) {
+            fail(format_args!("--limits=: not four numbers"));
+        }
+    }
     if let Some(text) = &seccomp {
         system.seccomp = sys::seccomp::Seccomp::from_text(text).unwrap_or_else(|| fail(format_args!("--seccomp=: not a list of filters")));
     }

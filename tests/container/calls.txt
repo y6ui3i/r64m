@@ -594,3 +594,25 @@ connect to it: 0
 recvmsg of UDP: 3
   udp, from the sender 1, IP_PKTINFO 1, to 127.0.0.1, on device 1
 ? 0
+$c limits
+RLIMIT_AS set: 0
+  mmap of 16 MB: mapped
+  mmap of 256 MB: ENOMEM
+  mmap of 256 MB, PROT_NONE: ENOMEM
+  malloc of 512 MB: refused
+RLIMIT_DATA set: 0
+  brk up 4 MB: moved
+  brk up 64 MB: stays
+  mmap of 64 MB, private and writable: ENOMEM
+  mmap of 64 MB, read only: mapped
+  mmap of 64 MB, shared: mapped
+RLIMIT_FSIZE of 4096, a write of 8192: 4096, SIGXFSZ 0
+  another write: EFBIG, SIGXFSZ 1
+  and with SIGXFSZ's default: killed by 25
+RLIMIT_NOFILE of 16: the last descriptor 15, then EMFILE
+RLIMIT_STACK: 8 MB
+prlimit of its own RLIMIT_NOFILE: 0
+  soft no more than hard: 1
+setrlimit with soft above hard: errno 22
+setrlimit of a limit that is none: errno 22
+? 0

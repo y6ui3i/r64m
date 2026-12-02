@@ -100,6 +100,9 @@ pub struct Proc {
     /// are the guest's addresses, the base added.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     mem_fds: BTreeSet<i32>,
+    /// RLIMIT_DATA's and RLIMIT_AS's soft and hard limits (R159): r64m's to keep
+    /// for the guest, as on the host they would hold r64m's own memory.
+    pub(crate) limits: [(u64, u64); 2],
     /// PR_SET_TSC's mode (R153): 1, RDTSC allowed; 2, said to fault.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     tsc: u32,
@@ -157,7 +160,7 @@ impl Sys {
     pub fn new(out: Output, brk: u64) -> Sys {
         // A gap under the interpreter, as much as a stack: nothing of the two meets.
         let mmap_top = INTERP_AT - (256 << 20);
-        let proc = Proc { brk, brk_start: brk, mmap_top, actions: [[0; 4]; 65], named: BTreeSet::new(), segments: Default::default(), robust: Default::default(), rings: Default::default(), seccomp_given: None, auxv: Vec::new(), names: Default::default(), mem_fds: BTreeSet::new(), tsc: 1 };
+        let proc = Proc { brk, brk_start: brk, mmap_top, actions: [[0; 4]; 65], named: BTreeSet::new(), segments: Default::default(), robust: Default::default(), rings: Default::default(), seccomp_given: None, auxv: Vec::new(), names: Default::default(), mem_fds: BTreeSet::new(), limits: [host_limit(libc::RLIMIT_DATA as i32), host_limit(libc::RLIMIT_AS as i32)], tsc: 1 };
         #[allow(unused_mut)]
         let mut s = Sys {
             out,
@@ -200,6 +203,24 @@ impl Sys {
             seccomp_seen: self.seccomp_seen,
             changed: None,
         }
+    }
+
+    /// RLIMIT_DATA's and RLIMIT_AS's limits as the program that started this one
+    /// had them (R159), carried by `--limits=`.
+    pub fn set_limits(&self, text: &str) -> bool {
+        let n: Vec<u64> = text.split(',').filter_map(|v| v.parse().ok()).collect();
+        if n.len() != 4 {
+            return false;
+        }
+        self.proc().limits = [(n[0], n[1]), (n[2], n[3])];
+        true
+    }
+
+    /// The same, said for `--limits=`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn limits_text(&self) -> String {
+        let [(a, b), (c, d)] = self.proc().limits;
+        format!("{a},{b},{c},{d}")
     }
 
     /// The auxiliary vector the program was started with (see [`Proc::auxv`]).
@@ -690,6 +711,43 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys) -> Option<Exit> {
 
 // ---- memory -----------------------------------------------------------------------------------
 
+/// A limit of the host's, soft and hard: where r64m's own start from (R159).
+fn host_limit(resource: i32) -> (u64, u64) {
+    let mut l = libc::rlimit { rlim_cur: u64::MAX as _, rlim_max: u64::MAX as _ };
+    unsafe { libc::getrlimit(resource as _, &mut l) };
+    (l.rlim_cur as u64, l.rlim_max as u64)
+}
+
+/// What the guest has mapped, and of it its data (writable, but the first
+/// thread's stack: as the kernel counts against RLIMIT_DATA, but that a writable
+/// shared mapping is counted too, r64m's list not saying which are shared), less
+/// what of each lies in `[from, to)` (which is to be mapped over).
+pub(crate) fn guest_vm(m: &mut Mem, from: u64, to: u64) -> (u64, u64) {
+    m.sync();
+    let stack_top = m.size() - PAGE;
+    let stack = (stack_top - crate::elf::STACK_SIZE, stack_top);
+    let (mut all, mut data) = (0, 0);
+    for r in m.regions() {
+        let len = (r.end - r.start) - (r.end.min(to).saturating_sub(r.start.max(from)));
+        all += len;
+        if r.prot & crate::mem::W != 0 && !(r.start >= stack.0 && r.end <= stack.1) {
+            data += len;
+        }
+    }
+    (all, data)
+}
+
+/// Whether `size` bytes more at `[at, at + size)`, writable or not, are within
+/// RLIMIT_AS and RLIMIT_DATA (R159).
+fn within_limits(m: &mut Mem, p: &Proc, at: u64, size: u64, data: bool) -> bool {
+    let [(data_limit, _), (as_limit, _)] = p.limits;
+    if data_limit == u64::MAX && as_limit == u64::MAX {
+        return true;
+    }
+    let (all, data_now) = guest_vm(m, at, at.saturating_add(size));
+    all.saturating_add(size) <= as_limit && (!data || data_now.saturating_add(size) <= data_limit)
+}
+
 /// Sets the end of the program's own memory, if it can be set there, and says where
 /// it is now.
 fn brk(m: &mut Mem, s: &mut Sys, to: u64) -> u64 {
@@ -703,6 +761,10 @@ fn brk(m: &mut Mem, s: &mut Sys, to: u64) -> u64 {
         // Not into what is mapped: the break stays, as Linux leaves it (R095).
         m.sync();
         if m.mapped_in(old, new) {
+            return p.brk;
+        }
+        // Nor past RLIMIT_AS or RLIMIT_DATA (R159).
+        if !within_limits(m, &p, old, new - old, true) {
             return p.brk;
         }
         m.map(old, new - old, crate::mem::R | crate::mem::W)
@@ -912,6 +974,10 @@ fn mmap(m: &mut Mem, s: &mut Sys, addr: u64, len: u64, prot: u64, flags: u64, fd
     } else {
         place(m, &held, size)?
     };
+    // Within RLIMIT_AS, and RLIMIT_DATA if it is private and writable (R159).
+    if !within_limits(m, &held, at, size, flags & MAP_SHARED == 0 && prot & crate::mem::W != 0) {
+        return Err(ENOMEM);
+    }
     if shared {
         m.map_shared(at, size, prot, file.then_some((fd as i32, offset))).map_err(map_errno)?;
         s.change(at, at + size);
@@ -1101,6 +1167,10 @@ fn mremap_by_host(m: &mut Mem, s: &mut Sys, old: u64, was: u64, now: u64, flags:
     };
     let proc = s.proc.clone();
     let held = proc.lock().unwrap_or_else(|e| e.into_inner());
+    // More than it was: within RLIMIT_AS, and RLIMIT_DATA if writable (R159).
+    if now > was && !within_limits(m, &held, old + was, now - was, prot & crate::mem::W != 0) {
+        return Err(ENOMEM);
+    }
     if flags & (FIXED | DONTUNMAP) == 0 {
         m.sync();
         let room = old + now <= HIGHEST && !m.mapped_in(old + was, old + now);
