@@ -55,7 +55,9 @@ pub enum Output {
 }
 
 /// What r64m keeps of the process for its system calls, the same for every thread
-/// of it: held by one thread at a time, and never across a call that waits.
+/// of it: held by one thread at a time, and never across a call that waits. A
+/// child that shares the memory has a copy of its own (R161).
+#[derive(Clone)]
 pub struct Proc {
     /// Where the program's own memory after its segments ends (`brk`), and where it
     /// began.
@@ -153,6 +155,11 @@ pub struct Sys {
     /// The guest's pages whose mapping or protection a call has just changed: blocks
     /// made from them are to be forgotten before the program goes on (ADR 0016).
     pub changed: Option<(u64, u64)>,
+    /// The thread is the only one of a process of the host's that shares the
+    /// memory with r64m (a child of CLONE_VM, R161): it ends that process itself,
+    /// past what r64m does when it leaves, whose buffers and caches are the
+    /// parent's too.
+    pub alone: bool,
 }
 
 impl Sys {
@@ -174,6 +181,7 @@ impl Sys {
             program: String::new(),
             args_at: (0, 0),
             thread: None,
+            alone: false,
             seccomp: Default::default(),
             seccomp_seen: 0,
             changed: None,
@@ -199,10 +207,22 @@ impl Sys {
             program: self.program.clone(),
             args_at: self.args_at,
             thread: self.thread,
+            alone: false,
             seccomp: self.seccomp.clone(),
             seccomp_seen: self.seccomp_seen,
             changed: None,
         }
+    }
+
+    /// For the one thread of a child of CLONE_VM (R161): as a thread's, but with a
+    /// copy of what r64m keeps of the process, which is the child's own.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn for_child(&self) -> Sys {
+        let mut its = self.for_thread();
+        let copy = self.proc().clone();
+        its.proc = Arc::new(Mutex::new(copy));
+        its.alone = true;
+        its
     }
 
     /// RLIMIT_DATA's and RLIMIT_AS's limits as the program that started this one
@@ -274,6 +294,16 @@ pub fn thread_ends(m: &mut Mem, s: &Sys) {
     linux::thread_ends(m, s);
     #[cfg(not(target_os = "linux"))]
     let _ = (m, s);
+}
+
+/// The process of a child of CLONE_VM ends (R161): by the host's `exit_group`, and
+/// nothing of r64m's leaving, whose buffers and caches are the parent's too.
+pub fn end_alone(code: i32) -> ! {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::syscall(libc::SYS_exit_group, code);
+    }
+    std::process::exit(code)
 }
 
 /// This thread's signals are noted in `c` from now (see `signal::attend`).

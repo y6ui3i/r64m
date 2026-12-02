@@ -129,6 +129,13 @@ fn thread(mut c: cpu::Cpu, mut mem: mem::Mem, mut system: sys::Sys) {
             Ok(Went::Signal) => sys::deliver(&mut c, &mut mem, &mut system),
             Ok(Went::Syscall) => {
                 match sys::call(&mut c, &mut mem, &mut system) {
+                    // The one thread of a child of CLONE_VM (R161): the process ends
+                    // by the host's own call, past r64m's leaving, whose buffers and
+                    // caches are its parent's too.
+                    Some(sys::Exit::Group(code) | sys::Exit::Thread(code)) if system.alone => {
+                        sys::process_ends(&mut mem, &system);
+                        sys::end_alone(code)
+                    }
                     Some(sys::Exit::Group(code)) => {
                         sys::process_ends(&mut mem, &system);
                         jit::cache::save();
