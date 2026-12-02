@@ -75,3 +75,30 @@ nothing has happened: EAGAIN
 the two halves of the renaming are told as one 1
 rm_watch ok, and told of it: 8000; again: EINVAL
 ? 0
+$c identity
+uid 0, euid 0, gid 0, egid 0
+capget with no version: ok, and the kernel's version is told 20080522
+capget ok: may chown 1, kill 1, be the system's administrator 0, set the clock 0
+personality asked: 0; set to one without the random layout: it was ffffffffffffffff, and is 0
+unshare of the mounts: EPERM; of nothing: EPERM; of what cannot be: EPERM
+setns to its own: EPERM; to nothing: EPERM
+mount: EPERM; umount2 of what is not mounted: EPERM; of nothing: EPERM
+setfsuid: it was 0, and then 1000; setfsgid: it was 0, and then 1000
+capset without chown: ok, and then 0 (permitted still 1); given up for good: ok, and taken back: EPERM
+chroot: ok; to nothing: ENOENT
+setregid: ok, gid 1000, egid 2000; setreuid: ok, uid 1000, euid 2000; back to root: EPERM; the effective to the real: ok, euid 1000
+as another user: capabilities 0, chroot: ENOENT, setregid to root: EPERM
+? 0
+$c process
+rt_sigqueueinfo ok: signal 10, code -1, value 4242, from me 1
+rt_tgsigqueueinfo ok: signal 12, code -7, value 77
+with a code only the kernel may give: ok; to nobody: EPERM
+pidfd_open ok, closed at exec 1, nothing to read while it runs 1; pidfd_send_signal ok; then readable 1, and it ended with 10
+to one that has ended: ESRCH; pidfd_open of nobody: ESRCH; with a flag there is not: EINVAL
+clone3: ENOSYS; with a size too small: ENOSYS
+run by its descriptor
+run by a name under a directory
+execveat under no directory: EBADF; with a flag there is not: EINVAL
+process_vm_readv of itself: 16 "in this process"; process_vm_writev: 15 "written across"; from nowhere: EFAULT; of nobody: ESRCH
+restart_syscall with nothing to begin again: EINTR
+? 0

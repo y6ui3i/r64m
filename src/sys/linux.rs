@@ -172,8 +172,15 @@ fn fcntl(m: &Mem, fd: u64, cmd: u64, arg: u64) -> Result<u64, u64> {
         // F_DUPFD, F_GETFD, F_SETFD, F_DUPFD_CLOEXEC, F_GETFL; F_SETOWN, F_GETOWN.
         0 | 1 | 2 | 1030 | F_GETFL | 8 | 9 => arg,
         F_SETFL => open_flags(arg, true),
-        // F_GETLK, F_SETLK, F_SETLKW: a structure that is the same on both.
-        5..=7 => p(m, arg)?,
+        // F_SETSIG, F_GETSIG; F_SETLEASE, F_GETLEASE, F_NOTIFY; F_SETPIPE_SZ,
+        // F_GETPIPE_SZ; F_ADD_SEALS, F_GET_SEALS (R135: found by `memfd_create`'s
+        // seals, which the test asked and were refused): a number, or nothing.
+        10 | 11 | 1024..=1026 | 1031..=1034 => arg,
+        // F_GETLK, F_SETLK, F_SETLKW, and the three of locks that are an open
+        // file's (F_OFD_GETLK and its kin): a structure that is the same on both.
+        // F_SETOWN_EX, F_GETOWN_EX: two numbers. The four of hints about how
+        // long what is written will live: a word.
+        5..=7 | 36..=38 | 15 | 16 | 1035..=1038 => p(m, arg)?,
         _ => return Err(EINVAL),
     };
     let done = raw(libc::SYS_fcntl, [fd, cmd, arg, 0, 0, 0])?;
@@ -817,6 +824,39 @@ pub fn end_thread(m: &mut Mem, s: &Sys, code: i32) -> ! {
 /// refused here first, while there is still a program to tell.
 fn execve(m: &Mem, s: &Sys, path: u64, argv: u64, envp: u64) -> Result<u64, u64> {
     let name = string(m, path, 4096)?;
+    execve_of(m, s, name, argv, envp)
+}
+
+/// `execveat` (R136): the program by a name under a directory's descriptor, or by
+/// its own descriptor where the name is empty and that is asked (AT_EMPTY_PATH).
+/// The kernel's own name for what a descriptor holds is the path r64m is started
+/// again with.
+fn execveat(m: &Mem, s: &Sys, dir: u64, path: u64, argv: u64, envp: u64, flags: u64) -> Result<u64, u64> {
+    const EMPTY_PATH: u64 = 0x1000;
+    const NOFOLLOW: u64 = 0x100;
+    if flags & !(EMPTY_PATH | NOFOLLOW) != 0 {
+        return Err(EINVAL);
+    }
+    let name = string(m, path, 4096)?;
+    let held = |fd: u64| -> Result<(), u64> { if unsafe { libc::fcntl(fd as i32, libc::F_GETFD) } < 0 { Err(libc::EBADF as u64) } else { Ok(()) } };
+    let name = if name.first() == Some(&b'/') || (dir == AT_FDCWD && !name.is_empty()) {
+        name
+    } else if name.is_empty() {
+        if flags & EMPTY_PATH == 0 {
+            return Err(ENOENT);
+        }
+        held(dir)?;
+        format!("/proc/self/fd/{}", dir as i32).into_bytes()
+    } else {
+        held(dir)?;
+        let mut under = format!("/proc/self/fd/{}/", dir as i32).into_bytes();
+        under.extend(name);
+        under
+    };
+    execve_of(m, s, name, argv, envp)
+}
+
+fn execve_of(m: &Mem, s: &Sys, name: Vec<u8>, argv: u64, envp: u64) -> Result<u64, u64> {
     if name.is_empty() {
         return Err(ENOENT);
     }
@@ -1293,6 +1333,54 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
         57 => fork(c, m, s, 0, 0, 0, 0, 0),
         58 => fork(c, m, s, CLONE_VM | CLONE_VFORK, 0, 0, 0, 0),
         59 => execve(m, s, a[0], a[1], a[2]),
+        322 => execveat(m, s, a[0], a[1], a[2], a[3], a[4]),
+        // Who the process is and what it may do (R136): the kernel's own, the
+        // guest's process being one of the host's.
+        113 => same(m, libc::SYS_setreuid, 0),
+        114 => same(m, libc::SYS_setregid, 0),
+        122 => same(m, libc::SYS_setfsuid, 0),
+        123 => same(m, libc::SYS_setfsgid, 0),
+        125 => same(m, libc::SYS_capget, 0b11),
+        126 => same(m, libc::SYS_capset, 0b11),
+        135 => same(m, libc::SYS_personality, 0),
+        161 => same(m, libc::SYS_chroot, 0b1),
+        272 => same(m, libc::SYS_unshare, 0),
+        308 => same(m, libc::SYS_setns, 0),
+        165 => same(m, libc::SYS_mount, 0b10111),
+        166 => same(m, libc::SYS_umount2, 0b1),
+        // A signal with what it carries, which is laid out the same on both.
+        129 => same(m, libc::SYS_rt_sigqueueinfo, 0b100),
+        297 => same(m, libc::SYS_rt_tgsigqueueinfo, 0b1000),
+        434 => same(m, libc::SYS_pidfd_open, 0),
+        424 => same(m, libc::SYS_pidfd_send_signal, 0b100),
+        // The memory of a process, read and written by another: of this process's
+        // own, both lists are the guest's. Another process's addresses are of its
+        // own memory, which lies elsewhere in its host's than this one's does:
+        // not known from here, and refused as one that may not be looked into.
+        310 | 311 => {
+            if a[0] != unsafe { libc::getpid() } as u64 {
+                return Some(if std::path::Path::new(&format!("/proc/{}", a[0] as i32)).exists() { Err(libc::EPERM as u64) } else { Err(libc::ESRCH as u64) });
+            }
+            let list = |at: u64, count: u64| -> Result<Vec<libc::iovec>, u64> {
+                if count > 1024 {
+                    return Err(EINVAL);
+                }
+                let mut pieces = Vec::with_capacity(count as usize);
+                for i in 0..count {
+                    let base = m.read_u64(at + 16 * i).map_err(|_| EFAULT)?;
+                    let len = m.read_u64(at + 16 * i + 8).map_err(|_| EFAULT)?;
+                    pieces.push(libc::iovec { iov_base: buf(m, base, len)? as *mut libc::c_void, iov_len: len as usize });
+                }
+                Ok(pieces)
+            };
+            match (list(a[1], a[2]), list(a[3], a[4])) {
+                (Ok(local), Ok(remote)) => raw(if n == 310 { libc::SYS_process_vm_readv } else { libc::SYS_process_vm_writev }, [a[0], local.as_ptr() as u64, a[2], remote.as_ptr() as u64, a[4], a[5]]),
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            }
+        }
+        // restart_syscall is the kernel's own, for a call a signal broke off; asked
+        // for with none broken off, it says so.
+        219 => Err(libc::EINTR as u64),
         61 => same(m, libc::SYS_wait4, 0b1010),
         // A signal the process sends itself that will end it (`abort` does): its
         // threads' robust lists are walked first, since nothing of r64m runs after

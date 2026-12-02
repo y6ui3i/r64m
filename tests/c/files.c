@@ -88,11 +88,14 @@ int main(void) {
     r = syscall(SYS_mknod, "none/x", S_IFREG | 0600, 0);
     printf("; under nothing: %s\n", err(r));
 
+    /* By a descriptor opened now: whether one opened before the files were made
+     * is told of them is the file system's to say, and they say differently. */
+    int listing = open(".", O_RDONLY | O_DIRECTORY);
     char buf[1024];
     char *names[16];
     int n = 0;
     for (;;) {
-        long got = syscall(SYS_getdents, here, buf, sizeof buf);
+        long got = syscall(SYS_getdents, listing, buf, sizeof buf);
         if (got <= 0) break;
         for (long at = 0; at < got;) {
             struct old_entry *e = (struct old_entry *)(buf + at);
@@ -108,7 +111,7 @@ int main(void) {
     printf("getdents:");
     for (int i = 0; i < n; i++) printf(" %s", names[i]);
     printf("\n");
-    r = syscall(SYS_getdents, here, buf, 8);
+    r = syscall(SYS_getdents, listing, buf, 8);
     printf("getdents at the end, into 8 bytes: %ld; of a file: ", r);
     r = syscall(SYS_getdents, (int)fd, buf, sizeof buf);
     printf("%s\n", err(r));
