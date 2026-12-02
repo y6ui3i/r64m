@@ -1084,6 +1084,7 @@ impl Emit<'_> {
     /// was released or the store that releases. Either way one instruction touches
     /// the memory, and a fault is at it.
     fn mem(&mut self, size: Size, op: Op, rt: u8, at: u8) {
+        self.held(at);
         if !self.ordered {
             return self.put(a64::mem_reg(size, op, rt, BASE, at));
         }
@@ -1102,6 +1103,7 @@ impl Emit<'_> {
     /// upper half of all 128 bits): the host's ordered accesses are of general
     /// registers. A register loaded is not changed before its last load.
     fn fmem(&mut self, size: FpSize, load: bool, rt: u8, at: u8) {
+        self.held(at);
         if !self.ordered {
             return self.put(a64::fp_mem(size, load, rt, BASE, at));
         }
@@ -1286,7 +1288,24 @@ impl Emit<'_> {
     fn host_address(&mut self, rm: Rm) {
         let Rm::Mem { base, index, disp } = rm else { unreachable!("an operand in memory") };
         let at = self.address(base, index, disp);
+        self.held(at);
         self.put(a64::arith(true, false, false, T1, BASE, at, 0));
+    }
+
+    /// The instruction being translated is the interpreter's if the address in `at`
+    /// is not within the guest's memory (R143): the host's address is the base and
+    /// the guest's address added, and one past the memory's end reached the host's
+    /// own (Arm's Linux ignores an address's top byte, so one that is not canonical
+    /// reached a page of the guest's that its low bits name). The interpreter has
+    /// x86's answer. By T5, as `at_a_multiple`; the host's flags are not touched.
+    /// (An access that begins in the memory and runs past its end faults in its last
+    /// page, which is never mapped.)
+    fn held(&mut self, at: u8) {
+        let bits = self.m.size().trailing_zeros();
+        let (rip, n) = self.now;
+        self.put(a64::ubfx(T5, at, bits, 64 - bits));
+        self.bails.push((self.w.len(), rip, n));
+        self.put(a64::cbz(true, true, T5, 0));
     }
 
     /// CMPXCHG of memory and a register (R054), with LOCK or without: the host's

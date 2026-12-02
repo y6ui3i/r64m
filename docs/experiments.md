@@ -163,3 +163,6 @@ number passes the file's last, a new file is begun.
 - R140: ptrace, as a debugger and strace use it (2026-12-02)
 - R141: each C test compiled once (2026-12-02)
 - R142: the edges of memory (2026-12-02)
+- R143: the JIT's addresses held to the guest's memory (2026-12-02)
+- R144: where R143's cost is (2026-12-02)
+- R145: an address held by one instruction (2026-12-02)

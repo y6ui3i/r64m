@@ -548,7 +548,9 @@ impl Mem {
             .checked_add(len)
             .and_then(|e| e.checked_next_multiple_of(PAGE))
             .ok_or(MapError::Range)?;
-        if end > self.size {
+        // Not the last page: translated code reaches one past the memory's end only
+        // by an access that begins in that page (R143).
+        if end > self.size - PAGE {
             return Err(MapError::Range);
         }
         Ok(end)
@@ -1309,14 +1311,16 @@ mod tests {
         assert!(matches!(m.map(A, 0, RW), Err(MapError::Range)));
         assert!(matches!(m.map(m.size(), PAGE, RW), Err(MapError::Range)));
         assert!(matches!(m.map(m.size() - PAGE, 2 * PAGE, RW), Err(MapError::Range)));
+        assert!(matches!(m.map(m.size() - PAGE, PAGE, RW), Err(MapError::Range)));
         assert!(matches!(m.map(A, u64::MAX, RW), Err(MapError::Range)));
         assert!(m.regions().is_empty());
-        // The first page and the last are inside.
+        // The first page is inside, and the one before the last; the last is never
+        // mapped (R143).
         m.map(0, PAGE, RW).unwrap();
-        m.map(m.size() - PAGE, PAGE, RW).unwrap();
+        m.map(m.size() - 2 * PAGE, PAGE, RW).unwrap();
         m.write_u8(0, 1).unwrap();
-        m.write_u8(m.size() - 1, 2).unwrap();
-        assert_eq!(m.read_u8(m.size() - 1), Ok(2));
+        m.write_u8(m.size() - PAGE - 1, 2).unwrap();
+        assert_eq!(m.read_u8(m.size() - PAGE - 1), Ok(2));
     }
 
     #[test]
