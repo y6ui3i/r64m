@@ -504,3 +504,23 @@ on its own stack: 1, SS_ONSTACK there 1, after 0
 SS_DISABLE: 1
 the floating point after a handler: the same, the x87 control word 0x37f
 ? 0
+$c proc_self
+/proc/cpuinfo: vendor_id as CPUID's yes
+  cpu family as CPUID's yes
+  model as CPUID's yes
+  model name as CPUID's yes
+  flags as CPUID's: yes
+/proc/sys/kernel/arch: x86_64
+uname: Linux x86_64
+/proc/self/stat: its pid 1, its parent's 1, running 1, the name proc_self
+/proc/self/comm: proc_self
+/proc/self/cmdline: the arguments yes
+/proc/self/environ: PATH as it was started with yes, what was set after no
+/proc/self/exe: the program yes
+/proc/self/cwd: /tmp
+/proc/self/fd/N: /etc/hostname
+/proc/self/task: 2 threads; status says 2
+/proc/self/mem read: 8 bytes, the word yes
+/proc/self/mem written: 8 bytes, the word now 0x55aa
+/proc/self/mem by lseek and read: 8 bytes, 0x55aa
+? 0

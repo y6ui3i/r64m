@@ -235,11 +235,25 @@ enum Own {
     /// What the kernel says of it, with its signals the guest's (R154): blocked,
     /// ignored and caught are r64m's on the host.
     Status,
+    /// Its arguments, from its own memory (R155).
+    Cmdline,
+    /// Its memory, at the guest's addresses (R155): the host's file, whose places
+    /// r64m moves by the base.
+    Mem,
+    /// The machine's processors, as x86-64's and as r64m's CPUID says them (R155).
+    CpuInfo,
+    /// The kernel's architecture: x86_64 (R155).
+    Arch,
 }
 
 /// Which of the process's own files in `/proc` a path is, if it is one: by `self`,
 /// `thread-self` or the process's number, the process's or one of its threads'.
 fn own_file(path: &[u8]) -> Option<Own> {
+    match path {
+        b"/proc/cpuinfo" => return Some(Own::CpuInfo),
+        b"/proc/sys/kernel/arch" => return Some(Own::Arch),
+        _ => {}
+    }
     let rest = path.strip_prefix(b"/proc/").and_then(|rest| std::str::from_utf8(rest).ok())?;
     let mut parts = rest.split('/');
     let who = parts.next().unwrap_or("");
@@ -256,6 +270,8 @@ fn own_file(path: &[u8]) -> Option<Own> {
         "maps" => Some(Own::Maps),
         "auxv" => Some(Own::Auxv),
         "status" => Some(Own::Status),
+        "cmdline" => Some(Own::Cmdline),
+        "mem" => Some(Own::Mem),
         _ => None,
     }
 }
@@ -268,6 +284,11 @@ fn open(m: &mut Mem, s: &Sys, dir: u64, path: u64, flags: u64, mode: u64) -> Res
     let Some(own) = own_file(&string(m, path, 4096)?) else {
         return raw(libc::SYS_openat, [dir, p(m, path)?, open_flags(flags, true), mode, 0, 0]);
     };
+    if own == Own::Mem {
+        let fd = raw(libc::SYS_openat, [dir, p(m, path)?, open_flags(flags, true), mode, 0, 0])?;
+        s.proc().mem_fds.insert(fd as i32);
+        return Ok(fd);
+    }
     let text = match own {
         Own::Maps => {
             m.sync();
@@ -279,6 +300,14 @@ fn open(m: &mut Mem, s: &Sys, dir: u64, path: u64, flags: u64, mode: u64) -> Res
             super::maps_text(m.regions(), &host, m.base() as u64, m.size(), heap, m.size() - super::PAGE - 1, &s.proc().names.clone()).into_bytes()
         }
         Own::Auxv => s.proc().auxv.clone(),
+        Own::Cmdline => {
+            let (from, to) = s.args_at;
+            let mut bytes = vec![0u8; to.saturating_sub(from) as usize];
+            m.read_bytes(from, &mut bytes).map(|()| bytes).unwrap_or_default()
+        }
+        Own::CpuInfo => cpuinfo().into_bytes(),
+        Own::Arch => b"x86_64\n".to_vec(),
+        Own::Mem => unreachable!("opened above"),
         Own::Status => {
             let host = std::fs::read_to_string("/proc/thread-self/status").map_err(|e| e.raw_os_error().map_or(EFAULT, |n| n as u64))?;
             let actions = s.proc().actions;
@@ -299,6 +328,9 @@ fn open(m: &mut Mem, s: &Sys, dir: u64, path: u64, flags: u64, mode: u64) -> Res
         Own::Maps => c"maps",
         Own::Auxv => c"auxv",
         Own::Status => c"status",
+        Own::Cmdline => c"cmdline",
+        Own::CpuInfo => c"cpuinfo",
+        Own::Arch | Own::Mem => c"arch",
     };
     let fd = unsafe { libc::memfd_create(name.as_ptr(), if flags & CLOEXEC != 0 { libc::MFD_CLOEXEC } else { 0 }) };
     if fd < 0 {
@@ -311,6 +343,91 @@ fn open(m: &mut Mem, s: &Sys, dir: u64, path: u64, flags: u64, mode: u64) -> Res
         return Err(e);
     }
     Ok(fd as u64)
+}
+
+/// /proc/cpuinfo as x86-64's kernel says it of the CPU r64m's CPUID is (R155): one
+/// block for each processor the host has online, with what CPUID says of it; the
+/// flags by the kernel's names for CPUID's bits.
+fn cpuinfo() -> String {
+    use crate::cpu::cpuid_of;
+    let (_, b, c, d) = cpuid_of(0, 0);
+    let vendor: String = [b, d, c].iter().flat_map(|w| w.to_le_bytes()).map(char::from).collect();
+    let (a1, _, c1, d1) = cpuid_of(1, 0);
+    let base_family = a1 >> 8 & 15;
+    let family = base_family + if base_family == 15 { a1 >> 20 & 255 } else { 0 };
+    let model = (a1 >> 4 & 15) | if base_family == 6 || base_family == 15 { (a1 >> 16 & 15) << 4 } else { 0 };
+    let highest = cpuid_of(0x8000_0000, 0).0;
+    let brand: String = if highest >= 0x8000_0004 {
+        (0..3u32).flat_map(|i| { let (a, b, c, d) = cpuid_of(0x8000_0002 + i, 0); [a, b, c, d] }).flat_map(|w| w.to_le_bytes()).take_while(|&b| b != 0).map(char::from).collect::<String>().trim().to_string()
+    } else {
+        String::new()
+    };
+    let (_, _, c81, d81) = if highest >= 0x8000_0001 { cpuid_of(0x8000_0001, 0) } else { (0, 0, 0, 0) };
+    let (_, b7, c7, _) = cpuid_of(7, 0);
+    let (xa, _, _, _) = cpuid_of(0xd, 1);
+    // The kernel's names, word by word as it orders them.
+    const EDX1: [&str; 32] = ["fpu", "vme", "de", "pse", "tsc", "msr", "pae", "mce", "cx8", "apic", "", "sep", "mtrr", "pge", "mca", "cmov", "pat", "pse36", "pn", "clflush", "", "dts", "acpi", "mmx", "fxsr", "sse", "sse2", "ss", "ht", "tm", "ia64", "pbe"];
+    const EDX81: [(u32, &str); 5] = [(11, "syscall"), (20, "nx"), (26, "pdpe1gb"), (27, "rdtscp"), (29, "lm")];
+    const ECX1: [&str; 32] = ["pni", "pclmulqdq", "dtes64", "monitor", "ds_cpl", "vmx", "smx", "est", "tm2", "ssse3", "cid", "sdbg", "fma", "cx16", "xtpr", "pdcm", "", "pcid", "dca", "sse4_1", "sse4_2", "x2apic", "movbe", "popcnt", "tsc_deadline_timer", "aes", "xsave", "", "avx", "f16c", "rdrand", "hypervisor"];
+    const ECX81: [(u32, &str); 4] = [(0, "lahf_lm"), (5, "abm"), (6, "sse4a"), (8, "3dnowprefetch")];
+    const EBX7: [(u32, &str); 14] = [(0, "fsgsbase"), (3, "bmi1"), (4, "hle"), (5, "avx2"), (7, "smep"), (8, "bmi2"), (9, "erms"), (10, "invpcid"), (11, "rtm"), (16, "avx512f"), (18, "rdseed"), (19, "adx"), (23, "clflushopt"), (29, "sha_ni")];
+    const ECX7: [(u32, &str); 2] = [(9, "vaes"), (10, "vpclmulqdq")];
+    const XSAVE1: [(u32, &str); 4] = [(0, "xsaveopt"), (1, "xsavec"), (2, "xgetbv1"), (3, "xsaves")];
+    let mut flags: Vec<&str> = Vec::new();
+    flags.extend((0..32).filter(|&i| d1 >> i & 1 != 0).map(|i| EDX1[i]).filter(|n| !n.is_empty()));
+    flags.extend(EDX81.iter().filter(|(i, _)| d81 >> i & 1 != 0).map(|(_, n)| *n));
+    flags.extend((0..32).filter(|&i| c1 >> i & 1 != 0).map(|i| ECX1[i]).filter(|n| !n.is_empty()));
+    flags.extend(ECX81.iter().filter(|(i, _)| c81 >> i & 1 != 0).map(|(_, n)| *n));
+    flags.extend(EBX7.iter().filter(|(i, _)| b7 >> i & 1 != 0).map(|(_, n)| *n));
+    flags.extend(ECX7.iter().filter(|(i, _)| c7 >> i & 1 != 0).map(|(_, n)| *n));
+    flags.extend(XSAVE1.iter().filter(|(i, _)| xa >> i & 1 != 0).map(|(_, n)| *n));
+    let flags = flags.join(" ");
+    let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1);
+    let mut text = String::new();
+    for i in 0..n {
+        text += &format!(
+            "processor\t: {i}\nvendor_id\t: {vendor}\ncpu family\t: {family}\nmodel\t\t: {model}\nmodel name\t: {brand}\nstepping\t: {}\n\
+             physical id\t: 0\nsiblings\t: {n}\ncore id\t\t: {i}\ncpu cores\t: {n}\napicid\t\t: {i}\ninitial apicid\t: {i}\nfpu\t\t: yes\n\
+             fpu_exception\t: yes\ncpuid level\t: {}\nwp\t\t: yes\nflags\t\t: {flags}\nclflush size\t: 64\ncache_alignment\t: 64\n\n",
+            a1 & 15,
+            cpuid_of(0, 0).0,
+        );
+    }
+    text
+}
+
+/// /proc/self/mem opened by the guest (R155): `read`, `write`, `pread64`,
+/// `pwrite64` and `lseek` of it, at the guest's addresses. Where nothing of the
+/// guest's is mapped, EIO, as the kernel says; what is written is forgotten by
+/// the translations of it.
+pub(super) fn proc_mem(m: &mut Mem, s: &mut Sys, number: u64, fd: u64, b: u64, d: u64, e: u64) -> Result<u64, u64> {
+    const EIO: u64 = 5;
+    let base = m.base() as u64;
+    if number == 8 {
+        return match d {
+            0 if b < m.size() => raw(libc::SYS_lseek, [fd, base + b, 0, 0, 0, 0]).map(|at| at - base),
+            1 => raw(libc::SYS_lseek, [fd, b, 1, 0, 0, 0]).map(|at| at.wrapping_sub(base)),
+            _ => Err(EINVAL),
+        };
+    }
+    let at = match number {
+        17 | 18 => e,
+        _ => raw(libc::SYS_lseek, [fd, 0, 1, 0, 0, 0])?.wrapping_sub(base),
+    };
+    m.sync();
+    if d != 0 && (at.checked_add(d).is_none_or(|end| end > m.size()) || (at / super::PAGE..(at + d).div_ceil(super::PAGE)).any(|page| !m.mapped_in(page * super::PAGE, page * super::PAGE + 1))) {
+        return Err(EIO);
+    }
+    let host = buf(m, b, d)?;
+    let writes = matches!(number, 1 | 18);
+    let done = raw(if writes { libc::SYS_pwrite64 } else { libc::SYS_pread64 }, [fd, host, d, base + at, 0, 0])?;
+    if matches!(number, 0 | 1) {
+        raw(libc::SYS_lseek, [fd, done, 1, 0, 0, 0])?;
+    }
+    if writes {
+        s.change(at, at + done);
+    }
+    Ok(done)
 }
 
 /// What a link in `/proc` that names the running program says: the guest's program,

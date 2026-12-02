@@ -448,6 +448,17 @@ fn main() {
     let rsp = elf::first_stack(&mut mem, &loaded, path.as_bytes(), &guest_args, &guest_env)
         .unwrap_or_else(|e| fail(format_args!("{path}: {e}")));
 
+    // Where the arguments lie, for /proc/self/cmdline (R155): from the first's
+    // start to past the last's end.
+    let args_at = {
+        let argc = mem.read_u64(rsp).unwrap_or(0);
+        let first = mem.read_u64(rsp + 8).unwrap_or(0);
+        let mut end = if argc == 0 { first } else { mem.read_u64(rsp + 8 * argc).unwrap_or(first) };
+        while argc != 0 && mem.read_u8(end).is_ok_and(|b| b != 0) {
+            end += 1;
+        }
+        (first, if argc == 0 { first } else { end + 1 })
+    };
     let mut c = cpu::Cpu::new(entry, rsp);
     c.rep_whole = !trace;
     let mut system = sys::Sys::new(if trace { sys::Output::Nowhere } else { sys::Output::Host }, loaded.brk);
@@ -460,6 +471,7 @@ fn main() {
     };
     system.set_auxv(elf::aux_vector(&mem, rsp));
     system.options = own_options;
+    system.args_at = args_at;
     if let Some(text) = &seccomp {
         system.seccomp = sys::seccomp::Seccomp::from_text(text).unwrap_or_else(|| fail(format_args!("--seccomp=: not a list of filters")));
     }
