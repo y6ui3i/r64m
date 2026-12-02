@@ -178,3 +178,4 @@ number passes the file's last, a new file is begun.
 - R152: madvise of what fork does with a page (2026-12-02)
 - R153: the commands within calls (2026-12-02)
 - R154: signals, as they are delivered and as a handler sees them (2026-12-02)
+- R155: /proc of the process and of the machine, as x86-64's (2026-12-02)

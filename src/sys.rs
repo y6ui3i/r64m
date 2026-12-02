@@ -96,6 +96,10 @@ pub struct Proc {
     /// and the name. r64m's own, as the host's kernel may have none.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     names: std::collections::BTreeMap<u64, (u64, String)>,
+    /// The descriptors of /proc/self/mem the guest has open (R155): their places
+    /// are the guest's addresses, the base added.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    mem_fds: BTreeSet<i32>,
     /// PR_SET_TSC's mode (R153): 1, RDTSC allowed; 2, said to fault.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     tsc: u32,
@@ -133,6 +137,9 @@ pub struct Sys {
     pub exe: String,
     pub options: Vec<String>,
     pub program: String,
+    /// Where the program's arguments lie in its memory, from the first to past
+    /// the last's end: what /proc/self/cmdline says, read from there (R155).
+    pub args_at: (u64, u64),
     /// What a new thread of the guest's is to run: r64m's own loop, given by `main`,
     /// with the thread's registers, its handle on the memory and its `Sys`.
     pub thread: Option<fn(Cpu, Mem, Sys)>,
@@ -150,7 +157,7 @@ impl Sys {
     pub fn new(out: Output, brk: u64) -> Sys {
         // A gap under the interpreter, as much as a stack: nothing of the two meets.
         let mmap_top = INTERP_AT - (256 << 20);
-        let proc = Proc { brk, brk_start: brk, mmap_top, actions: [[0; 4]; 65], named: BTreeSet::new(), segments: Default::default(), robust: Default::default(), rings: Default::default(), seccomp_given: None, auxv: Vec::new(), names: Default::default(), tsc: 1 };
+        let proc = Proc { brk, brk_start: brk, mmap_top, actions: [[0; 4]; 65], named: BTreeSet::new(), segments: Default::default(), robust: Default::default(), rings: Default::default(), seccomp_given: None, auxv: Vec::new(), names: Default::default(), mem_fds: BTreeSet::new(), tsc: 1 };
         #[allow(unused_mut)]
         let mut s = Sys {
             out,
@@ -162,6 +169,7 @@ impl Sys {
             exe: String::new(),
             options: Vec::new(),
             program: String::new(),
+            args_at: (0, 0),
             thread: None,
             seccomp: Default::default(),
             seccomp_seen: 0,
@@ -186,6 +194,7 @@ impl Sys {
             exe: self.exe.clone(),
             options: self.options.clone(),
             program: self.program.clone(),
+            args_at: self.args_at,
             thread: self.thread,
             seccomp: self.seccomp.clone(),
             seccomp_seen: self.seccomp_seen,
@@ -585,6 +594,11 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys) -> Option<Exit> {
         eprintln!("r64m: call {} {number}({a:#x}, {b:#x}, {d:#x}, {e:#x}, {f:#x}, {g:#x}) at {:#x}", thread_number(), c.rip);
     }
     let result: Result<u64, u64> = match number {
+        // Of /proc/self/mem (R155): the guest's addresses.
+        #[cfg(target_os = "linux")]
+        0 | 1 | 8 | 17 | 18 if !s.proc().mem_fds.is_empty() && s.proc().mem_fds.contains(&(a as i32)) => linux::proc_mem(m, s, number, a, b, d, e),
+        #[cfg(target_os = "linux")]
+        3 if s.proc().mem_fds.remove(&(a as i32)) => linux::call(c, m, s, 3, [a, 0, 0, 0, 0, 0]).unwrap_or(Ok(0)),
         1 => write(m, s, a, b, d),
         9 => mmap(m, s, a, b, d, e, f, g),
         10 => mprotect(m, s, a, b, d),
