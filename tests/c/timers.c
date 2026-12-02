@@ -27,7 +27,11 @@ static const char *err(long r) {
 
 static volatile int fired, code, value, which, on_thread;
 static void rang(int signal, siginfo_t *info, void *context) {
-    fired++; code = info->si_code; value = info->si_value.sival_int; which = info->si_timerid; on_thread = (int)syscall(SYS_gettid);
+    /* What it was first, and that it rang last: the thread that waits for it reads
+     * the rest once it sees it (R153: the other way round, a thread that waited
+     * read on_thread before the handler on another thread had written it). */
+    code = info->si_code; value = info->si_value.sival_int; which = info->si_timerid; on_thread = (int)syscall(SYS_gettid);
+    fired++;
 }
 
 struct kernel_sigevent { union sigval value; int signo; int notify; int tid; char pad[44]; };
