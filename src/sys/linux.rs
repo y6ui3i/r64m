@@ -232,6 +232,9 @@ enum Own {
     Maps,
     /// The auxiliary vector it was started with.
     Auxv,
+    /// What the kernel says of it, with its signals the guest's (R154): blocked,
+    /// ignored and caught are r64m's on the host.
+    Status,
 }
 
 /// Which of the process's own files in `/proc` a path is, if it is one: by `self`,
@@ -252,6 +255,7 @@ fn own_file(path: &[u8]) -> Option<Own> {
     match *name {
         "maps" => Some(Own::Maps),
         "auxv" => Some(Own::Auxv),
+        "status" => Some(Own::Status),
         _ => None,
     }
 }
@@ -275,8 +279,27 @@ fn open(m: &mut Mem, s: &Sys, dir: u64, path: u64, flags: u64, mode: u64) -> Res
             super::maps_text(m.regions(), &host, m.base() as u64, m.size(), heap, m.size() - super::PAGE - 1, &s.proc().names.clone()).into_bytes()
         }
         Own::Auxv => s.proc().auxv.clone(),
+        Own::Status => {
+            let host = std::fs::read_to_string("/proc/thread-self/status").map_err(|e| e.raw_os_error().map_or(EFAULT, |n| n as u64))?;
+            let actions = s.proc().actions;
+            let set = |f: &dyn Fn(u64) -> bool| (1..=64u64).filter(|&n| f(actions[n as usize][0])).fold(0u64, |all, n| all | 1 << (n - 1));
+            let (ignored, caught) = (set(&|h| h == 1), set(&|h| h > 1));
+            host.lines()
+                .map(|line| match line.split_once(':').map(|(k, _)| k) {
+                    Some("SigBlk") => format!("SigBlk:\t{:016x}", s.blocked),
+                    Some("SigIgn") => format!("SigIgn:\t{ignored:016x}"),
+                    Some("SigCgt") => format!("SigCgt:\t{caught:016x}"),
+                    _ => line.to_string(),
+                })
+                .fold(String::new(), |all, line| all + &line + "\n")
+                .into_bytes()
+        }
     };
-    let name = if own == Own::Maps { c"maps" } else { c"auxv" };
+    let name = match own {
+        Own::Maps => c"maps",
+        Own::Auxv => c"auxv",
+        Own::Status => c"status",
+    };
     let fd = unsafe { libc::memfd_create(name.as_ptr(), if flags & CLOEXEC != 0 { libc::MFD_CLOEXEC } else { 0 }) };
     if fd < 0 {
         return Err(errno());
@@ -1801,6 +1824,8 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
             if a[1] != 0 {
                 m.write_bytes(a[1], &about).map_err(|_| EFAULT)?;
             }
+            // A real-time signal taken: the next of it let in on the host (R154).
+            super::block_on_host(s.blocked);
             Ok(signal)
         })(),
         247 => waitid(m, a[0], a[1], a[2], a[3], a[4]),

@@ -95,6 +95,12 @@ extern "C" fn arrived(signal: libc::c_int, info: *mut libc::siginfo_t, context: 
     if STRETCH.contains(&(registers.pc as usize).wrapping_sub(routine)) {
         registers.pc = (routine + OTHER_ENDING) as u64;
     }
+    // A real-time signal is kept blocked on the host from here until r64m has taken
+    // it (`sys::block_on_host`), that the host's kernel keeps the next of the same
+    // in its queue: r64m notes one of each (R154: three sent, one delivered).
+    if (32..=64).contains(&signal) {
+        unsafe { *(&mut (*(context as *mut libc::ucontext_t)).uc_sigmask as *mut libc::sigset_t as *mut u64) |= 1 << (signal - 1) };
+    }
     WAITING.with(|w| {
         if (1..=64).contains(&signal) {
             if !info.is_null() {
@@ -233,6 +239,11 @@ fn deliver_with(c: &mut Cpu, m: &mut Mem, s: &mut Sys, during: Option<u64>) -> b
         // A tracer sees it first (R140).
         let Some((to, info)) = told(c, m, s, signal as u64, &info) else { continue };
         let (signal, action) = (to as usize, s.proc().actions[to as usize]);
+        // SIGCHLD of a child stopped or gone on, to a handler that said SA_NOCLDSTOP:
+        // none (R154). (CLD_TRAPPED 4, CLD_STOPPED 5, CLD_CONTINUED 6.)
+        if signal == 17 && action[1] & 1 != 0 && matches!(u32::from_le_bytes(info[8..12].try_into().unwrap()), 4..=6) {
+            continue;
+        }
         if action[0] <= 1 {
             // Made one whose action is the default: the end of the process, for
             // those whose default that is.
@@ -251,6 +262,9 @@ fn deliver_with(c: &mut Cpu, m: &mut Mem, s: &mut Sys, during: Option<u64>) -> b
     if let Some(old) = before {
         s.blocked = old;
     }
+    // The host's set as the guest's, but for real-time signals still noted: those
+    // taken are let in on the host again (R154).
+    block_on_host(s.blocked);
     look_again(c, s);
     true
 }
