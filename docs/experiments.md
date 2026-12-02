@@ -166,3 +166,7 @@ number passes the file's last, a new file is begun.
 - R143: the JIT's addresses held to the guest's memory (2026-12-02)
 - R144: where R143's cost is (2026-12-02)
 - R145: an address held by one instruction (2026-12-02)
+- R146: fewer checks of the JIT's addresses (2026-12-02)
+- R147: which checks are left (2026-12-02)
+- R148: a register moved by a constant stays checked (2026-12-02)
+- R149: the checks' ways out made small (2026-12-02)

@@ -22,6 +22,12 @@ use std::sync::{Arc, Mutex};
 /// The guest's page: x86's.
 pub const PAGE: u64 = 4096;
 
+/// How much is reserved on each side of the guest's memory and never mapped
+/// (R146): translated code that does not check an address that is a checked
+/// register and a displacement reaches no further than this past either end, and
+/// faults there.
+pub const GUARD: u64 = 4 << 20;
+
 /// Protection bits, with Linux's values for `PROT_READ`, `PROT_WRITE`, `PROT_EXEC`.
 pub const R: u8 = 1;
 pub const W: u8 = 2;
@@ -220,7 +226,7 @@ impl Mem {
             let p = unsafe {
                 libc::mmap(
                     ptr::null_mut(),
-                    size as usize,
+                    (size + 2 * GUARD) as usize,
                     libc::PROT_NONE,
                     libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE,
                     -1,
@@ -229,7 +235,7 @@ impl Mem {
             };
             if p != libc::MAP_FAILED {
                 return Ok(Mem {
-                    base: p as *mut u8,
+                    base: unsafe { (p as *mut u8).add(GUARD as usize) },
                     size,
                     host_page,
                     regions: Vec::new(),
@@ -1107,7 +1113,7 @@ impl Drop for Mem {
         if self.shared.as_ref().is_some_and(|shared| Arc::strong_count(shared) > 1) {
             return;
         }
-        unsafe { libc::munmap(self.base as *mut libc::c_void, self.size as usize) };
+        unsafe { libc::munmap(self.base.sub(GUARD as usize) as *mut libc::c_void, (self.size + 2 * GUARD) as usize) };
     }
 }
 
