@@ -326,6 +326,8 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys) -> Option<Exit> {
         1 => write(m, s, a, b, d),
         9 => mmap(m, s, a, b, d, e, f, g),
         10 => mprotect(m, s, a, b, d),
+        // pkey_mprotect with no key (R134).
+        329 if e as i32 == -1 => mprotect(m, s, a, b, d),
         11 => munmap(m, s, a, b),
         12 => Ok(brk(m, s, a)),
         13 => sigaction(m, s, a, b, d, e),
@@ -876,6 +878,13 @@ fn sigprocmask(m: &mut Mem, s: &mut Sys, how: u64, new: u64, old: u64, size: u64
         };
         // SIGKILL and SIGSTOP are never blocked.
         s.blocked &= !(1 << 8 | 1 << 18);
+        // A signal that waits and will end the process the moment it is let in:
+        // the robust lists are walked now, nothing of r64m running after (R133:
+        // musl's `abort` sends its signal with signals blocked and then lets it in).
+        #[cfg(target_os = "linux")]
+        if was & !s.blocked != 0 {
+            linux::about_to_let_in(m, s, was & !s.blocked);
+        }
         block_on_host(s.blocked);
     }
     if old != 0 {

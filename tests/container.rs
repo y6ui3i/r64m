@@ -28,7 +28,7 @@ const WAYS: [(&str, &[&str]); 3] = [("interpreter", &["--interpret"]), ("jit", &
 /// The C programs a case may name (ADR 0023): each a file of `tests/c`, held here
 /// because the test runs in a container, where the repository is not. A file that
 /// is not in this list is not run.
-const C: [(&str, &str); 11] = [
+const C: [(&str, &str); 13] = [
     ("shared_mutex", include_str!("c/shared_mutex.c")),
     ("shared_cond", include_str!("c/shared_cond.c")),
     ("shared_sem", include_str!("c/shared_sem.c")),
@@ -37,6 +37,8 @@ const C: [(&str, &str); 11] = [
     ("sysv_msg", include_str!("c/sysv_msg.c")),
     ("robust", include_str!("c/robust.c")),
     ("robust_killed", include_str!("c/robust_killed.c")),
+    ("sched", include_str!("c/sched.c")),
+    ("memlock", include_str!("c/memlock.c")),
     ("posix_shm", include_str!("c/posix_shm.c")),
     ("shared_file", include_str!("c/shared_file.c")),
     ("threads_share", include_str!("c/threads_share.c")),
@@ -198,6 +200,7 @@ fn main() {
         ("gcc", include_str!("container/gcc.txt")),
         ("threads", include_str!("container/threads.txt")),
         ("shared", include_str!("container/shared.txt")),
+        ("calls", include_str!("container/calls.txt")),
         ("python", include_str!("container/python.txt")),
         ("redis", include_str!("container/redis.txt")),
         ("goal", include_str!("container/goal.txt")),

@@ -685,6 +685,40 @@ fn lock_of_the_dead(m: &mut Mem, at: u64, tid: u32, passes_priority: bool, pendi
     }
 }
 
+/// `mincore` (R134): for each of the guest's pages from `addr`, a byte whose lowest
+/// bit says the page is in memory. The pages are the host's, and it is asked.
+fn mincore(m: &mut Mem, addr: u64, len: u64, into: u64) -> Result<u64, u64> {
+    let page = super::PAGE;
+    if addr % page != 0 {
+        return Err(EINVAL);
+    }
+    let pages = len.div_ceil(page);
+    buf(m, into, pages)?;
+    if m.check(into, pages, crate::mem::Access::Write).is_err() {
+        return Err(EFAULT);
+    }
+    if pages == 0 {
+        return Ok(0);
+    }
+    if m.check(addr, pages * page, crate::mem::Access::Read).is_err() {
+        // Mapped, and not to be read, is in the kernel's eyes mapped all the same;
+        // r64m's list has no other word for it here, and the kernel says ENOMEM
+        // only of what is not mapped. What is mapped and closed is asked below.
+        if !m.mapped_in(addr, addr + pages * page) {
+            return Err(libc::ENOMEM as u64);
+        }
+    }
+    // By the host's pages, which may be larger than the guest's: each of the
+    // guest's pages is in memory if the host's page under it is.
+    let host_page = m.host_page();
+    let (first, last) = (addr & !(host_page - 1), (addr + pages * page).next_multiple_of(host_page));
+    let mut host = vec![0u8; ((last - first) / host_page) as usize];
+    raw(libc::SYS_mincore, [m.base() as u64 + first, last - first, host.as_mut_ptr() as u64, 0, 0, 0])?;
+    let answer: Vec<u8> = (0..pages).map(|i| host[((addr + i * page - first) / host_page) as usize] & 1).collect();
+    m.write_bytes(into, &answer).map_err(|_| EFAULT)?;
+    Ok(0)
+}
+
 /// `get_robust_list`: where a thread's list is and how long its head, for a thread
 /// of this process (0: the one that asks). Of another process's it is not said: its
 /// addresses are of that process's memory.
@@ -709,6 +743,16 @@ fn ends_the_process(s: &Sys, signal: u64) -> bool {
     // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG, SIGWINCH.
     const SPARED: u64 = 1 << 16 | 1 << 17 | 1 << 18 | 1 << 19 | 1 << 20 | 1 << 21 | 1 << 22 | 1 << 27;
     (1..=64).contains(&signal) && SPARED >> (signal - 1) & 1 == 0 && s.proc().actions[signal as usize][0] == 0 && (signal == 9 || s.blocked >> (signal - 1) & 1 == 0)
+}
+
+/// The thread is about to let these signals in. If one of them waits at the kernel
+/// and will end the process, what r64m does for a process that ends is done first.
+pub fn about_to_let_in(m: &mut Mem, s: &Sys, let_in: u64) {
+    let mut waits = 0u64;
+    unsafe { libc::syscall(libc::SYS_rt_sigpending, &mut waits as *mut u64, 8usize) };
+    if (1..=64).any(|signal| (waits & let_in) >> (signal - 1) & 1 != 0 && ends_the_process(s, signal)) {
+        process_ends(m, s);
+    }
 }
 
 /// The end of the guest's first thread while others go on (see `sys::end_thread`).
@@ -977,6 +1021,65 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
             if a[0] != 0 && m.write_u64(a[0], now.tv_sec as u64).is_err() { Err(EFAULT) } else { Ok(now.tv_sec as u64) }
         }
         204 => same(m, libc::SYS_sched_getaffinity, 0b100),
+        // The rest of scheduling and priority (R134): the kernel's own, a guest's
+        // thread being one of the host's. What they are given is laid out the same
+        // on both.
+        203 => same(m, libc::SYS_sched_setaffinity, 0b100),
+        142 => same(m, libc::SYS_sched_setparam, 0b10),
+        143 => same(m, libc::SYS_sched_getparam, 0b10),
+        144 => same(m, libc::SYS_sched_setscheduler, 0b100),
+        145 => same(m, libc::SYS_sched_getscheduler, 0),
+        146 => same(m, libc::SYS_sched_get_priority_max, 0),
+        147 => same(m, libc::SYS_sched_get_priority_min, 0),
+        148 => same(m, libc::SYS_sched_rr_get_interval, 0b10),
+        140 => same(m, libc::SYS_getpriority, 0),
+        141 => same(m, libc::SYS_setpriority, 0),
+        314 => same(m, libc::SYS_sched_setattr, 0b10),
+        315 => same(m, libc::SYS_sched_getattr, 0b10),
+        // Memory kept in (R134). A range is the host's own pages, and the kernel
+        // keeps them or says it may not; what the guest has not mapped is not
+        // there to keep, whatever the host has under it.
+        149 | 150 | 325 => {
+            let page = super::PAGE;
+            let (start, end) = (a[0] & !(page - 1), a[0].saturating_add(a[1]).saturating_add(page - 1) & !(page - 1));
+            if n == 325 && a[2] & !1 != 0 {
+                Err(EINVAL)
+            } else if end == start {
+                Ok(0)
+            } else if m.check(start, end - start, crate::mem::Access::Read).is_err() {
+                Err(libc::ENOMEM as u64)
+            } else {
+                let at = m.base() as u64 + start;
+                match n {
+                    149 => raw(libc::SYS_mlock, [at, end - start, 0, 0, 0, 0]),
+                    150 => raw(libc::SYS_munlock, [at, end - start, 0, 0, 0, 0]),
+                    _ => raw(libc::SYS_mlock2, [at, end - start, a[2], 0, 0, 0]),
+                }
+            }
+        }
+        // All of it, now and to come: the flags are looked at as the kernel looks
+        // at them, and nothing more is done. To ask the host would be to keep in
+        // all of r64m with the guest, its blocks and its reservation, and to count
+        // that against what the guest may keep.
+        151 => match a[0] {
+            1 | 2 | 3 | 5 | 6 | 7 => Ok(0),
+            _ => Err(EINVAL),
+        },
+        152 => Ok(0),
+        27 => mincore(m, a[0], a[1], a[2]),
+        // Where memory is to come from (the policy of NUMA): the kernel's, with
+        // the addresses handed over.
+        238 => same(m, libc::SYS_set_mempolicy, 0b10),
+        239 if a[4] & 2 != 0 => buf(m, a[3], 1).and_then(|at| p(m, a[0]).and_then(|mode| p(m, a[1]).and_then(|nodes| raw(libc::SYS_get_mempolicy, [mode, nodes, a[2], at, a[4], 0])))),
+        239 => same(m, libc::SYS_get_mempolicy, 0b11),
+        237 if a[0] % super::PAGE != 0 => Err(EINVAL),
+        237 => buf(m, a[0], a[1]).and_then(|at| p(m, a[3]).and_then(|nodes| raw(libc::SYS_mbind, [at, a[1], a[2], nodes, a[4], a[5]]))),
+        // Protection keys: the processor r64m says it is has none. Without a key
+        // it is `mprotect`, which is where the guest's memory is kept; a key is
+        // none that was given; and none is to be had.
+        329 if a[3] as i32 != -1 => Err(EINVAL),
+        330 => Err(libc::ENOSPC as u64),
+        331 => Err(EINVAL),
         24 => same(m, libc::SYS_sched_yield, 0),
         228 => same(m, libc::SYS_clock_gettime, 0b10),
         229 => same(m, libc::SYS_clock_getres, 0b10),

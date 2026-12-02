@@ -1,0 +1,40 @@
+#! needs /usr/bin/gcc
+# System calls asked for by themselves (R134 on; ADR 0023): C programs of `tests/c`,
+# each compiled where it runs and held to what the real machine printed (hal, three
+# times in each of the two images and the same every time). Run in two images,
+# Alpine's with musl and Debian's with glibc.
+$c sched
+policy 0, its parameter ok 0
+policy 0: priorities 0 to 0
+policy 1: priorities 1 to 99
+policy 2: priorities 1 to 99
+policy 3: priorities 0 to 0
+policy 5: priorities 0 to 0
+no such policy: EINVAL
+to batch: ok, now 3
+a priority where the policy has none: EINVAL
+to a real-time policy: EPERM
+back to the usual: ok
+of nobody: ESRCH
+the interval: ok, a time 1
+getpriority says 20; nicer by 7: ok, then 13; back to 0: EACCES, then 13
+of no such kind: EINVAL
+getaffinity gives a size 1 and some CPU 1
+narrowed to one: ok, and it is the one 1 of 1
+to none: EINVAL
+back to all: ok
+getattr ok: size 48, policy 0, nice 7, priority 0
+setattr with nice 3: EPERM, getpriority then 13
+a size too small: E2BIG
+? 0
+$c memlock
+mlock of two pages: ok, munlock: ok, of ten bytes inside a page: ok, of nothing: ok
+mlock into what is not mapped: ENOMEM, munlock of it: ENOMEM
+mlock2 on fault: ok, with a flag there is not: EINVAL
+mlockall of what there is: ok, munlockall: ok, mlockall of nothing: EINVAL
+mincore ok: the three written are in 1 1 1, and the answer is a byte a page 1
+mincore from inside a page: EINVAL, of what is not mapped: ENOMEM, into nowhere: EFAULT
+get_mempolicy EPERM: the default 0
+set_mempolicy to the default: EPERM, to none there is: EPERM; mbind to the default: EPERM, from inside a page: EPERM
+pkey_mprotect with no key: ok, with a key that was not given: EINVAL; a key asked for: ENOSPC
+? 0

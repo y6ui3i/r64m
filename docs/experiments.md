@@ -154,3 +154,4 @@ number passes the file's last, a new file is begun.
 - R131: the check does not hold a block to memory that other processes write (2026-12-02)
 - R132: System V's semaphores and message queues (2026-12-02)
 - R133: robust lists (2026-12-02)
+- R134: scheduling, priority, and memory kept in (2026-12-02)
