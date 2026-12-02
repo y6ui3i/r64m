@@ -183,3 +183,4 @@ number passes the file's last, a new file is begun.
 - R157: messages of sockets, with what they carry (2026-12-02)
 - R158: limits of resources (2026-12-02)
 - R159: RLIMIT_AS and RLIMIT_DATA held by r64m for the guest (2026-12-02)
+- R160: children, as clone makes them and as they are waited for (2026-12-02)
