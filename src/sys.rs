@@ -1024,6 +1024,13 @@ fn mremap_by_host(m: &mut Mem, s: &mut Sys, old: u64, was: u64, now: u64, flags:
         e => map_errno(e),
     };
     let from = m.base() as usize + old as usize;
+    // Reserved again at once, in the same act as what left it empty: between the
+    // two, nothing of r64m's may be put there by the host (R150's first run: r64m's
+    // own list, made longer right after, was put by the host where the mapping had
+    // been, and then reserved over).
+    let reserve = |at: usize, len: u64| unsafe {
+        libc::mmap(at as *mut libc::c_void, len as usize, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE | libc::MAP_FIXED, -1, 0);
+    };
     let proc = s.proc.clone();
     let held = proc.lock().unwrap_or_else(|e| e.into_inner());
     if flags & (FIXED | DONTUNMAP) == 0 {
@@ -1035,7 +1042,12 @@ fn mremap_by_host(m: &mut Mem, s: &mut Sys, old: u64, was: u64, now: u64, flags:
                     return Err(std::io::Error::last_os_error());
                 }
                 let got = unsafe { libc::mremap(from as *mut libc::c_void, was as usize, now as usize, 0) };
-                if got == libc::MAP_FAILED { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+                if got == libc::MAP_FAILED {
+                    let e = std::io::Error::last_os_error();
+                    reserve(after as usize, now - was);
+                    return Err(e);
+                }
+                Ok(())
             });
             match grown.map_err(host_errno) {
                 Ok(()) => {
@@ -1055,7 +1067,13 @@ fn mremap_by_host(m: &mut Mem, s: &mut Sys, old: u64, was: u64, now: u64, flags:
     let how = libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED | if flags & DONTUNMAP != 0 { 4 } else { 0 };
     m.adopt(to, now, prot, |host| {
         let got = unsafe { libc::mremap(from as *mut libc::c_void, was as usize, now as usize, how, host as *mut libc::c_void) };
-        if got == libc::MAP_FAILED { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+        if got == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        if flags & DONTUNMAP == 0 {
+            reserve(from, was);
+        }
+        Ok(())
     })
     .map_err(host_errno)?;
     // Where it was: reserved again, as nothing of the guest's; or, kept, its
