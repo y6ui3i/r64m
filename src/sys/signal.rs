@@ -230,6 +230,18 @@ fn deliver_with(c: &mut Cpu, m: &mut Mem, s: &mut Sys, during: Option<u64>) -> b
             continue;
         }
         let info = WAITING.with(|w| unsafe { (*w.info.get())[signal] });
+        // A tracer sees it first (R140).
+        let Some((to, info)) = told(c, m, s, signal as u64, &info) else { continue };
+        let (signal, action) = (to as usize, s.proc().actions[to as usize]);
+        if action[0] <= 1 {
+            // Made one whose action is the default: the end of the process, for
+            // those whose default that is.
+            if action[0] == 0 && !matches!(signal, 17..=23 | 28) {
+                super::process_ends(m, s);
+                die_of(signal as i32);
+            }
+            continue;
+        }
         let saved = before.take().unwrap_or(s.blocked);
         if !enter(c, m, s, signal as u64, &info, action, [0; 3], saved) {
             return false;
@@ -391,14 +403,21 @@ pub fn fault(c: &mut Cpu, m: &mut Mem, s: &mut Sys, stop: &Stop) -> Option<bool>
         Stop::Divide => (libc::SIGFPE as u64, 1, c.rip, 0, 0),
         Stop::Undefined => (libc::SIGILL as u64, 2, c.rip, 6, 0),
         Stop::Protection => (libc::SIGSEGV as u64, 0x80, 0, 13, 0),
+        // SIGTRAP, from the kernel (SI_KERNEL), of a breakpoint.
+        Stop::Breakpoint => (libc::SIGTRAP as u64, 0x80, 0, 3, 0),
         Stop::NotWritten(_) | Stop::Again => return None,
+    };
+    let mut info = [0u8; 128];
+    info[0..4].copy_from_slice(&(signal as u32).to_le_bytes());
+    info[8..12].copy_from_slice(&(code as u32).to_le_bytes());
+    info[16..24].copy_from_slice(&addr.to_le_bytes());
+    // A tracer sees it first (R140): it may keep it back, or make it another.
+    let (signal, info) = match told(c, m, s, signal, &info) {
+        Some(it) => it,
+        None => return Some(true),
     };
     let action = s.proc().actions[signal as usize];
     if action[0] > 1 && s.blocked >> (signal - 1) & 1 == 0 {
-        let mut info = [0u8; 128];
-        info[0..4].copy_from_slice(&(signal as u32).to_le_bytes());
-        info[8..12].copy_from_slice(&(code as u32).to_le_bytes());
-        info[16..24].copy_from_slice(&addr.to_le_bytes());
         let cr2 = if trap == 14 { addr } else { 0 };
         let blocked = s.blocked;
         if enter(c, m, s, signal, &info, action, [trap, error, cr2], blocked) {
@@ -430,6 +449,25 @@ pub fn seccomp_trap(c: &mut Cpu, m: &mut Mem, s: &mut Sys, number: u64, datum: u
     enter(c, m, s, signal, &info, action, [0, 0, 0], blocked)
 }
 
+/// A signal about to be delivered, shown first to the thread's tracer if it has one
+/// (R140): the signal to deliver and what to say of it, or none (kept back). A
+/// signal the tracer made another is said to be the tracer's own, unless it said
+/// what it is.
+fn told(c: &mut Cpu, m: &mut Mem, s: &mut Sys, signal: u64, info: &[u8; 128]) -> Option<(u64, [u8; 128])> {
+    if !super::trace::traced() {
+        return Some((signal, *info));
+    }
+    let (to, mut said, _) = super::trace::stop(c, m, s, super::trace::SIGNAL, signal as u32, info, u64::MAX);
+    if to == 0 {
+        return None;
+    }
+    if to as u64 != signal && said == *info {
+        said = [0u8; 128];
+        said[0..4].copy_from_slice(&to.to_le_bytes());
+    }
+    Some((to as u64, said))
+}
+
 /// The process ends as `signal` ends one that does nothing about it.
 pub fn die_of(signal: i32) -> ! {
     unsafe {
@@ -445,6 +483,7 @@ pub fn signal_of(stop: &Stop) -> i32 {
     match stop {
         Stop::Divide => libc::SIGFPE,
         Stop::Undefined => libc::SIGILL,
+        Stop::Breakpoint => libc::SIGTRAP,
         _ => libc::SIGSEGV,
     }
 }

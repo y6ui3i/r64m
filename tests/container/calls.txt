@@ -164,7 +164,6 @@ setdomainname: EPERM
 pivot_root: EPERM
 ? 0
 $c not_there
-! waits all: ptrace and seccomp, which r64m has not written (R137)
 seccomp, asked whether it can let a call by: ok
 ptrace, a child asking to be traced: ok
 ? 0
@@ -225,4 +224,44 @@ TSYNC: ended with 0
 strict, in a container: EINVAL
 strict with a flag: EINVAL
 strict: ended with 0
+? 0
+$c ptrace
+after execve: stopped by 5, the status 57f
+its registers ok: rax 0, orig_rax 59, cs 33, ss 2b, the flags' bit 1 1
+options: ok
+1, a breakpoint: stopped by 5, the status 57f
+stopped just after it 1
+its siginfo ok: signal 5, code 80
+PEEKDATA of the word: 1122334455667788, ok
+POKEDATA: ok
+PEEKUSER of rip is GETREGS's 1
+PEEKDATA where nothing is: EIO
+traced: the word is now abcdef0123456789
+2, a breakpoint: stopped by 5, the status 57f
+the call's entry: stopped by 133, the status 857f
+at its entry: orig_rax 110, rax -38
+made getpid: ok
+the call's exit: stopped by 133, the status 857f
+at its exit: orig_rax 39, rax is the child's number 1
+traced: getppid answered my own number 1
+3, SIGUSR1 delivered: stopped by 10, the status a7f
+its siginfo: signal 10, code -6, from itself 1
+3, SIGUSR2 delivered: stopped by 12, the status c7f
+traced: SIGUSR1 handled 1 times, SIGUSR2 0
+4, a breakpoint: stopped by 5, the status 57f
+a single step: stopped by 5, the status 57f
+where each step began, from the first: 0 5 8 9, and then 10 (the breakpoint at 9); rax 3
+a step onto the breakpoint: stopped by 5, the status 57f
+traced: after the steps the A register is 3
+5, a breakpoint: stopped by 5, the status 57f
+GETFPREGS ok: mxcsr 1f80, xmm0 11121314 15161718 1020304 5060708
+SETFPREGS ok
+GETREGSET of the general registers ok: 216 bytes, the same rip 1
+traced: xmm1 as the parent left it dddd0004cccc0003 bbbb0002aaaa0001
+its end: ended with 7
+of one that is gone: ESRCH
+of one not traced: ESRCH
+another, after execve: stopped by 5, the status 57f
+KILL ok; then: killed by 9
+DETACH ok; then: ended with 5
 ? 0

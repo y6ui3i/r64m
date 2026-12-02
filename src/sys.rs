@@ -16,6 +16,8 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub mod signal;
 pub mod seccomp;
+#[cfg(target_os = "linux")]
+pub mod trace;
 
 use crate::cpu::{Cpu, RAX, RDI, RDX, RSI};
 use crate::elf::INTERP_AT;
@@ -243,6 +245,30 @@ pub fn attend(c: &mut Cpu) {
     signal::attend(c);
     #[cfg(not(target_os = "linux"))]
     let _ = c;
+}
+
+/// Is the thread to stop after each instruction, for its tracer (R140)?
+pub fn stepping() -> bool {
+    #[cfg(target_os = "linux")]
+    return trace::stepping();
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// The stop after a single step (R140).
+pub fn stepped(c: &mut Cpu, m: &mut Mem, s: &mut Sys) {
+    #[cfg(target_os = "linux")]
+    trace::step_stop(c, m, s);
+    #[cfg(not(target_os = "linux"))]
+    let _ = (c, m, s);
+}
+
+/// The stop after a traced `execve` (R140).
+pub fn exec_stop(c: &mut Cpu, m: &mut Mem, s: &mut Sys) {
+    #[cfg(target_os = "linux")]
+    trace::exec_stop(c, m, s);
+    #[cfg(not(target_os = "linux"))]
+    let _ = (c, m, s);
 }
 
 /// How many times a thread has given its filters to every thread (`TSYNC`).
@@ -520,9 +546,25 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys) -> Option<Exit> {
         c.rip = c.rip.wrapping_sub(2);
         return None;
     }
+    // A tracer's stop at the call's entry (R140), before the filters as the kernel's
+    // is: the tracer may change the call and its arguments, or make it none (-1).
+    #[allow(unused_mut)]
+    let mut number = c.reg[RAX];
+    #[cfg(target_os = "linux")]
+    let at_calls = trace::at_calls();
+    #[cfg(target_os = "linux")]
+    if at_calls {
+        let args = [c.reg[RDI], c.reg[RSI], c.reg[RDX], c.reg[R10], c.reg[R8], c.reg[R9]];
+        number = trace::entry_stop(c, m, s, number, args);
+        if number == u64::MAX {
+            if trace::at_calls() {
+                trace::exit_stop(c, m, s, number);
+            }
+            return None;
+        }
+    }
     let (a, b, d) = (c.reg[RDI], c.reg[RSI], c.reg[RDX]);
     let (e, f, g) = (c.reg[R10], c.reg[R8], c.reg[R9]);
-    let number = c.reg[RAX];
     // The guest's filters of calls first, as the kernel's come before the call.
     if s.seccomp.on() || SECCOMP_GIVEN.load(std::sync::atomic::Ordering::Acquire) != s.seccomp_seen {
         if let Some(done) = filtered(c, m, s, number, [a, b, d, e, f, g]) {
@@ -564,6 +606,8 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys) -> Option<Exit> {
         #[cfg(target_os = "linux")]
         67 => shmdt(m, s, a),
         317 => seccomp_call(m, s, a, b, d),
+        #[cfg(target_os = "linux")]
+        101 => trace::request(m, s, c, a, b, d, e),
         #[cfg(target_os = "linux")]
         206 => io_setup(m, s, a, b),
         #[cfg(target_os = "linux")]
@@ -607,6 +651,11 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys) -> Option<Exit> {
     };
     if said {
         eprintln!("r64m: call {} {number} = {:#x}", thread_number(), c.reg[RAX] as i64);
+    }
+    // And at its exit, if the tracer went on from its entry to stop there.
+    #[cfg(target_os = "linux")]
+    if at_calls && trace::at_calls() {
+        trace::exit_stop(c, m, s, number);
     }
     #[cfg(target_os = "linux")]
     if let Some(during) = s.waited_with.take() {

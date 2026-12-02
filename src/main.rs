@@ -46,7 +46,14 @@ enum Went {
 /// The guest goes on by one step: an instruction of the interpreter's, or as far as
 /// blocks take it.
 fn one(c: &mut cpu::Cpu, mem: &mut mem::Mem, blocks: &mut Option<jit::run::Jit>) -> Result<Went, cpu::Stop> {
+    // A tracer's single step is one instruction of the interpreter's (R140).
+    let stepping = sys::stepping();
     match blocks {
+        _ if stepping && c.kick != 0 => Ok(Went::Signal),
+        _ if stepping => cpu::step(c, mem).map(|step| match step {
+            cpu::Step::Next => Went::Next,
+            cpu::Step::Syscall => Went::Syscall,
+        }),
         None if c.kick != 0 => Ok(Went::Signal),
         None => cpu::step(c, mem).map(|step| match step {
             cpu::Step::Next => Went::Next,
@@ -89,6 +96,7 @@ fn stopped(stop: cpu::Stop, c: &mut cpu::Cpu, mem: &mut mem::Mem, system: &mut s
         }
         cpu::Stop::Protection => "an instruction the CPU refuses".to_string(),
         cpu::Stop::NotWritten(bytes) => format!("an instruction not written yet: {bytes}"),
+        cpu::Stop::Breakpoint => "a breakpoint (INT3) that nothing handles".to_string(),
         cpu::Stop::Again => unreachable!("an instruction to be run again is run again where it stands"),
     };
     eprintln!("r64m: at {:#x} after {} instructions: {what}", c.rip, c.steps);
@@ -111,8 +119,13 @@ fn thread(mut c: cpu::Cpu, mut mem: mem::Mem, mut system: sys::Sys) {
     sys::attend(&mut c);
     loop {
         mem.sync();
+        let stepping = sys::stepping();
         match one(&mut c, &mut mem, &mut blocks) {
-            Ok(Went::Next) => {}
+            Ok(Went::Next) => {
+                if stepping {
+                    sys::stepped(&mut c, &mut mem, &mut system);
+                }
+            }
             Ok(Went::Signal) => sys::deliver(&mut c, &mut mem, &mut system),
             Ok(Went::Syscall) => {
                 match sys::call(&mut c, &mut mem, &mut system) {
@@ -128,11 +141,16 @@ fn thread(mut c: cpu::Cpu, mut mem: mem::Mem, mut system: sys::Sys) {
                     }
                     None => {}
                 }
-                if let (Some((start, end)), Some(blocks)) = (system.changed.take(), &mut blocks) {
-                    blocks.guest_changed(start, end, &mut mem);
+                if stepping {
+                    sys::stepped(&mut c, &mut mem, &mut system);
                 }
             }
             Err(stop) => stopped(stop, &mut c, &mut mem, &mut system),
+        }
+        // What a call, or a tracer at a stop, changed of the guest's memory: blocks
+        // made from it are forgotten.
+        if let (Some((start, end)), Some(blocks)) = (system.changed.take(), &mut blocks) {
+            blocks.guest_changed(start, end, &mut mem);
         }
     }
 }
@@ -263,6 +281,9 @@ fn main() {
     // The filters of calls a program had when it started this one (R139): not the
     // options' to carry on, but what the program has then.
     let seccomp = args.iter().take_while(|a| a.starts_with("--")).position(|a| a.starts_with("--seccomp=")).map(|i| args.remove(i)["--seccomp=".len()..].to_string());
+    // Started by a traced `execve` (R140): not the options' to carry on.
+    let traced = args.iter().take_while(|a| a.starts_with("--")).position(|a| a == "--traced").map(|i| args.remove(i)).is_some();
+    own_options.retain(|o| o != "--traced");
     own_options.retain(|o| !o.starts_with("--seccomp="));
     let cache = cache.or_else(|| {
         let dir = std::env::var("R64M_CACHE").ok().filter(|d| !d.is_empty())?;
@@ -465,10 +486,20 @@ fn main() {
     MODE.set(Mode { jit, check: jit_check, hot: if jit_now { 1 } else { jit_hot.unwrap_or(jit::run::HOT) } }).ok();
     system.thread = Some(thread);
     sys::attend(&mut c);
+    // A program started by a traced `execve` stops for its tracer before its first
+    // instruction (R140).
+    if traced {
+        sys::exec_stop(&mut c, &mut mem, &mut system);
+    }
     let code = loop {
         mem.sync();
+        let stepping = sys::stepping();
         match one(&mut c, &mut mem, &mut blocks) {
-            Ok(Went::Next) => {}
+            Ok(Went::Next) => {
+                if stepping {
+                    sys::stepped(&mut c, &mut mem, &mut system);
+                }
+            }
             Ok(Went::Signal) => sys::deliver(&mut c, &mut mem, &mut system),
             Ok(Went::Syscall) => {
                 // The exit that ends a program is not a line of the trace: there is
@@ -481,16 +512,20 @@ fn main() {
                     Some(sys::Exit::Thread(code)) => break code,
                     None => {}
                 }
-                // Blocks made from pages the call unmapped, mapped over or protected
-                // otherwise are of what is no longer there (ADR 0016, point 2).
-                if let (Some((start, end)), Some(blocks)) = (system.changed.take(), &mut blocks) {
-                    blocks.guest_changed(start, end, &mut mem);
+                if stepping {
+                    sys::stepped(&mut c, &mut mem, &mut system);
                 }
             }
             Err(stop) => {
                 lines.flush().ok();
                 stopped(stop, &mut c, &mut mem, &mut system);
             }
+        }
+        // Blocks made from pages a call unmapped, mapped over or protected otherwise
+        // are of what is no longer there (ADR 0016, point 2); and of what a tracer
+        // wrote at a stop (R140).
+        if let (Some((start, end)), Some(blocks)) = (system.changed.take(), &mut blocks) {
+            blocks.guest_changed(start, end, &mut mem);
         }
         if trace {
             let mut line = trace_line(&mut lines, &c);

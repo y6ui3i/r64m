@@ -529,6 +529,8 @@ fn fork(c: &mut Cpu, m: &mut Mem, s: &mut Sys, flags: u64, stack: u64, parent_ti
             // A child has no robust list until it says one (the kernel gives it
             // none), and its parent's threads are not in it.
             s.proc().robust.clear();
+            // Nor is it traced, or a tracer of its parent's tracees (R140).
+            super::trace::forked();
             Ok(0)
         }
         pid => {
@@ -871,6 +873,55 @@ fn io_cancel(m: &mut Mem, context: u64, request: u64, result: u64) -> Result<u64
     Ok(got)
 }
 
+/// `wait4` (R140): a stop of a process r64m traces for the guest is what the guest
+/// is to be told of it, or none and the wait goes on; another is as the host says.
+fn wait4(m: &mut Mem, pid: u64, status: u64, options: u64, usage: u64) -> Result<u64, u64> {
+    let usage = buf(m, usage, if usage == 0 { 0 } else { 144 })?;
+    loop {
+        let mut st: i32 = 0;
+        let r = raw(libc::SYS_wait4, [pid, &mut st as *mut i32 as u64, options, usage, 0, 0])?;
+        if r != 0 {
+            let tid = r as i32;
+            if st & 0xff == 0x7f {
+                match super::trace::classify(tid, st) {
+                    Some(told) => st = told,
+                    None => continue,
+                }
+            } else {
+                super::trace::gone(tid);
+            }
+            if status != 0 {
+                m.write_u32(status, st as u32).map_err(|_| EFAULT)?;
+            }
+        }
+        return Ok(r);
+    }
+}
+
+/// `waitid` (R140): the same, for what it says of a stop of a tracee (CLD_TRAPPED).
+fn waitid(m: &mut Mem, kind: u64, id: u64, info: u64, options: u64, usage: u64) -> Result<u64, u64> {
+    let usage = buf(m, usage, if usage == 0 { 0 } else { 144 })?;
+    loop {
+        let mut si = [0u8; 128];
+        let r = raw(libc::SYS_waitid, [kind, id, si.as_mut_ptr() as u64, options, usage, 0])?;
+        let code = i32::from_le_bytes(si[8..12].try_into().expect("four"));
+        let tid = i32::from_le_bytes(si[16..20].try_into().expect("four"));
+        if code == 4 && tid != 0 {
+            let status = i32::from_le_bytes(si[24..28].try_into().expect("four"));
+            match super::trace::classify(tid, status << 8 | 0x7f) {
+                Some(told) => si[24..28].copy_from_slice(&(told >> 8).to_le_bytes()),
+                None => continue,
+            }
+        } else if matches!(code, 1..=3) {
+            super::trace::gone(tid);
+        }
+        if info != 0 {
+            m.write_bytes(info, &si).map_err(|_| EFAULT)?;
+        }
+        return Ok(r);
+    }
+}
+
 /// `get_robust_list`: where a thread's list is and how long its head, for a thread
 /// of this process (0: the one that asks). Of another process's it is not said: its
 /// addresses are of that process's memory.
@@ -983,6 +1034,11 @@ fn execve_of(m: &Mem, s: &Sys, name: Vec<u8>, argv: u64, envp: u64) -> Result<u6
     let mut args: Vec<CString> = vec![CString::new(s.exe.as_bytes()).map_err(|_| EINVAL)?];
     for option in &s.options {
         args.push(CString::new(option.as_bytes()).map_err(|_| EINVAL)?);
+    }
+    // A traced program stops after its `execve` (R140): the r64m it is started in
+    // is told so.
+    if super::trace::traced() {
+        args.push(c"--traced".to_owned());
     }
     // The guest's filters of calls go on into the program it starts (R139).
     if s.seccomp.on() {
@@ -1605,7 +1661,7 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
         // restart_syscall is the kernel's own, for a call a signal broke off; asked
         // for with none broken off, it says so.
         219 => Err(libc::EINTR as u64),
-        61 => same(m, libc::SYS_wait4, 0b1010),
+        61 => wait4(m, a[0], a[1], a[2], a[3]),
         // A signal the process sends itself that will end it (`abort` does): its
         // threads' robust lists are walked first, since nothing of r64m runs after
         // (R133).
@@ -1657,7 +1713,7 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
             }
             Ok(signal)
         })(),
-        247 => same(m, libc::SYS_waitid, 0b1_0100),
+        247 => waitid(m, a[0], a[1], a[2], a[3], a[4]),
         _ => return None,
     })
 }
