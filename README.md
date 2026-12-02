@@ -248,7 +248,9 @@ asked for it until then, is still taken). Programs that need files of their own,
 dynamic linker among them, are run where those files are: in the image's container,
 as the next section has it.
 
-Everything here is Rust; nothing is added in another language (0012). The toolchain's
+Everything here is Rust; nothing is added in another language (0012), but for
+tests that are programs for a guest, which may be files in C (`tests/c`) or Python
+(`tests/py`), each with the real machine's answer (0023). The toolchain's
 version is fixed in `rust-toolchain.toml`, and the versions of the two crates from
 outside in `Cargo.lock` ([0009](docs/adr/0009-two-crates.md)).
 

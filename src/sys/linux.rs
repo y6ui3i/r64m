@@ -370,6 +370,64 @@ fn pselect(m: &Mem, a: [u64; 6]) -> Result<u64, u64> {
 
 /// `alarm`, which arm64 does not have: the real-time timer set once, in seconds;
 /// what was left of the one before is the answer.
+/// `semctl` (R132). What it is given fourth is a number, an address, or nothing, by
+/// the command. What the kernel says of a set (IPC_STAT and its kin) is not laid
+/// out the same on the two: after the 48 bytes of whose it is, x86-64 has a word
+/// of nothing after each of the two times, and arm64 has the times side by side;
+/// then both have how many semaphores and two words of nothing.
+fn semctl(m: &mut Mem, a: [u64; 6]) -> Result<u64, u64> {
+    const IPC_RMID: u64 = 0;
+    const IPC_SET: u64 = 1;
+    const IPC_STAT: u64 = 2;
+    const IPC_INFO: u64 = 3;
+    const GETPID: u64 = 11;
+    const GETVAL: u64 = 12;
+    const GETALL: u64 = 13;
+    const GETNCNT: u64 = 14;
+    const GETZCNT: u64 = 15;
+    const SETVAL: u64 = 16;
+    const SETALL: u64 = 17;
+    const SEM_STAT: u64 = 18;
+    const SEM_INFO: u64 = 19;
+    const SEM_STAT_ANY: u64 = 20;
+    let (set, which, command, fourth) = (a[0], a[1], a[2] & 0xffff_ffff, a[3]);
+    let call = |fourth: u64| raw(libc::SYS_semctl, [set, which, command, fourth, 0, 0]);
+    match command {
+        IPC_RMID | GETPID | GETVAL | GETNCNT | GETZCNT => call(0),
+        SETVAL => call(fourth & 0xffff_ffff),
+        // The values of all of a set, 16 bits each: as many as the set has, which
+        // the kernel knows and r64m asks.
+        GETALL | SETALL => {
+            let mut host = [0u64; 11];
+            raw(libc::SYS_semctl, [set, 0, IPC_STAT, host.as_mut_ptr() as u64, 0, 0])?;
+            buf(m, fourth, host[8].saturating_mul(2)).and_then(call)
+        }
+        // Ten numbers of 32 bits.
+        IPC_INFO | SEM_INFO => buf(m, fourth, 40).and_then(call),
+        IPC_STAT | SEM_STAT | SEM_STAT_ANY => {
+            buf(m, fourth, 104)?;
+            let mut host = [0u64; 11];
+            let answer = call(host.as_mut_ptr() as u64)?;
+            let guest = [host[0], host[1], host[2], host[3], host[4], host[5], host[6], 0, host[7], 0, host[8], 0, 0];
+            for (i, word) in guest.into_iter().enumerate() {
+                m.write_u64(fourth + 8 * i as u64, word).map_err(|_| EFAULT)?;
+            }
+            Ok(answer)
+        }
+        // Whose it is and its mode are taken from the first 48 bytes; the rest is
+        // not read by the kernel.
+        IPC_SET => {
+            buf(m, fourth, 104)?;
+            let mut host = [0u64; 11];
+            for (i, word) in host.iter_mut().enumerate().take(6) {
+                *word = m.read_u64(fourth + 8 * i as u64).map_err(|_| EFAULT)?;
+            }
+            call(host.as_mut_ptr() as u64)
+        }
+        _ => Err(EINVAL),
+    }
+}
+
 fn alarm(seconds: u64) -> Result<u64, u64> {
     let new = [0u64, 0, seconds, 0];
     let mut old = [0u64; 4];
@@ -828,6 +886,20 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
         // SHM_UNLOCK) have nothing to say or be told: the third is not looked at.
         31 if matches!(a[1], 0 | 11 | 12) => raw(libc::SYS_shmctl, [a[0], a[1], 0, 0, 0, 0]),
         31 => p(m, a[2]).and_then(|about| raw(libc::SYS_shmctl, [a[0], a[1], about, 0, 0, 0])),
+        // System V's semaphores (R132). A set is the kernel's, as a segment is: what
+        // a process took with SEM_UNDO is given back by the kernel when the process
+        // ends, a guest's process being one of the host's. The operations are three
+        // words of 16 bits each on both.
+        64 => raw(libc::SYS_semget, a),
+        65 => buf(m, a[1], a[2].saturating_mul(6)).and_then(|ops| raw(libc::SYS_semop, [a[0], ops, a[2], 0, 0, 0])),
+        220 => buf(m, a[1], a[2].saturating_mul(6)).and_then(|ops| buf(m, a[3], if a[3] == 0 { 0 } else { 16 }).and_then(|limit| raw(libc::SYS_semtimedop, [a[0], ops, a[2], limit, 0, 0]))),
+        66 => semctl(m, a),
+        // And its message queues: a message is a word for its type and then its
+        // bytes, and what the kernel says of a queue is laid out the same on both.
+        68 => raw(libc::SYS_msgget, a),
+        69 => buf(m, a[1], a[2].saturating_add(8)).and_then(|message| raw(libc::SYS_msgsnd, [a[0], message, a[2], a[3], 0, 0])),
+        70 => buf(m, a[1], a[2].saturating_add(8)).and_then(|message| raw(libc::SYS_msgrcv, [a[0], message, a[2], a[3], a[4], 0])),
+        71 => p(m, a[2]).and_then(|about| raw(libc::SYS_msgctl, [a[0], a[1], about, 0, 0, 0])),
         // msync: the pages are the host's, and where they are a file's the host
         // knows which.
         26 => buf(m, a[0], a[1]).and_then(|at| raw(libc::SYS_msync, [at, a[1], a[2], 0, 0, 0])),

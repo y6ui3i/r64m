@@ -55,9 +55,9 @@ enum Image {
 /// The files of cases (`tests/container/*.txt`) and the image each was taken in.
 /// A file is chosen by its name as a filter of the tests' names.
 const SUITES: [(&str, Image, &[&str]); 17] = [
-    ("gcc", Image::Built("gcc"), &["busybox::", "shell::", "gcc::", "threads::"]),
+    ("gcc", Image::Built("gcc"), &["busybox::", "shell::", "gcc::", "threads::", "shared::"]),
     // The same programs of threads and fork with the GNU C library (R065).
-    ("glibc", Image::Built("glibc"), &["threads::"]),
+    ("glibc", Image::Built("glibc"), &["threads::", "shared::"]),
     ("python", Image::Hub("python@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90"), &["python::"]),
     ("redis", Image::Hub("redis@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3"), &["redis::"]),
     ("goal", Image::Built("goal"), &["goal::"]),
@@ -276,6 +276,11 @@ fn suite(stage: &Path, image: &str, filter: &str, ways: &str) -> (bool, String) 
     let mut c = Command::new("docker");
     c.args(["run", "--rm", "--platform", "linux/amd64", "-e", "R64M_BIN=/r/r64m", "-e"]);
     c.arg(format!("R64M_WAYS={ways}"));
+    // How long a case may take, where the one who runs the suites says another
+    // limit than the test's own (`R64M_CASE_SECONDS`, as the test reads it).
+    if let Ok(seconds) = std::env::var("R64M_CASE_SECONDS") {
+        c.args(["-e", &format!("R64M_CASE_SECONDS={seconds}")]);
+    }
     c.arg("-v").arg(format!("{}:/r:ro", stage.display()));
     c.args(["--entrypoint", "/r/container", image, filter]);
     let said = format!("xtask: {c:?}\n");

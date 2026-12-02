@@ -10508,3 +10508,187 @@ other languages, r64m itself Rust alone); then, in this order: a mutex in
 shared memory between processes, with the semaphores, the shared mappings and
 what threads share; robust mutexes, which r64m has not, built and tested;
 `fork`'s corners; the edges of memory.
+
+## R130: what processes and threads share, as tests (2026-12-01)
+
+R129's suite had PostgreSQL's `initdb` fail once by the checked JIT and nothing to
+say why. There is no test of memory shared between processes, of a lock in it, or
+of what x86-64 promises about the order one thread sees another's stores in. The
+owner (2026-12-01): tests of exclusion, of shared memory, of threads and of
+`fork`; a mutex in shared memory among them; and as files in C (ADR 0023).
+
+- **The tests**, seven programs in `tests/c`, each compiled where it runs (GCC of
+  the Alpine image with musl, and of the Debian image with glibc) and held to
+  what hal printed, three times in each image and the same all six:
+  `shared_mutex` (four processes, a mutex in memory they share, a counter read
+  and written back under it 10,000 times each), `shared_cond` (a mutex and a
+  condition variable there, a process and its child taking turns),
+  `shared_sem` (semaphores there: a turn passed, and one that lets one of four
+  in), `sysv` (System V's shared memory and semaphores), `posix_shm`
+  (`shm_open` and `sem_open`, opened again by name in the children),
+  `shared_file` (a file mapped shared by two processes, and privately),
+  `threads_share` (a value handed between threads; two stores seen in their
+  order, three million of them; `__thread`; two bytes side by side; `pthread_once`;
+  a pointer into another's stack).
+- **Of the stores' order**: hal says the second store was seen without the first
+  0 times; the same program built for arm64 and run on the Mac itself says
+  30,051 times. That is the difference r64m is to hide when a process has more
+  than one thread, and the test can see it.
+- **Hypothesis**: all seven pass by the interpreter and by the JIT. By the
+  checked JIT those whose processes write the same memory at once
+  (`shared_mutex`, `shared_sem`, `sysv`, `posix_shm`) may be said to differ
+  where nothing is wrong, the check running a block's instructions twice with
+  another process's store between: that is R129's guess about `initdb`, and
+  this is what would show it.
+- **Next move for each result**: one fails by the JIT or by the interpreter →
+  r64m is wrong there: found and put right before anything else. Only the
+  checked JIT fails, with a difference in shared memory → the check is what is
+  wrong, and it is made not to hold a block to memory that is shared between
+  processes (how, to be worked out with what it prints). All pass by the three
+  ways → the guess about `initdb` has nothing for it, and that failure stays
+  not understood; the next card is robust mutexes all the same.
+- **Cut-off**: today.
+
+**Result (2026-12-02): by the interpreter and by the JIT, six of the seven are what hal printed, in both images; `sysv` is not, by any way: r64m has no System V semaphores. By the checked JIT four more fail, and the guess about `initdb` is shown.**
+
+Each of the seven by the three ways, in the Alpine image and the Debian one (the
+same in both):
+
+| | interpreter | JIT | checked JIT |
+|---|---|---|---|
+| `shared_mutex` | as hal | as hal | **fails** |
+| `shared_cond` | as hal | as hal | **fails** (does not end) |
+| `shared_sem` | as hal | as hal | **fails** (does not end) |
+| `posix_shm` | as hal | as hal | **fails** |
+| `shared_file` | as hal | as hal | as hal |
+| `threads_share` | as hal | as hal | as hal |
+| `sysv` | **fails** | **fails** | **fails** |
+
+- **Exclusion between processes, and what threads share, are right** by the two
+  ways a program is really run by: a mutex, a condition variable and semaphores
+  in shared memory, POSIX shared memory and a named semaphore, a file mapped
+  shared and private. And two stores are seen in their order: 0 times out of
+  three million was the second seen without the first, where the Mac's own
+  processor shows it 30,051 times: what r64m does for a process with more than
+  one thread holds here.
+- **`sysv`**: `semget: Function not implemented`. r64m answers ENOSYS to System
+  V's semaphores (`semget`, `semop`, `semctl`, `semtimedop`). It has the shared
+  memory (R048). Counted while at it: of 278 system calls of x86-64 with names
+  looked for, r64m's tables have 174; 104 are answered ENOSYS, among them the
+  message queues of both kinds, robust lists, the scheduling calls, POSIX
+  timers, inotify, extended attributes, `memfd_create`, `mlock`. (The count is
+  by a script reading the tables' numbers and may be off by a few.) The owner
+  (2026-12-02): what is missing is to be written, properly. System V's
+  semaphores and message queues first, then by kind, each with tests held to
+  hal.
+- **The checked JIT and memory that processes share do not go together**, as
+  guessed. By hand, `shared_mutex` under `--jit-check`: `the block of 4
+  instructions ([31, c0, 87, 07, ...]): the interpreter -> the block: RAX 0x2
+  -> 0x1`, and of another block `memory at 0x7fe7fbf000: 0x2 -> Ok(0)`: XCHG
+  on the lock's word, run once by the interpreter and once by the block, with
+  another process's store between. `posix_shm`: its four children stopped so,
+  and the counter was 162 of 8,000. It is worse than a false alarm: the check
+  puts memory back as it was between its two runs, so another process sees a
+  lock taken, let go and taken again, and may take it between. For a process
+  with more than one thread the check is already left out for this reason
+  (`Mem::is_shared`); a process that shares memory with other processes was
+  not thought of. PostgreSQL's processes share theirs: R129's one failure of
+  `initdb` in six runs is of this kind, as far as can be said without having
+  seen that run's words.
+- **The harness** (found by this run standing for four hours): a case's
+  process that stopped left its child waiting for it, the child held the
+  pipes, and the harness read them for ever, its limit of time being only on
+  the process it started. Whatever a case leaves is ended with it now. The
+  limit can be told to the container (`R64M_CASE_SECONDS` to `cargo xtask
+  container`); it was said on the host once and did not reach it, and a case
+  stood for twenty minutes before that was seen (the owner saw both; I had
+  not looked).
+- A case may be said to wait (`! waits WAY: WHY` after its command): shown as
+  ignored with the reason in its name. For `sysv` until the semaphores are
+  there; not for the four of the check, which the next card puts right.
+
+## R131: the check does not hold a block to memory that other processes write (2026-12-02)
+
+- **What is changed**: a process that has mapped memory shared and writable
+  (`mmap` with MAP_SHARED and PROT_WRITE, or `shmat` not read-only) runs its
+  blocks unchecked from then on, as one with more than one thread does: the
+  mark is the process's, goes to its children with `fork`, and is not taken
+  back when the mapping is. How many blocks were run unchecked for either
+  reason is counted, and said as the process ends when it is not none, so that
+  "passed by the checked JIT" says how much of it was checked.
+- **Hypothesis**: `shared_mutex`, `shared_cond`, `shared_sem` and `posix_shm`
+  pass by the checked JIT; the container suites pass by it as before, and
+  `initdb` among them every time (which six runs could not show, five of six
+  having passed before).
+- **What is lost, said**: the blocks of such a process are not held to the
+  interpreter at all, though most touch no shared memory. To check those that
+  do not would need the check to know, as an instruction runs, that its
+  address is in such a mapping, and to give the block up then: more than this
+  card does.
+- **Next move for each result**: the four pass → the marks are not needed for
+  them, and R132 is System V's semaphores and message queues. One still fails
+  → what it prints says what else two processes share that this does not see.
+- **Cut-off**: today.
+
+**Result (2026-12-02): the four pass by the checked JIT, in both images.** The
+seven again by the three ways, in the Alpine image and the Debian one: 18 of 18
+that are run pass (`sysv` waits, marked so). `shared_mutex`, `shared_cond`,
+`shared_sem` and `posix_shm` by the checked JIT end as hal's do. Whether
+`initdb` fails no more is for the suites to say over many runs, not one.
+
+## R132: System V's semaphores and message queues (2026-12-02)
+
+The owner (2026-12-02): `semget` is to be written, and what is missing is to be
+written properly.
+
+- **What is changed**: `semget`, `semop`, `semtimedop`, `semctl`; `msgget`,
+  `msgsnd`, `msgrcv`, `msgctl`. They are the host kernel's own, a guest's
+  process being one of the host's: a set or a queue is the kernel's, what a
+  process took with SEM_UNDO the kernel gives back when it ends, one who waits
+  is woken by the kernel. What r64m does is hand addresses over, and one
+  translation: what the kernel says of a set of semaphores (IPC_STAT, SEM_STAT,
+  SEM_STAT_ANY, and IPC_SET the other way) is laid out differently on the two,
+  x86-64 having a word of nothing after each of its two times. A queue's and a
+  segment's are the same on both (by the kernel's headers; the tests say).
+- **The tests**, two more programs in `tests/c` with hal's answers (three times
+  in each image, the same all six): `sysv_sem` (a set of three; SETALL and
+  GETALL; IPC_STAT's fields before and after an operation; two operations as
+  one act; one refused with IPC_NOWAIT, with nothing of it done, and one timed
+  out; SEM_UNDO given back when a child ends; who waits for zero and for more;
+  IPC_INFO; the set removed under one who waits), `sysv_msg` (messages taken
+  by type, the lowest up to a type, any but a type; one too long, refused and
+  cut; none there; IPC_STAT and IPC_SET; a child's message waited for; the
+  queue removed under one who waits). And `sysv` of R130, which waited.
+- **Hypothesis**: the three pass by the three ways in both images.
+- **Next move for each result**: a field of IPC_STAT is not hal's → the layout
+  is not what was read from the headers: looked at byte by byte against hal.
+  All pass → the next kind of what is missing (robust lists, which need r64m
+  to do the kernel's part; then the scheduling calls).
+- **Cut-off**: today.
+
+**Result (2026-12-02): the three pass by the three ways in both images. And every suite: 459 of 459.**
+
+- `sysv`, `sysv_sem` and `sysv_msg` are what hal printed, by the interpreter,
+  the JIT and the checked JIT, in the Alpine image and the Debian one. What
+  IPC_STAT says of a set of semaphores (how many, the mode, whose, that no
+  operation had been and then that one had) is hal's: the layout read from the
+  headers is the one. SEM_UNDO is given back when a child ends; one who waits
+  is counted and is woken; a set or a queue removed under one who waits ends
+  its wait with the error hal's has.
+- `tests/c` has nine programs, each run by the three ways in two images: 54
+  cases, all passing.
+- `cargo xtask ci` passes. **`cargo xtask container`: 459 pass, 0 fail** (405
+  that were there and these 54), at one run, with nothing else running;
+  `initdb` among them. One run: R129's failure was one in six, so this says
+  little of it yet, and it is to be watched over the runs to come.
+- Not done: SEM_STAT, SEM_STAT_ANY and IPC_SET of semaphores are written and
+  no test asks them; MSG_STAT, MSG_INFO and MSG_COPY likewise. The line that
+  says how many blocks ran unchecked was not looked for in a suite's words
+  (they are shown only for a case that fails).
+
+**Next**, by the owner's word (2026-12-02): everything found missing is
+written, each kind with tests held to hal: robust lists; the scheduling calls
+and the locking of memory; the calls of files; those of identity, namespaces
+and signals to processes; timers and POSIX message queues. And what is to be
+refused on purpose is said with why, where now it is only not known. Before
+that the ledger is divided, fifty cards to a file (the owner, the same day).
