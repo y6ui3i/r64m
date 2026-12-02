@@ -524,3 +524,39 @@ uname: Linux x86_64
 /proc/self/mem written: 8 bytes, the word now 0x55aa
 /proc/self/mem by lseek and read: 8 bytes, 0x55aa
 ? 0
+$c futex_ops
+FUTEX_WAIT for a value not there: errno 11
+FUTEX_WAIT for 20 ms: errno 110
+FUTEX_WAIT_PRIVATE for 20 ms: errno 110
+FUTEX_WAIT_BITSET until a moment of CLOCK_MONOTONIC: errno 110
+FUTEX_WAIT_BITSET until a moment of CLOCK_REALTIME: errno 110
+FUTEX_WAIT_BITSET with no bits: errno 22
+FUTEX_WAKE with none waiting: 0
+FUTEX_WAKE 1 of 3: 1
+FUTEX_WAKE all: 2
+  woken: 3
+FUTEX_WAKE_BITSET of bit 2: 1
+FUTEX_WAKE_BITSET of bit 4: 0
+FUTEX_WAKE_BITSET of bit 1: 1
+FUTEX_CMP_REQUEUE with the value not there: errno 11
+FUTEX_CMP_REQUEUE: woken and moved: 3
+FUTEX_WAKE of the second word: 2
+FUTEX_REQUEUE of what is left: 1
+FUTEX_WAKE of the second word: 1
+  woken: 4
+FUTEX_WAKE_OP: 2
+  the second word: 7
+  woken: 2
+FUTEX_LOCK_PI: 0
+  the word is this thread's number: 1
+FUTEX_TRYLOCK_PI by its owner: errno 35
+  another thread waits: the word says so 1, it is inside 0
+FUTEX_UNLOCK_PI: 0
+  the other got it: 0, it was inside 1, the word after 0
+FUTEX_UNLOCK_PI of a word not this thread's: errno 1
+a mutex of priority inheritance, four threads: 40000
+FUTEX_WAKE of a word shared with a child: 1
+  the child: 0
+FUTEX_WAKE_PRIVATE of it (not the same): 0
+futex operation 99: errno 38
+? 0
