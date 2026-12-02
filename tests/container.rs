@@ -28,7 +28,7 @@ const WAYS: [(&str, &[&str]); 3] = [("interpreter", &["--interpret"]), ("jit", &
 /// The C programs a case may name (ADR 0023): each a file of `tests/c`, held here
 /// because the test runs in a container, where the repository is not. A file that
 /// is not in this list is not run.
-const C: [(&str, &str); 25] = [
+const C: [(&str, &str); 34] = [
     ("shared_mutex", include_str!("c/shared_mutex.c")),
     ("shared_cond", include_str!("c/shared_cond.c")),
     ("shared_sem", include_str!("c/shared_sem.c")),
@@ -54,6 +54,15 @@ const C: [(&str, &str); 25] = [
     ("posix_shm", include_str!("c/posix_shm.c")),
     ("shared_file", include_str!("c/shared_file.c")),
     ("threads_share", include_str!("c/threads_share.c")),
+    ("faults", include_str!("c/faults.c")),
+    ("far_addresses", include_str!("c/far_addresses.c")),
+    ("mremap", include_str!("c/mremap.c")),
+    ("fork_advice", include_str!("c/fork_advice.c")),
+    ("maps", include_str!("c/maps.c")),
+    ("file_end", include_str!("c/file_end.c")),
+    ("stack", include_str!("c/stack.c")),
+    ("code_pages", include_str!("c/code_pages.c")),
+    ("fork_memory", include_str!("c/fork_memory.c")),
 ];
 
 /// Where a case's C program is written and compiled.
@@ -237,6 +246,7 @@ fn main() {
         ("threads", include_str!("container/threads.txt")),
         ("shared", include_str!("container/shared.txt")),
         ("calls", include_str!("container/calls.txt")),
+        ("memory", include_str!("container/memory.txt")),
         ("python", include_str!("container/python.txt")),
         ("redis", include_str!("container/redis.txt")),
         ("goal", include_str!("container/goal.txt")),

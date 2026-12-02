@@ -162,3 +162,4 @@ number passes the file's last, a new file is begun.
 - R139: seccomp (2026-12-02)
 - R140: ptrace, as a debugger and strace use it (2026-12-02)
 - R141: each C test compiled once (2026-12-02)
+- R142: the edges of memory (2026-12-02)

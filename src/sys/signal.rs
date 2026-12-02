@@ -395,10 +395,19 @@ pub fn sigreturn(c: &mut Cpu, m: &mut Mem, s: &mut Sys) -> Result<(), u64> {
 pub fn fault(c: &mut Cpu, m: &mut Mem, s: &mut Sys, stop: &Stop) -> Option<bool> {
     // (the signal, its code, the address, the kind of trap, the trap's error code)
     let (signal, code, addr, trap, error) = match stop {
+        // An address that is not canonical (bits 63 to 47 not all the same) is no
+        // page's: the CPU's general protection, which the kernel says as SI_KERNEL
+        // with no address (R142).
+        Stop::Fault(f) if ((f.addr as i64) << 16 >> 16) as u64 != f.addr => (libc::SIGSEGV as u64, 0x80, 0, 13, 0),
         Stop::Fault(f) => {
-            // Not mapped at all, or mapped and not allowed; a write, and from a program.
-            let mapped = m.check(f.addr, 1, Access::Read).is_ok();
-            (libc::SIGSEGV as u64, if mapped { 2 } else { 1 }, f.addr, 14, 4 | (f.access == Access::Write) as u64 * 2 | mapped as u64)
+            // Where nothing is mapped, SEGV_MAPERR; where something is and the access
+            // is not allowed, PROT_NONE too, SEGV_ACCERR (R142: PROT_NONE was said
+            // to be MAPERR). The trap's error code: a page that may be read is
+            // present; a write; from a program.
+            let regions = m.regions();
+            let mapped = regions.get(regions.partition_point(|r| r.end <= f.addr)).is_some_and(|r| r.start <= f.addr);
+            let present = m.check(f.addr, 1, Access::Read).is_ok();
+            (libc::SIGSEGV as u64, if mapped { 2 } else { 1 }, f.addr, 14, 4 | (f.access == Access::Write) as u64 * 2 | present as u64)
         }
         Stop::Divide => (libc::SIGFPE as u64, 1, c.rip, 0, 0),
         Stop::Undefined => (libc::SIGILL as u64, 2, c.rip, 6, 0),

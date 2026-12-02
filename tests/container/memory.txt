@@ -1,0 +1,172 @@
+#! needs /usr/bin/gcc
+# The edges of memory (R142; ADR 0023): C programs of `tests/c`, each compiled
+# where it runs and held to what the real machine printed (hal, 2026-12-02, three
+# times in each of the two images and the same every time, and the same in both).
+# Run in two images, Alpine's with musl and Debian's with glibc.
+$c faults
+read where nothing is: signal 11, code 1, at +12288
+write where nothing is: signal 11, code 1, at +12288
+read of PROT_NONE: signal 11, code 2, at +4104
+write of PROT_NONE: signal 11, code 2, at +4104
+read of read only: no fault
+  (and it read: 0)
+write of read only: signal 11, code 2, at +8208
+call where nothing is: signal 11, code 1, at +12288
+call of what may not be run: signal 11, code 2, at +0
+call of PROT_NONE: signal 11, code 2, at +4096
+call of read only: signal 11, code 2, at +8192
+read of address 0: signal 11, code 1, at 0
+load of 2 over the edge: signal 11, code 2, at +4096
+store of 2 over the edge: signal 11, code 2, at +4096
+  bytes of it written on the first page: 0 of 1
+load of 4 over the edge: signal 11, code 2, at +4096
+store of 4 over the edge: signal 11, code 2, at +4096
+  bytes of it written on the first page: 0 of 2
+load of 8 over the edge: signal 11, code 2, at +4096
+store of 8 over the edge: signal 11, code 2, at +4096
+  bytes of it written on the first page: 0 of 4
+load of 16 over the edge: signal 11, code 2, at +4096
+store of 16 over the edge: signal 11, code 2, at +4096
+  bytes of it written on the first page: 0 of 8
+load of 32 over the edge: signal 11, code 2, at +4096
+store of 32 over the edge: signal 11, code 2, at +4096
+  bytes of it written on the first page: 0 of 16
+store of 8 over the edge onto read only: signal 11, code 2, at +4096
+  bytes of it written on the first page: 0 of 4
+opened by the handler 1 times; the store's first half 4 of 4, second half 4 of 4
+a page closed again in the middle of a loop that writes it: opened 2 times, last byte 1
+? 0
+$c far_addresses
+! waits jit: translated code adds the address to the base of the guest's memory and Arm ignores the top byte: an address that is not canonical reaches a page that is (R142)
+! waits jit_check: translated code adds the address to the base of the guest's memory and Arm ignores the top byte: an address that is not canonical reaches a page that is (R142)
+read of 0x8000000000010000: signal 11, code 128, at 0
+write of 0x8000000000010000: signal 11, code 128, at 0
+read of 0x100000000010000: signal 11, code 128, at 0
+write of 0x100000000010000: signal 11, code 128, at 0
+read of 0xff00000000010000: signal 11, code 128, at 0
+write of 0xff00000000010000: signal 11, code 128, at 0
+read of 0x800000010000: signal 11, code 128, at 0
+write of 0x800000010000: signal 11, code 128, at 0
+read of 0x7ffffffff000: signal 11, code 1, at 0x7ffffffff000
+write of 0x7ffffffff000: signal 11, code 1, at 0x7ffffffff000
+read of 0xffffffffffffe000: signal 11, code 1, at 0xffffffffffffe000
+write of 0xffffffffffffe000: signal 11, code 1, at 0xffffffffffffe000
+the page at 0x10000 holds 0x1234 0
+? 0
+$c maps
+mmap of 0 bytes: EINVAL
+mmap at a place not on a page, fixed: EINVAL
+mmap of a file at an offset not on a page: EINVAL
+mmap of neither private nor shared: EINVAL
+mmap of 2^63 bytes: ENOMEM
+mmap of 2^47 bytes: ENOMEM
+mmap of 2^45 bytes, none of it to be had: ok
+mmap fixed and not over anything, over something: EEXIST
+munmap at a place not on a page: EINVAL
+munmap of 0 bytes: EINVAL
+munmap where nothing is: ok
+mprotect at a place not on a page: EINVAL
+mprotect where nothing is: ENOMEM
+mprotect with a bit that is none: EINVAL
+mprotect of 0 bytes: ok
+mremap to 0 bytes: EINVAL
+mremap where nothing is: EFAULT
+mremap with a flag that is none: EINVAL
+a place asked for, not fixed: given
+MAP_32BIT: below 2 GB
+a page fixed at 0: EPERM
+a page fixed at 0xf000: EPERM
+a page fixed at 0x10000: ok, rw
+a page fixed at 0x7ffffffff000: ENOMEM
+a page fixed at 0x800000000000: ENOMEM
+a page fixed at 0xfffffffffffff000: ENOMEM
+two pages fixed at 0x7fffffffe000: ENOMEM
+mprotect over a hole: ENOMEM; the page before it rw, the page after it rw
+munmap over a hole: ok; the page after it rw
+cut in three:
+  +0 to +4096 rw-p
+  +4096 to +8192 r--p
+  +8192 to +12288 rw-p
+made one again:
+  +0 to +12288 rw-p
+brk up by 3 pages and 100: moved, the last byte rw, the page beyond -
+brk down to 1 page: moved, the page beyond -
+brk below where it began: stays
+brk up over a mapping: stays
+? 0
+$c mremap
+! waits all: mremap copies to a new place where the host could move the mapping itself: it does not grow in place, takes no place asked for, and a shared or a file's mapping is not that after (R142)
+larger where it is, with room: ok, in place, kept, the new end rw
+smaller where it is: ok, in place, the page after it -
+larger where it is, without room: ENOMEM
+larger, and it may move: ok, moved, kept, the old place -
+moved to a place asked for: ok, where asked, kept, the old place -
+moved, the old left: ok, moved, kept; the old place rw and holds ""
+over two mappings: EFAULT
+a shared page made larger: moved
+the child wrote where it has it: the child ended with 0
+  the parent reads where it has it now: 8
+the page added, written: the child was killed by signal 7
+a private mapping of a file made larger: ok, moved
+  it reads f f, and 0 after the file's end, and the page added is signal 7
+? 0
+$c file_end
+! waits all: a page wholly beyond a file's end is the host's SIGBUS in r64m's own reading, and ends r64m (R142)
+private, the last byte of the file: read 97
+private, the byte after it: read 0
+private, the last byte of its page: read 0
+private, the page beyond, read: signal 7, code 2, at +8202
+private, the page beyond, written: signal 7, code 2, at +8202
+shared, the last byte of the file: read 97
+shared, the byte after it: read 0
+shared, the last byte of its page: read 0
+shared, the page beyond, read: signal 7, code 2, at +8202
+shared, the page beyond, written: signal 7, code 2, at +8202
+written after the end through the shared mapping: the file is 5000 bytes, and the byte read as ''
+the file made longer, shared, the page beyond: read 0
+the file made longer, private, the page beyond, written: written
+the file made shorter, shared, the second page: signal 7, code 2, at +4106
+the file made shorter, private, the second page: signal 7, code 2, at +4126
+the file made shorter, private, a page it wrote: signal 7, code 2, at +8212
+a mapping wholly beyond the end: made
+  read: signal 7, code 2, at +0
+? 0
+$c stack
+the first thread's stack used to 7 MB
+  SIGSEGV, code 1, on a stack of its own: yes, deeper than 7 MB
+past the first thread's end, with a handler: ended with 0
+past the first thread's end, with a handler on that stack: killed by signal 11
+a thread's stack of 256 KB used to 200 KB: ok
+  SIGSEGV, code 2, on a stack of its own: yes, deeper than 200 KB
+past a thread's end, with a handler: ended with 0
+? 0
+$c code_pages
+written, made runnable, run 1000 times: 1000
+changed, made runnable again, run 1000 times: 2000
+made read only, called: signal 11, code 2, at +64
+made runnable again, called: 2
+made PROT_NONE, called: signal 11, code 2, at +64
+made writable and not runnable, called: signal 11, code 2, at +64
+writable and runnable, changed by a store and run 1000 times: wrong 0
+code that changes the instruction after it: 5, wrong 0 of 1000
+an instruction over the end onto a page not to be run: signal 11, code 2, at +4096
+and the second page made runnable: 9
+? 0
+$c fork_memory
+a private page written by the child: the child ended with 2
+  the parent's: 1
+a page read only before fork, written: the child was killed by signal 11
+the child made it writable and wrote it: the child ended with 4
+  the parent's: 1, and still read only: the child was killed by signal 11
+MADV_DONTNEED: private 0, shared 11
+a private mapping of a file, written: mine; after MADV_DONTNEED: file
+? 0
+$c fork_advice
+! waits all: madvise is not taken but for MADV_DONTNEED; the host's fork does not know of MADV_DONTFORK and MADV_WIPEONFORK (R142)
+MADV_DONTFORK: 0; MADV_WIPEONFORK: 0
+a page not given to the child, read there: the child was killed by signal 11
+a page wiped in the child, read there: the child ended with 0
+  the parent's: 6 7
+MADV_DOFORK: 0
+the page given to the child again, read there: the child ended with 6
+? 0
