@@ -789,9 +789,20 @@ fn maps_text(regions: &[crate::mem::Region], host: &str, base: u64, size: u64, h
 }
 
 const MAP_SHARED: u64 = 1;
+/// Shared, private, or shared and every flag known (MAP_SHARED_VALIDATE).
+const MAP_TYPE: u64 = 0x0f;
 const MAP_FIXED: u64 = 0x10;
 const MAP_ANONYMOUS: u64 = 0x20;
+const MAP_32BIT: u64 = 0x40;
 const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
+const EPERM: u64 = 1;
+/// The lowest place a mapping may be put: the kernel's `vm.mmap_min_addr` as the
+/// real machine has it (hal's, which is Debian's and Ubuntu's: 64 KB), whatever the
+/// host's is (R142).
+const LOWEST: u64 = 0x1_0000;
+/// The end of what an x86-64 program may have (the kernel's TASK_SIZE): the last
+/// page under 2^47 is no program's.
+const HIGHEST: u64 = (1 << 47) - PAGE;
 
 /// The guest's protection bits are r64m's own: read 1, write 2, run 4.
 fn prot_of(prot: u64) -> Result<u8, u64> {
@@ -805,10 +816,14 @@ pub static COPY_FILES: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 
 fn mmap(m: &mut Mem, s: &mut Sys, addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> Result<u64, u64> {
     let prot = prot_of(prot)?;
-    if len == 0 || len > m.size() || offset % PAGE != 0 {
+    if len == 0 || offset % PAGE != 0 {
         return Err(EINVAL);
     }
-    let size = len.next_multiple_of(PAGE);
+    // Longer than a program may have: ENOMEM, as the kernel says it (R142).
+    let size = len.checked_next_multiple_of(PAGE).filter(|&s| s <= HIGHEST).ok_or(ENOMEM)?;
+    if !matches!(flags & MAP_TYPE, 1..=3) {
+        return Err(EINVAL);
+    }
     let file = flags & MAP_ANONYMOUS == 0;
     // Shared: the host's own shared mapping at the place, where that can be (Linux:
     // R048). Elsewhere a shared mapping is the private copy it was before, but
@@ -824,6 +839,13 @@ fn mmap(m: &mut Mem, s: &mut Sys, addr: u64, len: u64, prot: u64, flags: u64, fd
         if addr % PAGE != 0 {
             return Err(EINVAL);
         }
+        // Past the end of what a program may have, or under the lowest place.
+        if addr > HIGHEST - size {
+            return Err(ENOMEM);
+        }
+        if addr < LOWEST {
+            return Err(EPERM);
+        }
         // "Not over anything": refused where something is, as Linux refuses it.
         if flags & MAP_FIXED_NOREPLACE != 0 {
             m.sync();
@@ -832,6 +854,15 @@ fn mmap(m: &mut Mem, s: &mut Sys, addr: u64, len: u64, prot: u64, flags: u64, fd
             }
         }
         addr
+    } else if let Some(asked) = asked_for(m, addr, size) {
+        // A place asked for, without MAP_FIXED, is the place given if it is free
+        // and may be had (R142: it was never heeded).
+        asked
+    } else if flags & MAP_32BIT != 0 {
+        // Within the second gigabyte, as x86-64's kernel puts it: code that is to
+        // be reached by a jump of 32 bits (R142: it was put anywhere).
+        m.sync();
+        m.free_under(1 << 30, 1 << 31, size).ok_or(ENOMEM)?
     } else {
         place(m, &held, size)?
     };
@@ -860,6 +891,17 @@ fn mmap(m: &mut Mem, s: &mut Sys, addr: u64, len: u64, prot: u64, flags: u64, fd
         s.change(at, at + size);
     }
     Ok(at)
+}
+
+/// The place asked for by a mapping that is not fixed, if it is to be given: on a
+/// page, free, and within what a program may have.
+fn asked_for(m: &mut Mem, addr: u64, size: u64) -> Option<u64> {
+    let at = addr.checked_next_multiple_of(PAGE)?;
+    if addr == 0 || at < LOWEST || at > HIGHEST - size {
+        return None;
+    }
+    m.sync();
+    (!m.mapped_in(at, at + size)).then_some(at)
 }
 
 #[cfg(target_os = "linux")]
