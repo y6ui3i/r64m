@@ -265,3 +265,201 @@ another, after execve: stopped by 5, the status 57f
 KILL ok; then: killed by 9
 DETACH ok; then: ended with 5
 ? 0
+$c prctl_commands
+PR_SET_NAME: 0
+PR_GET_NAME: 0
+  the name: r64m-a-long-nam
+PR_SET_PDEATHSIG: 0
+PR_GET_PDEATHSIG: 0
+  the signal: 10
+PR_GET_DUMPABLE: 1
+PR_SET_DUMPABLE 0: 0
+PR_GET_DUMPABLE: 0
+PR_GET_KEEPCAPS: 0
+PR_SET_KEEPCAPS 1: 0
+PR_GET_KEEPCAPS: 1
+PR_SET_TIMERSLACK 100000: 0
+PR_GET_TIMERSLACK: 100000
+PR_GET_NO_NEW_PRIVS: 0
+PR_SET_CHILD_SUBREAPER 1: 0
+PR_GET_CHILD_SUBREAPER: 0
+  it is: 1
+PR_GET_TID_ADDRESS: 0
+  the address set_tid_address was given: yes
+PR_GET_THP_DISABLE: 0
+PR_SET_THP_DISABLE 1: 0
+PR_GET_THP_DISABLE: 1
+PR_CAPBSET_READ CAP_CHOWN: 1
+PR_CAPBSET_READ CAP_SYS_ADMIN: 0
+PR_CAPBSET_READ 99: errno 22
+PR_GET_TIMING: 0
+PR_GET_TSC: 0
+  it is: 1
+PR_SET_TSC PR_TSC_ENABLE: 0
+PR_SET_VMA anonymous name: 0
+  /proc/self/maps names it: yes
+PR_GET_AUXV: a vector, its length a multiple of 16: yes, as getauxval says: yes
+PR_SVE_GET_VL (Arm's): errno 22
+PR_GET_TAGGED_ADDR_CTRL (Arm's): errno 22
+PR_GET_FP_MODE (MIPS's): errno 22
+prctl 1000: errno 22
+ARCH_GET_FS: 0
+  the thread's pointer to itself there: yes
+ARCH_GET_GS: 0
+  it is: 0
+ARCH_GET_CPUID: 1
+ARCH_GET_XCOMP_SUPP: 0
+  the features: 0x7
+ARCH_GET_XCOMP_PERM: 0
+  the features: 0x7
+arch_prctl 0x9999: errno 22
+? 0
+$c fcntl_commands
+O_RDONLY: F_GETFL 0x8000
+O_WRONLY|O_APPEND: F_GETFL 0x8401
+O_RDWR|O_NONBLOCK|O_SYNC: F_GETFL 0x109802
+O_RDONLY|O_DSYNC|O_NOFOLLOW: F_GETFL 0x29000
+O_DIRECTORY: F_GETFL 0x18000
+O_PATH: F_GETFL 0x200000
+F_SETFL O_APPEND|O_NONBLOCK|O_ASYNC: 0
+  F_GETFL 0x8c02
+F_DUPFD at least 100: 100
+F_DUPFD_CLOEXEC at least 50: 50
+  its F_GETFD: 1
+F_DUPFD_QUERY of a copy: 1
+F_DUPFD_QUERY of another opening: 0
+F_DUPFD at a number too large: errno 22
+F_SETLK a write lock of 20 from 10: 0
+  the child's F_GETLK: type write, from 10 for 20, by the parent: yes
+  the child's F_SETLK over it: refused
+  the child's F_SETLK beside it: taken
+F_SETLK none: 0
+F_OFD_SETLK: 0
+F_OFD_GETLK by another opening: 0
+  type write, pid -1
+F_OFD_SETLK with a pid: errno 22
+F_SETOWN: 0
+F_GETOWN is the process: yes
+F_GETOWN_EX: 0
+  type 1, the process: yes
+F_SETSIG SIGUSR2: 0
+F_GETSIG: 12
+F_SETSIG 100: errno 22
+F_GETPIPE_SZ: 65536
+F_SETPIPE_SZ 70000: 131072
+F_GETPIPE_SZ: 131072
+F_GETPIPE_SZ of a file: errno 9
+F_SETLEASE F_RDLCK: errno 11
+F_GETLEASE: 2
+F_SETLEASE F_UNLCK: errno 11
+F_NOTIFY DN_CREATE: 0
+F_NOTIFY of a file: errno 20
+F_SET_RW_HINT short: 0
+F_GET_RW_HINT: 0
+  it is: 2
+fcntl 9999: errno 22
+? 0
+$c ioctl_commands
+FIONREAD of a pipe: 0
+  waiting: 5
+FIONBIO: 0
+  O_NONBLOCK: yes
+FIOCLEX: 0
+  F_GETFD: 1
+FIONCLEX: 0
+  F_GETFD: 0
+TCGETS of a pipe: errno 25
+FIONREAD of a file: 0
+  to its end: 7
+SIOCINQ: 0
+  waiting: 7
+SIOCOUTQ: 0
+  something not yet read: yes
+grantpt: 0
+unlockpt: 0
+ptsname: /dev/pts/N
+TIOCGPTN: 0
+  its number is the name's: yes
+TCGETS: 0
+  ICANON on, ECHO on, ONLCR on, VMIN 1, VERASE 127
+TCSETS without ECHO: 0
+  ECHO off
+TIOCSWINSZ: 0
+TIOCGWINSZ of the other side: 0
+  24 rows, 80 columns
+FIONREAD of the first side: 0
+  waiting: 4
+TIOCOUTQ: 0
+TCFLSH TCIOFLUSH: 0
+  waiting after: 0
+TCSBRK 1 (tcdrain): 0
+tcdrain: 0
+TCXONC TCOON: 0
+TIOCEXCL: 0
+TIOCGEXCL: 0
+  it is: 1
+TIOCNXCL: 0
+TIOCGSID with no session's terminal: errno 25
+  in a new session, TIOCSCTTY: ok
+  TIOCGSID is the session: yes
+  tcgetpgrp is the group: yes
+TIOCGPTPEER: a descriptor
+  the same terminal: yes
+SIOCGIFINDEX of lo: 0
+  index 1
+SIOCGIFNAME: 0
+  name lo
+SIOCGIFFLAGS: 0
+  up yes, loopback yes, running yes
+SIOCGIFMTU: 0
+  mtu 65536
+SIOCGIFADDR: 0
+  address 127.0.0.1
+SIOCGIFCONF: 0
+  of whole entries: yes, lo among them: yes
+SIOCGIFINDEX of nothing: errno 19
+ioctl 0x7777: errno 25
+? 0
+$c socket_options
+SO_TYPE 1, SO_DOMAIN 2, SO_PROTOCOL 6, SO_ACCEPTCONN 0, SO_ERROR 0
+SO_REUSEADDR 1: then 1
+SO_REUSEPORT 1: then 1
+SO_KEEPALIVE 1: then 1
+SO_PRIORITY 3: then 3
+SO_RCVLOWAT 10: then 10
+SO_MARK 7: then 7
+TCP_NODELAY 1: then 1
+TCP_KEEPIDLE 30: then 30
+TCP_KEEPINTVL 5: then 5
+TCP_KEEPCNT 4: then 4
+IP_TTL 10: then 10
+IP_TOS 16: then 16
+SO_RCVBUF 8192: doubled yes
+SO_SNDBUF 8192: doubled yes
+SO_LINGER: 0
+  then on 1 for 5, 8 bytes
+SO_RCVTIMEO: 0
+  then 1.500000, 16 bytes
+TCP_CONGESTION: 0
+  a name: yes
+SO_BINDTODEVICE lo: 0
+  then lo
+an option of a level that is none: errno 92
+an option that is none: errno 92
+SO_LINGER too short: errno 22
+listening: SO_ACCEPTCONN 1
+  TCP_INFO state 10
+connect: 0
+connected: TCP_INFO state 1, SO_ERROR 0
+  the accepted one inherits TCP_NODELAY 1, SO_KEEPALIVE 1
+SO_PEERCRED: 0
+  this process: yes, uid 0, 12 bytes
+SO_PASSCRED 1: then 1
+IP_MULTICAST_TTL 5: then 5
+IP_MULTICAST_LOOP 0: then 0
+SO_BROADCAST 1: then 1
+IP_RECVTTL 1: then 1
+IP_ADD_MEMBERSHIP: 0
+IP_DROP_MEMBERSHIP: 0
+TCP_NODELAY of datagrams: errno 92
+? 0

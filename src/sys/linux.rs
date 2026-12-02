@@ -149,7 +149,11 @@ fn vector(m: &Mem, number: c_long, fd: u64, list: u64, count: u64, offset: u64) 
 
 /// The `ioctl`s that are handed on: those of a terminal and of a descriptor whose
 /// argument is nothing, a number, or a structure the two kernels lay out alike.
-fn ioctl(m: &Mem, fd: u64, request: u64, arg: u64) -> Result<u64, u64> {
+fn ioctl(m: &mut Mem, fd: u64, request: u64, arg: u64) -> Result<u64, u64> {
+    // The kernel's command is an `unsigned int`: what is above it is not looked
+    // at (R153: musl gives it as an `int`, and one with its top bit set, such as
+    // TIOCGPTN's, came with 32 more bits set and was not known).
+    let request = request & 0xffff_ffff;
     match request {
         // TCGETS, TCSETS, TCSETSW, TCSETSF, TIOCGPGRP, TIOCSPGRP, TIOCGWINSZ,
         // TIOCSWINSZ, FIONREAD, FIONBIO, FIOASYNC; and of a pseudo-terminal's first
@@ -158,6 +162,39 @@ fn ioctl(m: &Mem, fd: u64, request: u64, arg: u64) -> Result<u64, u64> {
         0x5401..=0x5404 | 0x540f | 0x5410 | 0x5413 | 0x5414 | 0x541b | 0x5421 | 0x5452 | 0x8004_5430 | 0x4004_5431 => raw(libc::SYS_ioctl, [fd, request, p(m, arg)?, 0, 0, 0]),
         // FIONCLEX, FIOCLEX.
         0x5450 | 0x5451 => raw(libc::SYS_ioctl, [fd, request, 0, 0, 0, 0]),
+        // A terminal's whose argument is a number or nothing (R153): TCSBRK,
+        // TCXONC, TCFLSH, TIOCEXCL, TIOCNXCL, TIOCSCTTY, TIOCCONS, TIOCNOTTY,
+        // TCSBRKP, TIOCSBRK, TIOCCBRK, TIOCVHANGUP.
+        0x5409..=0x540e | 0x541d | 0x5422 | 0x5425 | 0x5427 | 0x5428 | 0x5437 => raw(libc::SYS_ioctl, [fd, request, arg, 0, 0, 0]),
+        // TIOCGPTPEER: the other side opened, with the flags of `open`.
+        0x5441 => raw(libc::SYS_ioctl, [fd, request, open_flags(arg, true), 0, 0, 0]),
+        // A terminal's whose argument is a place for a number or a structure the
+        // two lay out alike (R153): TCGETA to TCSETAF, TIOCOUTQ (SIOCOUTQ),
+        // TIOCSTI, TIOCMGET to TIOCSSOFTCAR, TIOCPKT, TIOCSETD, TIOCGETD,
+        // TIOCGSID, TIOCGLCKTRMIOS, TIOCSLCKTRMIOS, TIOCGPKT, TIOCGEXCL, TCGETS2 to
+        // TCSETSF2; FIOQSIZE, FIBMAP, FIGETBSZ.
+        0x5405..=0x5408 | 0x5411 | 0x5412 | 0x5415..=0x541a | 0x5420 | 0x5423 | 0x5424 | 0x5429 | 0x5456 | 0x5457 | 0x8004_5438 | 0x8004_5440
+        | 0x802c_542a | 0x402c_542b..=0x402c_542d | 0x5460 | 1 | 2 => raw(libc::SYS_ioctl, [fd, request, p(m, arg)?, 0, 0, 0]),
+        // The network's devices', of a `struct ifreq` with no pointer in it
+        // (R153): SIOCATMARK, SIOCGSTAMP, SIOCGSTAMPNS, SIOCGIFNAME,
+        // SIOCGIFFLAGS, SIOCSIFFLAGS, SIOCGIFADDR, SIOCGIFDSTADDR, SIOCGIFBRDADDR,
+        // SIOCGIFNETMASK, SIOCGIFMETRIC, SIOCGIFMTU, SIOCGIFHWADDR, SIOCGIFINDEX,
+        // SIOCGIFTXQLEN, SIOCGIFMAP.
+        0x8905..=0x8907 | 0x8910 | 0x8913..=0x8915 | 0x8917 | 0x8919 | 0x891b | 0x891d | 0x8921 | 0x8927 | 0x8933 | 0x8942 | 0x8970 => {
+            raw(libc::SYS_ioctl, [fd, request, p(m, arg)?, 0, 0, 0])
+        }
+        // SIOCGIFCONF: the list of devices into a buffer of the guest's, whose
+        // place is in the structure: the structure is the host's, the buffer the
+        // guest's, and its length written back.
+        0x8912 => {
+            let len = m.read_u32(arg).map_err(|_| EFAULT)?;
+            let at = m.read_u64(arg + 8).map_err(|_| EFAULT)?;
+            let host = if at == 0 { 0 } else { buf(m, at, len as u64)? };
+            let mut conf = [len as u64, host];
+            raw(libc::SYS_ioctl, [fd, request, conf.as_mut_ptr() as u64, 0, 0, 0])?;
+            m.write_u32(arg, conf[0] as u32).map_err(|_| EFAULT)?;
+            Ok(0)
+        }
         _ => Err(super::ENOTTY),
     }
 }
@@ -175,7 +212,8 @@ fn fcntl(m: &Mem, fd: u64, cmd: u64, arg: u64) -> Result<u64, u64> {
         // F_SETSIG, F_GETSIG; F_SETLEASE, F_GETLEASE, F_NOTIFY; F_SETPIPE_SZ,
         // F_GETPIPE_SZ; F_ADD_SEALS, F_GET_SEALS (R135: found by `memfd_create`'s
         // seals, which the test asked and were refused): a number, or nothing.
-        10 | 11 | 1024..=1026 | 1031..=1034 => arg,
+        // F_DUPFD_QUERY and F_CREATED_QUERY (R153): a descriptor, or nothing.
+        10 | 11 | 1024..=1028 | 1031..=1034 => arg,
         // F_GETLK, F_SETLK, F_SETLKW, and the three of locks that are an open
         // file's (F_OFD_GETLK and its kin): a structure that is the same on both.
         // F_SETOWN_EX, F_GETOWN_EX: two numbers. The four of hints about how
@@ -234,7 +272,7 @@ fn open(m: &mut Mem, s: &Sys, dir: u64, path: u64, flags: u64, mode: u64) -> Res
                 (p.brk_start, p.brk)
             };
             let host = std::fs::read_to_string("/proc/self/maps").map_err(|e| e.raw_os_error().map_or(EFAULT, |n| n as u64))?;
-            super::maps_text(m.regions(), &host, m.base() as u64, m.size(), heap, m.size() - super::PAGE - 1).into_bytes()
+            super::maps_text(m.regions(), &host, m.base() as u64, m.size(), heap, m.size() - super::PAGE - 1, &s.proc().names.clone()).into_bytes()
         }
         Own::Auxv => s.proc().auxv.clone(),
     };
@@ -1584,6 +1622,50 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
             // a number; PR_SET_NAME and PR_GET_NAME take sixteen bytes.
             2 | 37 => buf(m, a[1], 4).and_then(|to| raw(libc::SYS_prctl, [a[0], to, 0, 0, 0, 0])),
             15 | 16 => buf(m, a[1], 16).and_then(|name| raw(libc::SYS_prctl, [a[0], name, 0, 0, 0, 0])),
+            // PR_GET_TIMING, PR_SET_TIMING, PR_CAPBSET_READ, PR_CAPBSET_DROP,
+            // PR_SET_THP_DISABLE, PR_GET_THP_DISABLE: numbers (R153).
+            13 | 14 | 23 | 24 | 41 | 42 => raw(libc::SYS_prctl, [a[0], a[1], a[2], a[3], a[4], 0]),
+            // PR_GET_TID_ADDRESS: the guest's, which r64m keeps (R153).
+            40 => m.write_u64(a[1], s.clear_tid).map(|()| 0).map_err(|_| EFAULT),
+            // PR_GET_TSC, PR_SET_TSC: x86's, and r64m's to keep (R153). (That RDTSC
+            // then faults is not written.)
+            25 => m.write_u32(a[1], s.proc().tsc).map(|()| 0).map_err(|_| EFAULT),
+            26 if matches!(a[1], 1 | 2) => {
+                s.proc().tsc = a[1] as u32;
+                Ok(0)
+            }
+            26 => Err(EINVAL),
+            // PR_SET_VMA: a name for anonymous memory, kept by r64m (the host's
+            // kernel may have none) and said by `/proc/self/maps` (R153). As the
+            // kernel takes it: on a page, mapped, a name of fewer than 80 bytes that
+            // may be printed and has none of \ ` $ [ ].
+            0x5356_4d41 if a[1] != 0 || a[2] % super::PAGE != 0 => Err(EINVAL),
+            0x5356_4d41 => (|| {
+                let name = if a[4] == 0 {
+                    None
+                } else {
+                    let name = string(m, a[4], 80).map_err(|e| if e == EFAULT { EFAULT } else { EINVAL })?;
+                    if name.len() >= 80 || name.iter().any(|&b| !(0x20..0x7f).contains(&b) || b"\\`$[]".contains(&b)) {
+                        return Err(EINVAL);
+                    }
+                    Some(String::from_utf8_lossy(&name).into_owned())
+                };
+                let end = a[2].checked_add(a[3].next_multiple_of(super::PAGE)).ok_or(EINVAL)?;
+                m.sync();
+                if (a[2]..end).step_by(super::PAGE as usize).any(|page| !m.mapped_in(page, page + 1)) {
+                    return Err(super::ENOMEM);
+                }
+                let p = &mut s.proc();
+                super::name_memory(p, a[2], end, name);
+                Ok(0)
+            })(),
+            // PR_GET_AUXV: the guest's vector (R153).
+            0x4155_5856 if a[3] != 0 || a[4] != 0 => Err(EINVAL),
+            0x4155_5856 => {
+                let auxv = s.proc().auxv.clone();
+                let n = auxv.len().min(a[2] as usize);
+                m.write_bytes(a[1], &auxv[..n]).map(|()| auxv.len() as u64).map_err(|_| EFAULT)
+            }
             // PR_GET_SECCOMP, PR_SET_SECCOMP: the guest's filters are r64m's (R139).
             21 => Ok(super::seccomp_mode(s)),
             22 => match a[1] {

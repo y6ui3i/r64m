@@ -92,6 +92,13 @@ pub struct Proc {
     /// for `/proc/self/auxv`: the stack's own words may be written over.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     auxv: Vec<u8>,
+    /// The names PR_SET_VMA gave anonymous memory (R153): from each start, the end
+    /// and the name. r64m's own, as the host's kernel may have none.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    names: std::collections::BTreeMap<u64, (u64, String)>,
+    /// PR_SET_TSC's mode (R153): 1, RDTSC allowed; 2, said to fault.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    tsc: u32,
 }
 
 /// How a thread or the process ends.
@@ -143,7 +150,7 @@ impl Sys {
     pub fn new(out: Output, brk: u64) -> Sys {
         // A gap under the interpreter, as much as a stack: nothing of the two meets.
         let mmap_top = INTERP_AT - (256 << 20);
-        let proc = Proc { brk, brk_start: brk, mmap_top, actions: [[0; 4]; 65], named: BTreeSet::new(), segments: Default::default(), robust: Default::default(), rings: Default::default(), seccomp_given: None, auxv: Vec::new() };
+        let proc = Proc { brk, brk_start: brk, mmap_top, actions: [[0; 4]; 65], named: BTreeSet::new(), segments: Default::default(), robust: Default::default(), rings: Default::default(), seccomp_given: None, auxv: Vec::new(), names: Default::default(), tsc: 1 };
         #[allow(unused_mut)]
         let mut s = Sys {
             out,
@@ -726,7 +733,7 @@ fn place(m: &mut Mem, p: &Proc, size: u64) -> Result<u64, u64> {
 /// (PHP finds its stack's limits here, and the JVM and glibc theirs: told r64m's own
 /// list, PHP took its stack for full before it ran a line.)
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn maps_text(regions: &[crate::mem::Region], host: &str, base: u64, size: u64, heap: (u64, u64), stack: u64) -> String {
+fn maps_text(regions: &[crate::mem::Region], host: &str, base: u64, size: u64, heap: (u64, u64), stack: u64, names: &std::collections::BTreeMap<u64, (u64, String)>) -> String {
     // The host's lines that lie in the guest's memory, at the guest's addresses.
     let mut lines: Vec<(u64, u64, bool, u64, &str, &str, &str)> = Vec::new();
     for line in host.lines() {
@@ -753,7 +760,9 @@ fn maps_text(regions: &[crate::mem::Region], host: &str, base: u64, size: u64, h
                 pieces.push((at, a, r.prot, false, 0, "00:00", "0", ""));
             }
             let file = name.starts_with('/');
-            let piece = if file { (a, b, r.prot, shared, offset + (a - from), device, number, name) } else { (a, b, r.prot, shared, 0, "00:00", "0", "") };
+            // A name given by PR_SET_VMA (R153) is the guest's too.
+            let named = if name.starts_with("[anon:") || name.starts_with("[anon_shmem:") { name } else { "" };
+            let piece = if file { (a, b, r.prot, shared, offset + (a - from), device, number, name) } else { (a, b, r.prot, shared, 0, "00:00", "0", named) };
             match pieces.last_mut() {
                 Some(last) if last.1 == a && (last.2, last.3, last.5, last.6, last.7) == (piece.2, piece.3, piece.5, piece.6, piece.7) && (!file || last.4 + (last.1 - last.0) == piece.4) => last.1 = b,
                 _ => pieces.push(piece),
@@ -764,9 +773,32 @@ fn maps_text(regions: &[crate::mem::Region], host: &str, base: u64, size: u64, h
             pieces.push((at, r.end, r.prot, false, 0, "00:00", "0", ""));
         }
     }
-    let mut text = String::new();
+    // Memory without a file cut where a name given by PR_SET_VMA begins or ends,
+    // and the name said (R153).
+    let mut named: Vec<(u64, u64, u8, bool, u64, &str, &str, &str, Option<String>)> = Vec::new();
     for (from, to, prot, shared, offset, device, number, name) in pieces {
-        let name = if !name.is_empty() {
+        if !name.is_empty() || names.is_empty() {
+            named.push((from, to, prot, shared, offset, device, number, name, None));
+            continue;
+        }
+        let mut at = from;
+        while at < to {
+            // (The names do not overlap: the one begun at or before here, if it
+            // has not ended.)
+            let given = names.range(..=at).next_back().filter(|(_, (end, _))| *end > at);
+            let (until, label) = match given {
+                Some((_, (end, label))) => ((*end).min(to), Some(format!("[{}:{label}]", if shared { "anon_shmem" } else { "anon" }))),
+                None => (names.range(at + 1..to).next().map_or(to, |(&start, _)| start), None),
+            };
+            named.push((at, until, prot, shared, offset, device, number, name, label));
+            at = until;
+        }
+    }
+    let mut text = String::new();
+    for (from, to, prot, shared, offset, device, number, name, label) in named {
+        let name = if let Some(label) = &label {
+            label.as_str()
+        } else if !name.is_empty() {
             name
         } else if from < heap.1.next_multiple_of(PAGE) && to > heap.0 && heap.1 > heap.0 {
             "[heap]"
@@ -926,7 +958,29 @@ fn read_file_into(_m: &mut Mem, _fd: u64, _at: u64, _len: u64, _offset: u64) -> 
     Err(ENOSYS)
 }
 
+/// The names PR_SET_VMA gave memory from `start` to `end`, taken away (R153); or,
+/// with `name`, that name given to it.
+fn name_memory(p: &mut Proc, start: u64, end: u64, name: Option<String>) {
+    let cut: Vec<(u64, (u64, String))> = p.names.range(..end).filter(|(_, (e, _))| *e > start).map(|(&s, v)| (s, v.clone())).collect();
+    for (s, (e, n)) in cut {
+        p.names.remove(&s);
+        if s < start {
+            p.names.insert(s, (start, n.clone()));
+        }
+        if e > end {
+            p.names.insert(end, (e, n));
+        }
+    }
+    if let Some(name) = name {
+        p.names.insert(start, (end, name));
+    }
+}
+
 fn munmap(m: &mut Mem, s: &mut Sys, addr: u64, len: u64) -> Result<u64, u64> {
+    if !s.proc().names.is_empty() {
+        let p = &mut s.proc();
+        name_memory(p, addr, addr.saturating_add(len.next_multiple_of(PAGE)), None);
+    }
     m.unmap(addr, len).map_err(map_errno)?;
     s.change(addr, addr + len.next_multiple_of(PAGE));
     Ok(0)
@@ -1204,6 +1258,14 @@ fn arch_prctl(c: &mut Cpu, m: &mut Mem, what: u64, value: u64) -> Result<u64, u6
         0x1002 => c.fs_base = value,
         0x1003 => m.write_u64(value, c.fs_base).map_err(|_| EFAULT)?,
         0x1004 => m.write_u64(value, c.gs_base).map_err(|_| EFAULT)?,
+        // ARCH_GET_CPUID: CPUID does not fault (R153). Making it fault is not
+        // written (ARCH_SET_CPUID: ENODEV, as where the CPU cannot).
+        0x1011 => return Ok(1),
+        0x1012 if value != 0 => {}
+        0x1012 => return Err(19),
+        // ARCH_GET_XCOMP_SUPP, ARCH_GET_XCOMP_PERM: the parts of the state XSAVE
+        // keeps that the CPU r64m is has: x87, SSE, and AVX but for `--cpu=v1`.
+        0x1021 | 0x1022 => m.write_u64(value, if crate::cpu::v1() { 3 } else { 7 }).map_err(|_| EFAULT)?,
         _ => return Err(EINVAL),
     }
     Ok(0)
@@ -1527,7 +1589,7 @@ ffffc3101000-ffffc3122000 rw-p 00000000 00:00 0                          [stack]
             Region { start: 0x7f0_1000, end: 0x7f0_2000, prot: R | W },
             Region { start: 0xff_ffff_7000, end: 0xff_ffff_f000, prot: R | W },
         ];
-        let text = maps_text(&regions, host, base, size, (0x40_4000, 0x40_5800), 0xff_ffff_efff);
+        let text = maps_text(&regions, host, base, size, (0x40_4000, 0x40_5800), 0xff_ffff_efff, &Default::default());
         assert_eq!(
             text,
             "\

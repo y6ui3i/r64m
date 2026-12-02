@@ -176,3 +176,4 @@ number passes the file's last, a new file is begun.
 
 - R151: SIGBUS where r64m reads or writes the guest's memory (2026-12-02)
 - R152: madvise of what fork does with a page (2026-12-02)
+- R153: the commands within calls (2026-12-02)
