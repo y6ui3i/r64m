@@ -168,3 +168,27 @@ $c not_there
 seccomp, asked whether it can let a call by: ok
 ptrace, a child asking to be traced: ok
 ? 0
+$c aio
+io_setup ok: a context 1, and where it says, a ring: magic a10a10a1, room for some 1, empty 1
+io_setup into a word that is not zero: EINVAL; for no requests: EINVAL
+io_submit of two writes: 2; io_getevents 2: [1111 wrote 12, its request 1] [2222 wrote 11, its request 1]
+a read from 6: 1, 17 bytes "part, second part"
+a write of a list of two: 6; a read into a list of two from 20: 9 "art" "<list>"
+a sync that tells an eventfd: handed in 1, done 1 with 0, the eventfd told 8 of 1
+two, the second of a descriptor that is not open: 1 handed in; it alone: EBADF; an operation there is not: EINVAL; none: 0
+io_getevents with nothing done, for 5 ms: 0; asking for none at least: 0; io_pgetevents for 5 ms: 0; at least three into room for two: EINVAL; the ring is empty 1
+io_cancel of one that is done: EINVAL; io_destroy ok, again: EINVAL; io_submit to it: EINVAL
+ioprio_get 0; set to best effort, 6: ok; then 4006
+? 0
+$c left
+landlock's version: some 1; a ruleset ok; a rule ok; a rule of a kind there is not: EINVAL; restricted without no_new_privs: EPERM
+restricted: ok; reads under its directory: "inside"; reads elsewhere: EACCES; writes (not handled): ok
+memfd_secret ok: a size ok, mapped yes, "a secret"; with a flag there is not: EINVAL
+remap_file_pages of the first page to the file's third: ok, the three now CBC; of a private mapping: EINVAL; from inside a page: ok
+process_mrelease of one that is not dying: EINVAL; of nothing: EBADF
+refused: open_tree EPERM, move_mount EPERM, fsopen EPERM, fsconfig EPERM, fsmount EPERM, fspick EPERM, mount_setattr EPERM
+refused: pidfd_getfd EPERM, process_madvise EPERM, set_mempolicy_home_node EPERM
+refused: uselib EPERM, ustat EPERM, sysfs EPERM, _sysctl EPERM, create_module EPERM, get_kernel_syms EPERM, query_module EPERM
+refused: nfsservctl EPERM, getpmsg EPERM, putpmsg EPERM, afs_syscall EPERM, tuxcall EPERM, security EPERM, vserver EPERM
+not there: set_thread_area ENOSYS, get_thread_area ENOSYS, epoll_ctl_old ENOSYS, epoll_wait_old ENOSYS
+? 0

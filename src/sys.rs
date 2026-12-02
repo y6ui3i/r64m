@@ -77,6 +77,11 @@ pub struct Proc {
     /// host's kernel cannot follow, so r64m walks it.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     robust: std::collections::BTreeMap<i32, u64>,
+    /// The kernel's rings of asynchronous I/O (`io_setup`, R138), moved into the
+    /// guest's memory: where each is, which is its context's number to the guest,
+    /// and how long.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    rings: std::collections::BTreeMap<u64, u64>,
     /// The auxiliary vector the program was started with, as the kernel keeps it
     /// for `/proc/self/auxv`: the stack's own words may be written over.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -128,7 +133,7 @@ impl Sys {
     pub fn new(out: Output, brk: u64) -> Sys {
         // A gap under the interpreter, as much as a stack: nothing of the two meets.
         let mmap_top = INTERP_AT - (256 << 20);
-        let proc = Proc { brk, brk_start: brk, mmap_top, actions: [[0; 4]; 65], named: BTreeSet::new(), segments: Default::default(), robust: Default::default(), auxv: Vec::new() };
+        let proc = Proc { brk, brk_start: brk, mmap_top, actions: [[0; 4]; 65], named: BTreeSet::new(), segments: Default::default(), robust: Default::default(), rings: Default::default(), auxv: Vec::new() };
         #[allow(unused_mut)]
         let mut s = Sys {
             out,
@@ -350,6 +355,10 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys) -> Option<Exit> {
         30 => shmat(m, s, a, b, d),
         #[cfg(target_os = "linux")]
         67 => shmdt(m, s, a),
+        #[cfg(target_os = "linux")]
+        206 => io_setup(m, s, a, b),
+        #[cfg(target_os = "linux")]
+        207 => io_destroy(m, s, a),
         60 => return Some(Exit::Thread((a & 0xff) as i32)),
         231 => return Some(Exit::Group((a & 0xff) as i32)),
         158 => arch_prctl(c, m, a, b),
@@ -704,6 +713,68 @@ fn shmat(m: &mut Mem, s: &mut Sys, id: u64, addr: u64, flags: u64) -> Result<u64
     }
     s.change(at, at + size);
     Ok(at)
+}
+
+/// `io_setup` (R138): a context of the kernel's asynchronous I/O. Its number is
+/// where the kernel put the context's ring in the process's memory, and a C library
+/// reads the ring there: so the ring is moved into the guest's memory (the kernel
+/// lets it be moved, and its number is then where it lies), and the guest is told
+/// that place.
+#[cfg(target_os = "linux")]
+fn io_setup(m: &mut Mem, s: &mut Sys, events: u64, into: u64) -> Result<u64, u64> {
+    let mut host_ring = m.read_u64(into).map_err(|_| EFAULT)?;
+    let r = unsafe { libc::syscall(libc::SYS_io_setup, events as libc::c_long, &mut host_ring as *mut u64) };
+    if r != 0 {
+        return Err(errno());
+    }
+    let destroy = || unsafe { libc::syscall(libc::SYS_io_destroy, host_ring) };
+    // How long the ring is: the kernel's line for it in the list of mappings.
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let Some(size) = maps.lines().find_map(|line| {
+        let (start, end) = line.split_whitespace().next()?.split_once('-')?;
+        (u64::from_str_radix(start, 16).ok()? == host_ring).then(|| u64::from_str_radix(end, 16).ok().map(|end| end - host_ring))?
+    }) else {
+        destroy();
+        return Err(ENOMEM);
+    };
+    let proc = s.proc.clone();
+    let mut held = proc.lock().unwrap_or_else(|e| e.into_inner());
+    let at = match place(m, &held, size) {
+        Ok(at) => at,
+        Err(e) => {
+            destroy();
+            return Err(e);
+        }
+    };
+    let moved = m.adopt(at, size, crate::mem::R | crate::mem::W, |host| {
+        let got = unsafe { libc::mremap(host_ring as *mut libc::c_void, size as usize, size as usize, libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED, host as *mut libc::c_void) };
+        if got == libc::MAP_FAILED { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+    });
+    if let Err(e) = moved {
+        destroy();
+        return Err(map_errno(e));
+    }
+    held.rings.insert(at, size);
+    drop(held);
+    s.change(at, at + size);
+    m.write_u64(into, at).map_err(|_| EFAULT)?;
+    Ok(0)
+}
+
+/// `io_destroy`: the kernel waits for what is in flight and unmaps the ring, which
+/// r64m's list is then told.
+#[cfg(target_os = "linux")]
+fn io_destroy(m: &mut Mem, s: &mut Sys, context: u64) -> Result<u64, u64> {
+    let host = if context < m.size() { m.base() as u64 + context } else { context };
+    if unsafe { libc::syscall(libc::SYS_io_destroy, host) } != 0 {
+        return Err(errno());
+    }
+    let size = s.proc().rings.remove(&context);
+    if let Some(size) = size {
+        m.unmap(context, size).map_err(map_errno)?;
+        s.change(context, context + size);
+    }
+    Ok(0)
 }
 
 /// `shmdt`: the place is unmapped, which is how the kernel knows it detached.
