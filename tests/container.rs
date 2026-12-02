@@ -4,7 +4,7 @@
 //! The cases are data: `tests/container/*.txt`, each a list of commands with the
 //! standard output and the exit code that an x86-64 Linux gave. A command after
 //! "$ " is a program and its arguments; one after "$$ " is given whole to the shell; one
-//! after "$c " names a C program of `tests/c`, which is compiled by the image's GCC
+//! after "$c " names a C program of `tests/c`, which is compiled once by the image's GCC
 //! and run (ADR 0023). A line "! waits WAY: WHY" after a case's command says that
 //! the case is known not to pass by that way yet (or by any: `all`) and what it
 //! waits for: it is shown as ignored, with the reason in its name, and not run. A case is run three
@@ -84,9 +84,11 @@ fn cases(text: &str) -> Vec<Case> {
         } else if let Some(name) = line.strip_prefix("$c ") {
             assert!(now.is_none(), "a case without its end before: {line}");
             let text = C.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("no C program named {name} in the list")).1;
-            // Compiled as the cases on one line are: with the image's GCC, run by
-            // r64m as the program is.
-            let script = format!("cd {C_DIR} && gcc -O2 -pthread {name}.c -o {name} && ./{name}");
+            // Compiled once, by the image's GCC run by r64m's JIT (`compiled`), and
+            // then run by the way the case is (R141: compiling it by each way was
+            // most of the suites' time, and holds GCC, which the cases of `gcc`
+            // hold already).
+            let script = format!("cd {C_DIR} && ./{name}");
             now = Some(Case { file: Some((format!("{C_DIR}/{name}.c"), text)), waits: Vec::new(), command: vec!["/bin/sh".to_string(), "-c".to_string(), script], output: Vec::new(), code: 0 });
         } else if let Some(command) = line.strip_prefix("$ ") {
             assert!(now.is_none(), "a case without its end before: {line}");
@@ -148,13 +150,35 @@ fn who_waits() -> String {
     said
 }
 
+/// The C programs compiled in this run: each by its file, with what came of it.
+static COMPILED: std::sync::Mutex<Vec<(String, Result<(), String>)>> = std::sync::Mutex::new(Vec::new());
+
+/// A case's C program written where it runs and compiled, once in a run: by the
+/// image's GCC, run by r64m as nothing is said (its JIT).
+fn compiled(path: &str, text: &str) -> Result<(), Failed> {
+    let mut all = COMPILED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, done)) = all.iter().find(|(p, _)| p == path) {
+        return done.clone().map_err(Failed::from);
+    }
+    let name = path.strip_prefix(&format!("{C_DIR}/")).and_then(|n| n.strip_suffix(".c")).unwrap_or(path);
+    let done = std::fs::create_dir_all(C_DIR).and_then(|()| std::fs::write(path, text)).map_err(|e| format!("{path}: {e}")).and_then(|()| {
+        let out = Command::new(r64m())
+            .args(["/bin/sh", "-c", &format!("cd {C_DIR} && gcc -O2 -pthread {name}.c -o {name}")])
+            .output()
+            .map_err(|e| format!("r64m: {e}"))?;
+        if out.status.success() { Ok(()) } else { Err(format!("{name}.c did not compile: {}", String::from_utf8_lossy(&out.stderr).trim_end())) }
+    });
+    all.push((path.to_string(), done.clone()));
+    done.map_err(Failed::from)
+}
+
 fn run(case: &Case, way: &[&str]) -> Result<(), Failed> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
     let _one = case.command.iter().any(|a| a.contains("/tmp")).then(|| FILES.lock().unwrap_or_else(|e| e.into_inner()));
     if let Some((path, text)) = &case.file {
-        std::fs::create_dir_all(C_DIR).and_then(|()| std::fs::write(path, text)).map_err(|e| format!("{path}: {e}"))?;
+        compiled(path, text)?;
     }
     // In a group of its own, so that all it started can be ended with it.
     let mut child = Command::new(r64m()).args(way).args(&case.command).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).spawn().map_err(|e| format!("r64m: {e}"))?;
