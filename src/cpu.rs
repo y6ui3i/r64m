@@ -248,6 +248,9 @@ pub enum Stop {
     /// INT3, or INT 3: a breakpoint (R140). The instruction is done: the address is
     /// that of the one after it.
     Breakpoint,
+    /// A floating-point exception of SSE that MXCSR does not mask (R164), with the
+    /// kernel's code for it. Nothing of the instruction is done but MXCSR's flags.
+    Simd(i32),
     /// Never seen outside `step`: an instruction with LOCK found that another thread
     /// had written its operand between its read and its write, and is run again.
     Again,

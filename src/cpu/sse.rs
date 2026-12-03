@@ -219,6 +219,25 @@ fn shuf4(x: u64, imm: u64) -> u64 {
 // All of it is `soft`'s (R116): done on whole numbers under MXCSR as it is, with the six
 // flags. MXCSR and what an instruction raises are kept here while a row runs, so that
 // the functions below need not be handed them.
+/// The kernel's code for a SIMD floating-point exception, from the flags MXCSR has
+/// raised that it does not mask, in the order the kernel looks at them (R164).
+pub fn simd_code(mxcsr: u32) -> i32 {
+    let err = mxcsr & !(mxcsr >> 7) & 0x3f;
+    if err & 0x01 != 0 {
+        7 // FPE_FLTINV
+    } else if err & 0x04 != 0 {
+        3 // FPE_FLTDIV
+    } else if err & 0x08 != 0 {
+        4 // FPE_FLTOVF
+    } else if err & 0x12 != 0 {
+        5 // FPE_FLTUND
+    } else if err & 0x20 != 0 {
+        6 // FPE_FLTRES
+    } else {
+        0
+    }
+}
+
 thread_local! { static MX: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0x1f80, 0)) }; }
 
 fn mxcsr() -> u32 {
@@ -1197,10 +1216,26 @@ impl Run<'_> {
 
     /// Runs a row with MXCSR as it is where the float functions find it, and adds
     /// to MXCSR what they raised.
+    ///
+    /// Where MXCSR unmasks an exception (R164), the CPU is kept as it was first: if
+    /// the row raised one that is unmasked, it is put back (the destination not
+    /// written, as the real CPU leaves it) but for MXCSR's flags, which stay
+    /// raised, and the instruction stops with SIMD's floating-point exception.
     fn under_mxcsr(&mut self, run: impl FnOnce(&mut Self) -> R<()>) -> R<()> {
+        let unmasked = !(self.c.mxcsr >> 7) & 0x3f;
+        let before = (unmasked != 0).then(|| self.c.clone());
         MX.set((self.c.mxcsr, 0));
         let done = run(self);
-        self.c.mxcsr |= MX.get().1;
+        let raised = MX.get().1;
+        self.c.mxcsr |= raised;
+        if let Some(before) = before
+            && raised & unmasked != 0
+        {
+            let mxcsr = self.c.mxcsr;
+            *self.c = before;
+            self.c.mxcsr = mxcsr;
+            return Err(super::Stop::Simd(simd_code(mxcsr)));
+        }
         done
     }
 

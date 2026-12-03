@@ -186,3 +186,5 @@ number passes the file's last, a new file is begun.
 - R160: children, as clone makes them and as they are waited for (2026-12-02)
 - R161: a child that shares the memory (CLONE_VM), as the host's (2026-12-03)
 - R162: waiting on many things at once (2026-12-03)
+- R163: the floating-point environment (2026-12-03)
+- R164: SSE's unmasked exceptions trap (2026-12-03)

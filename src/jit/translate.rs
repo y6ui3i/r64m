@@ -209,9 +209,12 @@ fn load_xmm(rip: u64, ordered: bool) -> Vec<u32> {
     const SP: u8 = 31;
     let mut w = vec![a64::mem_imm(Size::X, Op::Load, T0, SP, XMM_LOADED), 0];
     // MXCSR's bits 6 (denormals as zeros), 13 and 14 (the rounding), 15 (results
-    // flushed to zero): any of them, and the way out is taken, as `bail_out` has it.
+    // flushed to zero), and any of its masks of exceptions clear (bits 7 to 12,
+    // R164): any of them, and the way out is taken, as `bail_out` has it.
     w.push(a64::mem_imm(Size::W, Op::Load, T0, CPU, offset_of!(Cpu, mxcsr) as u32));
-    w.push(a64::movz(false, T1, 0xe040, 0));
+    w.push(a64::movz(false, T1, 0x1f80, 0));
+    w.push(a64::logic(false, Logic::Eor, T0, T0, T1));
+    w.push(a64::movz(false, T1, 0xffc0, 0));
     w.push(a64::logic(false, Logic::And, T0, T0, T1));
     let over = w.len();
     w.push(0);

@@ -88,6 +88,7 @@ fn stopped(stop: cpu::Stop, c: &mut cpu::Cpu, mem: &mut mem::Mem, system: &mut s
     let what = match &stop {
         cpu::Stop::Fault(f) => format!("{:?} of {:#x} that is not allowed", f.access, f.addr),
         cpu::Stop::Divide => "a division that cannot be done".to_string(),
+        cpu::Stop::Simd(_) => "a floating-point exception of SSE that MXCSR does not mask".to_string(),
         cpu::Stop::Undefined => {
             // The bytes, so that an instruction r64m's CPU has not is known for
             // what it is (ADR 0022, point 6).
