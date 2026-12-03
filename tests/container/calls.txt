@@ -647,3 +647,43 @@ CLONE_FILES: the child's close is the parent's 1
 CLONE_FS: the parent's directory is /usr
 ending with SIGUSR1: waitpid without __WALL -1, with __WALL 1, status 3, SIGUSR1 came 1
 ? 0
+$c event_waits
+EPOLL_CTL_ADD, edge-triggered: 0
+EPOLL_CTL_ADD again: errno 17
+EPOLL_CTL_ADD of itself: errno 22
+written: 1 ready, the data as given, EPOLLIN 1
+  not read, asked again: 0 ready
+  more written: 1 ready
+EPOLL_CTL_MOD to one-shot: 0
+one-shot: 1 ready, then 0
+  after EPOLL_CTL_MOD: 1 ready
+EPOLL_CTL_DEL: 0
+EPOLL_CTL_DEL again: errno 2
+an epoll added to another: 0
+  the outer before: 0 ready
+the other side closed: 1 ready, EPOLLRDHUP 1, EPOLLHUP 1, EPOLLIN 1
+  the outer: 1 ready, its data 99
+epoll_wait of nothing for 50 ms: 0, waited 50 ms or more 1
+eventfd read: 8
+  the count 7
+eventfd read when nothing: errno 11
+eventfd read of 4 bytes: errno 22
+as a semaphore: 1, 1, then -1
+eventfd written the largest: errno 22
+timerfd_settime every 10 ms: 0
+  read after 35 ms: rang 3 or more 1
+  timerfd_gettime: the interval 10000000 ns, time left within it 1
+timerfd_settime at a moment 20 ms on: 0
+  polled: 1, rang 1
+timerfd_create of a clock that is none: -1, EINVAL 1
+pidfd_open: a descriptor
+  polled before it ends: 0
+  polled until it ends: 1, POLLIN 1
+  it ended with 3
+pidfd_send_signal SIGTERM: 0
+  killed by 15
+poll of a descriptor that is none: 1, POLLNVAL 1
+select of nothing for 30 ms: 0, the time it wrote back 0.000000
+select with something: 1, set 1, time left more than 4 s 1
+pselect with SIGUSR1 let in (ignored): 0
+? 0
