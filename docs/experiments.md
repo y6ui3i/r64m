@@ -201,3 +201,4 @@ number passes the file's last, a new file is begun.
 - R175: standard descriptors a program is started without (2026-12-03)
 - R176: SIGSEGV and SIGBUS sent, not faults (2026-12-03)
 - R177: a program run by a descriptor that closes on exec (2026-12-03)
+- R178: where the speed stands, on the Mac (2026-12-03)
