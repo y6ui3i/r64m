@@ -193,3 +193,6 @@ number passes the file's last, a new file is begun.
 - R167: time, and the calls only x86-64 has (2026-12-03)
 - R168: a vDSO for the program (2026-12-03)
 - R169: `fork_advice` by the checked JIT, failed once (2026-12-03)
+- R170: Lua 5.4.7's own test suite, held to hal (2026-12-03)
+- R171: zlib 1.3.1, its tests and a round trip at each level, held to hal (2026-12-03)
+- R172: SQLite 3.50.4's own test suite, held to hal (2026-12-03)
