@@ -1,0 +1,278 @@
+== main.lua
+testing stand-alone interpreter
+progname: ../lua-5.4.7/src/lua
+Lua 5.4.7  Copyright (C) 1994-2024 Lua.org, PUC-Rio
+testing warnings
+../lua-5.4.7/src/lua: main.lua:380: assertion failed!
+stack traceback:
+	[C]: in function 'assert'
+	main.lua:380: in main chunk
+	[C]: in ?
+? 1
+== gc.lua
+testing incremental garbage collection
+creating many objects
+functions with errors
+long strings
+steps
+steps (2)
+clearing tables
+weak tables
++
+ >>> testC not active: skipping userdata GC tests <<<
+long list
+self-referenced threads
+OK
+>>> closing state <<<
+? 0
+== db.lua
+testing debug library and debug information
++
+testing inspection of parameters/returned values
++
++
+testing traceback sizes
+testing debug functions on chunk without debug info
+OK
+? 0
+== calls.lua
+testing functions and calls
++
++
+testing tail calls
++
++
+testing binary chunks
+OK
+? 0
+== strings.lua
+testing strings and string library
+testing 'format %a %A'
+'collate' locale set to 'ptb'
+../lua-5.4.7/src/lua: strings.lua:436: assertion failed!
+stack traceback:
+	[C]: in function 'assert'
+	strings.lua:436: in main chunk
+	[C]: in ?
+? 1
+== literals.lua
+testing scanner
++
++
++
++
++
+../lua-5.4.7/src/lua: literals.lua:298: assertion failed!
+stack traceback:
+	[C]: in function 'assert'
+	literals.lua:298: in main chunk
+	[C]: in ?
+? 1
+== tpack.lua
+testing pack/unpack
+platform:
+	short 2, int 4, long 8, size_t 8, float 4, double 8,
+	lua Integer 8, lua Number 8
+	little endian
+	alignment: 8
+testing invalid formats
+testing pack/unpack of floating-point numbers
+testing pack/unpack of strings
+testing alignment
+OK
+? 0
+== attrib.lua
+testing require
+package config: /|;|?|!|-|
+testing 'require' message
++
++
+testing assignments, logical operators, and constructors
++
+OK
+? 0
+== gengc.lua
+testing generational garbage collection
++
+ >>> testC not active: skipping some generational tests <<<
+OK
+? 0
+== locals.lua
+testing local variables and environments
++
+testing to-be-closed variables
+testing errors in __close
+to-be-closed variables in coroutines
+.OK
+.
+? 0
+== constructs.lua
+testing syntax
++
+testing short-circuit optimizations (N)
++
++
++
++
+OK
+? 0
+== code.lua
+ >>> testC not active: skipping opcode tests <<<
+? 0
+== big.lua
+testing large tables
+../lua-5.4.7/src/lua: attempt to yield from outside a coroutine
+stack traceback:
+	[C]: in function 'coroutine.yield'
+	big.lua:56: in main chunk
+	[C]: in ?
+? 1
+== cstack.lua
+testing stack overflow detection
+testing stack overflow in message handling
+final count: 	250043
+testing recursion inside pattern matching
+testing stack-overflow in recursive 'gsub'
+final count: 	197
+testing stack-overflow in recursive 'gsub' with metatables
+final count: 	99
+testing limits in coroutines inside deep calls
+final count: 	196
+chain of 'coroutine.close'
+final count: 	197
+nesting of resuming yielded coroutines
+final count: 	195
+nesting coroutines running after recoverable errors
+final count: 	197
+OK
+.
+? 0
+== nextvar.lua
+testing tables, next, and for
+ >>> testC not active: skipping tests for table sizes <<<
++
++
++
+testing next x GC of deleted keys
+ >>> testC not active: skipping tests for table library on non-tables <<<
++
+testing floats in numeric for
+OK
+? 0
+== pm.lua
+testing pattern matching
++
++
++
++
+big strings
+OK
+? 0
+== utf8.lua
+testing UTF-8 library
+ok
+? 0
+== api.lua
+ >>> testC not active: skipping API tests <<<
+? 0
+== events.lua
+testing metatables
+ >>> testC not active: skipping tests for userdata <<<
++
++
+OK
+? 0
+== vararg.lua
+testing vararg
++
++
++
+OK
+? 0
+== closure.lua
+testing closures
++
+OK
+? 0
+== coroutine.lua
+testing coroutines
+to-be-closed variables in coroutines
+testing 'coroutine.close'
+ >>> testC not active: skipping coroutine API tests <<<
++
+testing yields inside metamethods
++
+testing yields inside 'for' iterators
+ >>> testC not active: skipping coroutine API tests <<<
+OK
+? 0
+== goto.lua
+OK
+? 0
+== errors.lua
+testing errors
+ >>> testC not active: skipping tests for messages in C <<<
++
+testing stack overflow
+(expected stack overflow after 999962 calls)
+(expected stack overflow after 999962 calls)
+(expected stack overflow after 999962 calls)
++
++
+testing tokens in error messages
++
+OK
+? 0
+== math.lua
+testing numbers and math lib
+64-bit integers, 53-bit (mantissa) floats
+testing order (floats cannot represent all integers)
+testing -0 and NaN
+testing 'math.random'
+float random range: N
+integer random range: N
+OK
+? 0
+== sort.lua
+testing (parts of) table library
+testing unpack
+testing pack
+testing sort
+sorting 50000 random elements in N msec.
+re-sorting 50000 sorted elements in N msec.
+Invert-sorting other 50000 elements in N msec., with N comparisons
+sorting 50000 equal elements in N msec.
+OK
+? 0
+== bitwise.lua
+testing bitwise operations
++
+testing bitwise library
++
++
+OK
+? 0
+== verybig.lua
+testing RK
+testing large programs (>64k)
++
+OK
+? 0
+== files.lua
+testing i/o
++
++
++
++
++
+testing large files (> BUFSIZ)
+testing popen/pclose and execute
+(some error messages are expected now)
+sh: not-to-be-found-command: not found
+sh: not-to-be-found-command: not found
+../lua-5.4.7/src/lua: files.lua:762: assertion failed!
+stack traceback:
+	[C]: in function 'assert'
+	files.lua:762: in main chunk
+	[C]: in ?
+? 1

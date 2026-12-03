@@ -1,0 +1,126 @@
+hello world
+minigzip: ? 0
+zlib version 1.3.1 = 0x1310, compile flags = 0xa9
+uncompress(): hello, hello!
+gzread(): hello, hello!
+gzgets() after gzseek:  hello!
+inflate(): hello, hello!
+large_inflate(): OK
+after inflateSync(): hello, hello!
+inflate with dictionary: hello, hello!
+example: ? 0
+1.3.1
+inflate init: 7160 allocated
+prime: 7160 high water mark
+force window allocation: 79856 high water mark
+force window replacement: 14832 high water mark
+force split window update: 14832 high water mark
+use fixed blocks: 7160 high water mark
+bad window size: 7160 high water mark
+wrong version: 0 high water mark
+inflate built-in memory routines
+inflate bad parameters
+bad gzip method: 7160 high water mark
+bad gzip flags: 7160 high water mark
+bad zlib method: 7160 high water mark
+set window size from header: 14320 high water mark
+bad zlib window size: 7160 high water mark
+check adler32: 7160 high water mark
+bad header crc: 7160 high water mark
+check gzip length: 7160 high water mark
+bad zlib header check: 7160 high water mark
+need dictionary: 14832 high water mark
+compute adler32: 79856 high water mark
+miscellaneous, force memory errors: 14576 high water mark
+inflateBack bad parameters
+inflateBack bad state: 7160 high water mark
+inflateBack built-in memory routines
+invalid stored block lengths-late: 7160 high water mark
+invalid stored block lengths-back: 7160 high water mark
+fixed-late: 7160 high water mark
+fixed-back: 7160 high water mark
+invalid block type-late: 7160 high water mark
+invalid block type-back: 7160 high water mark
+stored-late: 39928 high water mark
+stored-back: 7160 high water mark
+too many length or distance symbols-late: 7160 high water mark
+too many length or distance symbols-back: 7160 high water mark
+invalid code lengths set-late: 7160 high water mark
+invalid code lengths set-back: 7160 high water mark
+invalid bit length repeat-late: 7160 high water mark
+invalid bit length repeat-back: 7160 high water mark
+invalid bit length repeat-late: 7160 high water mark
+invalid bit length repeat-back: 7160 high water mark
+invalid code -- missing end-of-block-late: 7160 high water mark
+invalid code -- missing end-of-block-back: 7160 high water mark
+invalid literal/lengths set-late: 7160 high water mark
+invalid literal/lengths set-back: 7160 high water mark
+invalid distances set-late: 7160 high water mark
+invalid distances set-back: 7160 high water mark
+invalid literal/length code-late: 7160 high water mark
+invalid literal/length code-back: 7160 high water mark
+invalid distance code-late: 7160 high water mark
+invalid distance code-back: 7160 high water mark
+invalid distance too far back-late: 7160 high water mark
+invalid distance too far back-back: 7160 high water mark
+incorrect data check-late: 7160 high water mark
+incorrect length check-late: 7160 high water mark
+pull 17-late: 7160 high water mark
+pull 17-back: 7160 high water mark
+long code-late: 7160 high water mark
+long code-back: 7160 high water mark
+length extra-late: 39928 high water mark
+length extra-back: 7160 high water mark
+long distance and extra-late: 39928 high water mark
+long distance and extra-back: 7160 high water mark
+window end-late: 39928 high water mark
+window end-back: 7160 high water mark
+inflate_fast TYPE return: 7160 high water mark
+window wrap: 14832 high water mark
+inflate_table not enough errors
+fast length extra bits: 7160 high water mark
+fast distance extra bits: 7160 high water mark
+fast invalid distance code: 7160 high water mark
+fast invalid literal/length code: 7160 high water mark
+fast 2nd level codes and too far back: 7160 high water mark
+very common case: 14832 high water mark
+contiguous and wrap around window: 14832 high water mark
+copy direct from output: 7416 high water mark
+infcover: ? 0
+input: 1a8b517ca175395e17808babc8cdd00c303f0eeb4ac888f642489cba6a7e2371 1392640
+-1 : 5fcf9ca2a804eceb 451582 back 1a8b517ca175395e
+-2 : effa0c7500726533 431416 back 1a8b517ca175395e
+-3 : 019430c87ca70dcc 417241 back 1a8b517ca175395e
+-4 : b5e71f779cecc56b 391112 back 1a8b517ca175395e
+-5 : 96c2cd05f0019b0c 378656 back 1a8b517ca175395e
+-6 : 7ddae1fb6cdf3ef5 373063 back 1a8b517ca175395e
+-7 : 9bab2c576f3e837e 371917 back 1a8b517ca175395e
+-8 : eb08168fd113c1d8 371215 back 1a8b517ca175395e
+-9 : df87048d8e601f9f 371143 back 1a8b517ca175395e
+-1 -f: 5fcf9ca2a804eceb 451582 back 1a8b517ca175395e
+-2 -f: effa0c7500726533 431416 back 1a8b517ca175395e
+-3 -f: 019430c87ca70dcc 417241 back 1a8b517ca175395e
+-4 -f: e2741a1bba9d81dc 408970 back 1a8b517ca175395e
+-5 -f: b5affd60684a8942 397454 back 1a8b517ca175395e
+-6 -f: 4b7c2514c14bd80d 390535 back 1a8b517ca175395e
+-7 -f: 90f04c26b6522934 388878 back 1a8b517ca175395e
+-8 -f: caf2329f0de9204a 387832 back 1a8b517ca175395e
+-9 -f: e3c1acda824ebab8 387764 back 1a8b517ca175395e
+-1 -h: 8a2e1c78e35e2019 889036 back 1a8b517ca175395e
+-2 -h: 8a2e1c78e35e2019 889036 back 1a8b517ca175395e
+-3 -h: 8a2e1c78e35e2019 889036 back 1a8b517ca175395e
+-4 -h: 8a2e1c78e35e2019 889036 back 1a8b517ca175395e
+-5 -h: 8a2e1c78e35e2019 889036 back 1a8b517ca175395e
+-6 -h: 8a2e1c78e35e2019 889036 back 1a8b517ca175395e
+-7 -h: 8a2e1c78e35e2019 889036 back 1a8b517ca175395e
+-8 -h: 8a2e1c78e35e2019 889036 back 1a8b517ca175395e
+-9 -h: d9f8bfc2eb91e0f3 889036 back 1a8b517ca175395e
+-1 -r: 07f4b4d578570987 840064 back 1a8b517ca175395e
+-2 -r: 07f4b4d578570987 840064 back 1a8b517ca175395e
+-3 -r: 07f4b4d578570987 840064 back 1a8b517ca175395e
+-4 -r: 07f4b4d578570987 840064 back 1a8b517ca175395e
+-5 -r: 07f4b4d578570987 840064 back 1a8b517ca175395e
+-6 -r: 07f4b4d578570987 840064 back 1a8b517ca175395e
+-7 -r: 07f4b4d578570987 840064 back 1a8b517ca175395e
+-8 -r: 07f4b4d578570987 840064 back 1a8b517ca175395e
+-9 -r: d4fc9aaaed8d4b34 840064 back 1a8b517ca175395e
