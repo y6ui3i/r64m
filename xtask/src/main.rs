@@ -6,6 +6,11 @@
 //!   cargo xtask images load DIR        the same, taken from files `build DIR` left
 //!   cargo xtask container [--ways W] [--jobs N] [SUITE ...]
 //!                                      programs of x86-64 images, held to the real machine
+//!   cargo xtask suites [--hal [--take]] [SUITE ...]
+//!                                      real software's own test suites (tools/suites),
+//!                                      fetched by hash, built and run under r64m and
+//!                                      held to hal's answers; or run on hal three times
+//!                                      (xtask/src/suites.rs)
 //!   cargo xtask ci [--ways W]          all of the above that this host can run
 //!   cargo xtask install                r64m made Docker's runner of x86-64 images here
 //!   cargo xtask uninstall              and taken away again
@@ -36,6 +41,7 @@
 //! (beside this one, or where `R64M_G64M` says) and, for the traces, `nasm`.
 
 mod oracle;
+mod suites;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
@@ -778,7 +784,7 @@ fn changed() {
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        fail("test | guest | changed | images | container | ci | install | uninstall | status | waits | bench | oracle | vectors (see xtask/src/main.rs)");
+        fail("test | guest | changed | images | container | suites | ci | install | uninstall | status | waits | bench | oracle | vectors (see xtask/src/main.rs)");
     }
     let command = args.remove(0);
     let ok = match command.as_str() {
@@ -793,6 +799,7 @@ fn main() {
             true
         }
         "container" => container(args),
+        "suites" => suites::suites(args),
         "bench" => bench(args),
         "bench-inside" => {
             bench_inside(&args);

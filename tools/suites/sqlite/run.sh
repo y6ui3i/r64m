@@ -4,7 +4,7 @@
 # runner's own database), and its count of errors. Run as a user that is not
 # root (docker --user), for the tests of what may not be written.
 exec 2>&1
-cd /tmp && tar xzf /s/sqlite-src-3500400.tar.gz && mkdir bld && cd bld || exit 90
+cd /tmp && unzip -q /s/sqlite-src-3500400.zip && mkdir bld && cd bld || exit 90
 ../sqlite-src-3500400/configure --with-tcl=/usr/lib/tcl8.6 > configure.log 2>&1 || { tail -20 configure.log; exit 91; }
 make -j4 testfixture sqlite3 > make.log 2>&1 || { tail -30 make.log; exit 92; }
 start=$(date +%s)
