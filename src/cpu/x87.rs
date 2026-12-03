@@ -14,8 +14,14 @@
 //!   NaNs, denormals, overflow). There the rounding direction is made from the sign of
 //!   the exact residual.
 //!
-//! No floating-point exception is ever raised, and the exception bits of the status
-//! word stay zero. An escape opcode that is not written stops the program and says so.
+//! The exceptions are raised as the real unit raises them (R166): invalid (an
+//! indefinite result, a register read empty or one pushed onto that is full, an
+//! unordered FCOM, FIST out of range), divide by zero, overflow, underflow and
+//! precision, into the status word's flags. One that the control word unmasks
+//! leaves the registers as they were, and the next instruction that waits stops
+//! (`pending`). Not raised: precision by the functions computed as f64 (FSIN and
+//! its kin), the denormal operand, a signalling NaN loaded. An escape opcode that is
+//! not written stops the program and says so.
 //!
 //! All of it is as g64m has it (its E098), which is as the real CPU's traces have it.
 //!
@@ -55,7 +61,19 @@ pub struct X87 {
     /// C0 to C3.
     cond: u16,
     cw: u16,
+    /// The six exceptions' flags and the stack fault (bits 0 to 6), raised (R166).
+    sw: u16,
+    /// What the instruction being run has raised so far.
+    raised: std::cell::Cell<u16>,
 }
+
+/// The flags, as the status word has them (R166).
+const IE: u16 = 0x01;
+const ZE: u16 = 0x04;
+const OE: u16 = 0x08;
+const UE: u16 = 0x10;
+const PE: u16 = 0x20;
+const SF: u16 = 0x40;
 
 /// What passes between the CPU and the unit for one instruction.
 pub struct Io<'a> {
@@ -361,7 +379,7 @@ fn remainder(a: f64, b: f64) -> f64 {
 
 impl X87 {
     pub fn new() -> X87 {
-        X87 { reg: [Value::F(0.0); 8], empty: 0xff, top: 0, cond: 0, cw: 0x037f }
+        X87 { reg: [Value::F(0.0); 8], empty: 0xff, top: 0, cond: 0, cw: 0x037f, sw: 0, raised: std::cell::Cell::new(0) }
     }
 
     /// FNINIT: the control and status words and the tags as new. What the registers
@@ -452,7 +470,34 @@ impl X87 {
     }
 
     fn status(&self) -> u16 {
-        self.cond | (self.top as u16) << 11
+        // ES and B where a flag raised is not masked.
+        let summary = if self.sw & !self.cw & 0x3f != 0 { 0x8080 } else { 0 };
+        self.cond | (self.top as u16) << 11 | self.sw | summary
+    }
+
+    /// An exception raised by the instruction being run (R166).
+    fn raise(&self, flags: u16) {
+        self.raised.set(self.raised.get() | flags);
+    }
+
+    /// The kernel's code for the exception the next instruction that waits stops
+    /// with, if one raised is unmasked (R166); `None` if none is.
+    pub fn pending(&self) -> Option<i32> {
+        let err = self.sw & !self.cw & 0x3f;
+        if err == 0 {
+            return None;
+        }
+        Some(if err & IE != 0 {
+            7 // FPE_FLTINV
+        } else if err & ZE != 0 {
+            3 // FPE_FLTDIV
+        } else if err & OE != 0 {
+            4 // FPE_FLTOVF
+        } else if err & (UE | 0x02) != 0 {
+            5 // FPE_FLTUND
+        } else {
+            6 // FPE_FLTRES
+        })
     }
 
     /// Two bits for each physical register: 0 valid, 1 zero, 2 special (NaN, infinity),
@@ -535,8 +580,14 @@ impl X87 {
             _ => false,
         };
         frac += up as u64;
+        if rem != 0 {
+            self.raise(PE);
+        }
         if biased < 1 {
             // A denormal, or the smallest normal by the carry.
+            if rem != 0 {
+                self.raise(UE);
+            }
             return sign | frac;
         }
         if frac >> p != 0 {
@@ -544,6 +595,7 @@ impl X87 {
             biased += 1;
         }
         if biased >= emax {
+            self.raise(OE | PE);
             // Too large: infinity, or the largest number when the rounding is away from
             // it.
             if dir == 3 || (dir == 1 && !neg) || (dir == 2 && neg) {
@@ -564,7 +616,13 @@ impl X87 {
             if let Some(mag) = round80(m, se, mode) {
                 let neg = se & 0x8000 != 0;
                 if mag > lim || (mag == lim && !neg) {
+                    self.raise(IE);
                     return lim;
+                }
+                // Inexact where bits below the point were there (R166).
+                let point = exp80(se) - 16383;
+                if point < 63 && (point < 0 || m << (point + 1) != 0) {
+                    self.raise(PE);
                 }
                 return if neg { mag.wrapping_neg() } else { mag };
             }
@@ -578,6 +636,7 @@ impl X87 {
         };
         let flim = ldexp(1.0, bits as i64 - 1);
         if v.is_nan() || v < -flim || v >= flim {
+            self.raise(IE);
             return lim;
         }
         v as i64 as u64
@@ -599,7 +658,12 @@ impl X87 {
     /// has the sign of (true result - r).
     fn finish(&self, r: f64, err: f64) -> f64 {
         let dir = self.rc();
+        if err != 0.0 {
+            self.raise(PE);
+        }
         if r.is_infinite() {
+            // Of operands that were numbers: an overflow.
+            self.raise(OE | PE);
             // An overflow stops at the largest finite number when the rounding goes
             // toward zero.
             if r > 0.0 && (dir == 1 || dir == 3) {
@@ -655,6 +719,9 @@ impl X87 {
 
     fn f_div(&self, a: f64, b: f64) -> f64 {
         let r = a / b;
+        if b == 0.0 && a != 0.0 && a.is_finite() {
+            self.raise(ZE);
+        }
         if r.is_nan() || b == 0.0 || !a.is_finite() || !b.is_finite() {
             return r;
         }
@@ -664,6 +731,7 @@ impl X87 {
 
     fn f_sqrt(&self, a: f64) -> f64 {
         if a < 0.0 {
+            self.raise(IE);
             return f64::from_bits(INDEFINITE);
         }
         let r = a.sqrt();
@@ -687,6 +755,7 @@ impl X87 {
         // A result that is not a number, of operands that were (infinity less infinity,
         // zero by zero), is the one "indefinite": quiet, with the sign set.
         if v.is_nan() && !a.is_nan() && !b.is_nan() {
+            self.raise(IE);
             return f64::from_bits(INDEFINITE);
         }
         v
@@ -734,7 +803,13 @@ impl X87 {
             }
         }
         if e <= 0 || e >= 0x7fff {
+            // Out of the range of ordinary numbers (R166): an underflow or an
+            // overflow, inexact.
+            self.raise(if e <= 0 { UE | PE } else { OE | PE });
             return None;
+        }
+        if half || sticky {
+            self.raise(PE);
         }
         Some((hi, sign | e as u16))
     }
@@ -892,6 +967,21 @@ impl X87 {
         cmp80(am, ase, bm, bse)
     }
 
+    /// A comparison's relation, with what it raises (R166): FCOM and its kin
+    /// (`signalling`) raise invalid for any NaN, FUCOM and its kin for a signalling
+    /// one only.
+    fn compared(&self, i: u8, signalling: bool) -> i64 {
+        let rel = self.cmp_st(i);
+        if rel == 2 {
+            let ((am, ase), (bm, bse)) = (self.st80(0), self.st80(i));
+            let snan = |m: u64, se: u16| se & 0x7fff == 0x7fff && m << 1 != 0 && m >> 62 & 1 == 0;
+            if signalling || snan(am, ase) || snan(bm, bse) {
+                self.raise(IE);
+            }
+        }
+        rel
+    }
+
     fn set_cond(&mut self, rel: i64) {
         // C1 is cleared too: the real CPU.
         self.cond &= !CONDS;
@@ -933,6 +1023,7 @@ impl X87 {
         let sw = io.rd(step, 2) as u16;
         self.top = (sw >> 11 & 7) as u8;
         self.cond = sw & CONDS;
+        self.sw = sw & 0x7f;
         self.load_tags(io.rd(step * 2, 2) as u16);
         step * 7
     }
@@ -976,6 +1067,7 @@ impl X87 {
         self.cw = cw;
         self.top = (sw >> 11 & 7) as u8;
         self.cond = sw & CONDS;
+        self.sw = sw & 0x7f;
         for (i, (m, se)) in st.into_iter().enumerate() {
             self.set_st80(i as u8, m, se);
         }
@@ -988,7 +1080,12 @@ impl X87 {
     fn arith_to(&mut self, r: u8, bm: u64, bse: u16, dest: u8) {
         let (am, ase) = self.st80(0);
         if r == 2 || r == 3 {
-            self.set_cond(cmp80(am, ase, bm, bse));
+            let rel = cmp80(am, ase, bm, bse);
+            if rel == 2 {
+                // FCOM: invalid for any NaN (R166).
+                self.raise(IE);
+            }
+            self.set_cond(rel);
             if r == 3 {
                 self.pop();
             }
@@ -1378,21 +1475,23 @@ impl X87 {
             }
             // FUCOMPP, FCOMPP.
             0x15 | 0x33 if i == 1 => {
-                self.set_cond(self.cmp_st(1));
+                self.set_cond(self.compared(1, row == 6));
                 self.pop();
                 self.pop();
             }
             0x1c => match i {
-                // FNENI, FNDISI, FSETPM do nothing; FNCLEX has nothing to clear.
-                0 | 1 | 2 | 4 => {}
+                // FNENI, FNDISI, FSETPM do nothing.
+                0 | 1 | 4 => {}
+                // FNCLEX: the flags (R166).
+                2 => self.sw = 0,
                 // FNINIT.
                 3 => self.reset(),
                 _ => return Err(NotWritten),
             },
             // FUCOMI, FCOMI; and with a pop.
-            0x1d | 0x1e => cmp_flags(self.cmp_st(i), io),
+            0x1d | 0x1e => cmp_flags(self.compared(i, r == 6), io),
             0x3d | 0x3e => {
-                cmp_flags(self.cmp_st(i), io);
+                cmp_flags(self.compared(i, r == 6), io);
                 self.pop();
             }
             // DC: ST(i) = ST(0) op ST(i), the reg field meaning what it means in the D8
@@ -1403,9 +1502,9 @@ impl X87 {
             0x28 => self.empty |= 1 << self.phys(i),
             0x2a => self.copy_st(i, 0),
             // FUCOM, and with a pop.
-            0x2c => self.set_cond(self.cmp_st(i)),
+            0x2c => self.set_cond(self.compared(i, false)),
             0x2d | 0x32 => {
-                self.set_cond(self.cmp_st(i));
+                self.set_cond(self.compared(i, row == 6));
                 self.pop();
             }
             // DE: as DC, then pop.
@@ -1427,8 +1526,91 @@ impl X87 {
     }
 
     /// An escape opcode, D8h to DFh, with its ModRM byte's three fields.
+    ///
+    /// What it raises goes to the status word's flags; an empty register it reads,
+    /// or a full one it pushes onto, is a stack fault (invalid, SF, and C1 clear or
+    /// set). Where something raised is unmasked, the registers stay as they were
+    /// (R166).
     pub fn escape(&mut self, op: u8, md: u8, r: u8, rm: u8, io: &mut Io) -> R<()> {
-        if md == 3 { self.reg(op & 7, r, rm, io) } else { self.mem(op & 7, r, io) }
+        let (reads, pushes) = touches(op & 7, md, r, rm);
+        let before = (self.cw & 0x3f != 0x3f).then(|| self.clone());
+        self.raised.set(0);
+        let mut fault = None;
+        for i in 0..8u8 {
+            if reads >> i & 1 != 0 && self.is_empty(self.phys(if i == 7 { rm } else { i })) {
+                fault = Some(false);
+            }
+        }
+        if pushes && !self.is_empty(self.phys(7)) {
+            fault = Some(true);
+        }
+        if fault.is_some() {
+            self.raise(IE | SF);
+        }
+        let done = if md == 3 { self.reg(op & 7, r, rm, io) } else { self.mem(op & 7, r, io) };
+        let raised = self.raised.get();
+        if let Some(over) = fault {
+            if over {
+                // The value pushed is the indefinite one.
+                self.set_st80(0, 0xc000_0000_0000_0000, 0xffff);
+                self.cond |= C1;
+            } else {
+                self.cond &= !C1;
+            }
+        }
+        if raised & !self.cw & 0x3f != 0
+            && let Some(before) = before
+        {
+            *self = before;
+        }
+        self.sw |= raised;
+        done
+    }
+}
+
+/// Which of the stack an instruction reads (a bit for ST(0) and ST(1), and bit 7
+/// for ST(i)) and whether it pushes (R166), for its stack faults.
+fn touches(row: u8, md: u8, r: u8, i: u8) -> (u8, bool) {
+    const ST0: u8 = 1;
+    const ST1: u8 = 2;
+    const STI: u8 = 0x80;
+    if md != 3 {
+        return match (row, r) {
+            // Arithmetic and comparison with memory.
+            (0 | 2 | 4 | 6, _) => (ST0, false),
+            // The loads.
+            (1, 0) | (3, 0) | (3, 5) | (5, 0) | (7, 0) | (7, 4) | (7, 5) => (0, true),
+            // The stores.
+            (1, 2 | 3) | (3, 1..=3) | (3, 7) | (5, 1..=3) | (7, 1..=3) | (7, 6) | (7, 7) => (ST0, false),
+            _ => (0, false),
+        };
+    }
+    match (row, r) {
+        (0 | 4, _) => (ST0 | STI, false),
+        (1, 0) => (STI, true),
+        (1, 1) => (ST0 | STI, false),
+        (1, 3) => (ST0, false),
+        (1, 4) => (if matches!(i, 0 | 1 | 4) { ST0 } else { 0 }, false),
+        (1, 5) => (0, i < 7),
+        (1, 6) => match i {
+            0 => (ST0, false),
+            1 | 3 | 5 => (ST0 | ST1, false),
+            2 | 4 => (ST0, true),
+            _ => (0, false),
+        },
+        (1, 7) => match i {
+            0 | 1 | 5 => (ST0 | ST1, false),
+            3 => (ST0, true),
+            _ => (ST0, false),
+        },
+        (2, 0..=3) | (3, 0..=3) | (3, 5 | 6) => (ST0 | STI, false),
+        (2, 5) if i == 1 => (ST0 | ST1, false),
+        (5, 2 | 3) => (ST0, false),
+        (5, 4 | 5) => (ST0 | STI, false),
+        (6, 3) if i == 1 => (ST0 | ST1, false),
+        (6, _) => (ST0 | STI, false),
+        (7, 5 | 6) => (ST0 | STI, false),
+        _ => (0, false),
     }
 }
 

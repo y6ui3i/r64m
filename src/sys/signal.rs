@@ -428,6 +428,9 @@ pub fn fault(c: &mut Cpu, m: &mut Mem, s: &mut Sys, stop: &Stop) -> Option<bool>
         Stop::Divide => (libc::SIGFPE as u64, 1, c.rip, 0, 0),
         // SIMD's floating-point exception (R164): trap 19, at the instruction.
         Stop::Simd(code) => (libc::SIGFPE as u64, *code as u64, c.rip, 19, 0),
+        // The x87's floating-point error (R166): trap 16, at the instruction that
+        // waited.
+        Stop::X87(code) => (libc::SIGFPE as u64, *code as u64, c.rip, 16, 0),
         Stop::Undefined => (libc::SIGILL as u64, 2, c.rip, 6, 0),
         Stop::Protection => (libc::SIGSEGV as u64, 0x80, 0, 13, 0),
         // SIGTRAP, from the kernel (SI_KERNEL), of a breakpoint.
@@ -508,7 +511,7 @@ pub fn die_of(signal: i32) -> ! {
 /// The signal a stop is, for `die_of`.
 pub fn signal_of(stop: &Stop) -> i32 {
     match stop {
-        Stop::Divide | Stop::Simd(_) => libc::SIGFPE,
+        Stop::Divide | Stop::Simd(_) | Stop::X87(_) => libc::SIGFPE,
         Stop::Undefined => libc::SIGILL,
         Stop::Breakpoint => libc::SIGTRAP,
         Stop::Fault(f) if f.bus => libc::SIGBUS,

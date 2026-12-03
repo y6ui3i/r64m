@@ -189,3 +189,4 @@ number passes the file's last, a new file is begun.
 - R163: the floating-point environment (2026-12-03)
 - R164: SSE's unmasked exceptions trap (2026-12-03)
 - R165: what a C library does to its threads by signals (2026-12-03)
+- R166: the x87's exceptions (2026-12-03)

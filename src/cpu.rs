@@ -251,6 +251,9 @@ pub enum Stop {
     /// A floating-point exception of SSE that MXCSR does not mask (R164), with the
     /// kernel's code for it. Nothing of the instruction is done but MXCSR's flags.
     Simd(i32),
+    /// An exception of the x87 raised before and unmasked, taken by this instruction,
+    /// which waits (R166): the kernel's code for it. Nothing of it is done.
+    X87(i32),
     /// Never seen outside `step`: an instruction with LOCK found that another thread
     /// had written its operand between its read and its write, and is run again.
     Again,
@@ -1221,6 +1224,12 @@ impl Run<'_> {
         if md != 3 && r == 1 && matches!(op, 0xdb | 0xdd | 0xdf) {
             self.later()?;
         }
+        // An exception raised and unmasked before is taken by the next instruction that
+        // waits: all but FNINIT, FNCLEX, FNSTCW, FNSTSW, FNSTENV and FNSAVE (R166).
+        let waits = !matches!((op, md, r, rm), (0xdb, 3, 4, 0..=4) | (0xdf, 3, 4, 0) | (0xd9, 0..=2, 6 | 7, _) | (0xdd, 0..=2, 6 | 7, _));
+        if waits && let Some(code) = self.c.x87.pending() {
+            return Err(Stop::X87(code));
+        }
         let shape = if md == 3 { Some((0, false)) } else { x87::shape(op & 7, r, env32) };
         let Some((n, store)) = shape else {
             return Err(self.not_written());
@@ -1448,7 +1457,13 @@ impl Run<'_> {
             }
             // FWAIT: there is never an exception waiting.
             // FWAIT: an instruction of the x87's, which marks it as in use.
-            0x9b => self.c.in_use |= 1,
+            0x9b => {
+                // FWAIT takes an exception of the x87 raised and unmasked (R166).
+                if let Some(code) = self.c.x87.pending() {
+                    return Err(Stop::X87(code));
+                }
+                self.c.in_use |= 1
+            }
             0x9c => self.push(self.c.rflags & 0xfc_ffff, self.ssz())?,
             0x9d => {
                 // A program may not change IF or IOPL.
