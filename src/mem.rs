@@ -218,6 +218,14 @@ pub fn note_dont_fork() {
     DONT_FORK.store(true, Ordering::Relaxed);
 }
 
+/// The ranges of the guest's memory a child of fork was not given, found by
+/// `Mem::close_holes` without allocating.
+#[cfg(target_os = "linux")]
+pub struct Holes {
+    list: [(u64, u64); 256],
+    n: usize,
+}
+
 const NOWHERE: Region = Region { start: 0, end: 0, prot: 0 };
 
 /// x86 has no page that can be written or run but not read: any mapping with a
@@ -325,41 +333,59 @@ impl Mem {
         }
     }
 
-    /// In a child of fork (R152): the guest's pages the host did not give it (marked
-    /// MADV_DONTFORK) are taken out of the list, which is the parent's, and the
-    /// reservation put back where they were. The host's own list of the child's
-    /// mappings says which: what of the guest's memory it has no line for.
+    /// In a child of fork, at once (R169): the guest's pages the host did not give
+    /// it (marked MADV_DONTFORK, R152) are holes in the reservation, and the host's
+    /// `mmap` looks from the top for room: the first thing r64m allocated in the
+    /// child could be put there, and be wiped when the hole was closed (one run in
+    /// twelve of `fork_advice` by the checked JIT, once the vDSO was in: the list of
+    /// regions grew into the hole and was lost under r64m's feet). So the holes are
+    /// found and closed before anything is allocated: each region of `list` (the
+    /// list as it was at the fork) is asked of the host with `msync`, which says
+    /// ENOMEM of a range with a page that is not mapped, and halved until the page;
+    /// such a page is reserved again. What was closed is given back for
+    /// `after_fork`, to take out of the list; past `Holes`'s room, a hole is closed
+    /// and its pages left in the list (they read as zero then, not as a fault).
     #[cfg(target_os = "linux")]
-    pub fn after_fork(&mut self) {
+    pub fn close_holes(&self, list: Option<&[Region]>) -> Holes {
+        let mut holes = Holes { list: [(0, 0); 256], n: 0 };
         if !DONT_FORK.load(Ordering::Relaxed) {
+            return holes;
+        }
+        let hp = self.host_page;
+        for r in list.unwrap_or(&self.regions) {
+            self.close_within(self.host_down(r.start), self.host_up(r.end), hp, &mut holes);
+        }
+        holes
+    }
+
+    #[cfg(target_os = "linux")]
+    fn close_within(&self, start: u64, end: u64, hp: u64, holes: &mut Holes) {
+        if start >= end || unsafe { libc::msync(self.host(start) as *mut libc::c_void, (end - start) as usize, libc::MS_ASYNC) } == 0 {
             return;
         }
-        self.sync();
-        let (lo, hi) = (self.base as u64, self.base as u64 + self.size);
-        let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
-        let mut have: Vec<(u64, u64)> = maps
-            .lines()
-            .filter_map(|line| {
-                let (a, b) = line.split_whitespace().next()?.split_once('-')?;
-                let (a, b) = (u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(b, 16).ok()?);
-                (b > lo && a < hi).then(|| (a.max(lo) - lo, b.min(hi) - lo))
-            })
-            .collect();
-        have.sort_unstable();
-        let mut gone = Vec::new();
-        for r in &self.regions {
-            let mut at = r.start;
-            for &(a, b) in have.iter().filter(|&&(a, b)| a < r.end && b > r.start) {
-                if a > at {
-                    gone.push((at, a));
-                }
-                at = at.max(b);
-            }
-            if at < r.end {
-                gone.push((at, r.end));
-            }
+        if end - start > hp {
+            let middle = start + (end - start) / hp / 2 * hp;
+            self.close_within(start, middle, hp, holes);
+            self.close_within(middle, end, hp, holes);
+            return;
         }
-        for (a, b) in gone {
+        let _ = self.host_fresh(start, end);
+        let room = holes.list.len();
+        match holes.list[..holes.n].last_mut() {
+            Some(last) if last.1 == start => last.1 = end,
+            _ if holes.n < room => {
+                holes.list[holes.n] = (start, end);
+                holes.n += 1;
+            }
+            _ => {}
+        }
+    }
+
+    /// In a child of fork, once `close_holes` has closed them: the guest's pages the
+    /// host did not give it are taken out of the list, which is the parent's.
+    #[cfg(target_os = "linux")]
+    pub fn after_fork(&mut self, holes: &Holes) {
+        for &(a, b) in &holes.list[..holes.n] {
             let _ = self.unmap(a, b - a);
         }
     }

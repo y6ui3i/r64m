@@ -945,6 +945,9 @@ fn maps_text(regions: &[crate::mem::Region], host: &str, base: u64, size: u64, h
             "[heap]"
         } else if from <= stack && stack < to {
             "[stack]"
+        } else if from == crate::vdso::VDSO_AT && prot == crate::mem::R | crate::mem::X {
+            // The vDSO's page (R168), as the kernel names its own.
+            "[vdso]"
         } else {
             ""
         };

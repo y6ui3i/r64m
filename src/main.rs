@@ -10,6 +10,7 @@ mod jit;
 mod mem;
 mod profile;
 mod sys;
+mod vdso;
 
 use std::io::Write;
 

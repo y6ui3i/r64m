@@ -28,6 +28,7 @@ const AT_HWCAP: u64 = 16;
 const AT_HWCAP2: u64 = 26;
 const AT_CLKTCK: u64 = 17;
 const AT_EXECFN: u64 = 31;
+const AT_SYSINFO_EHDR: u64 = 33;
 
 /// Where a program that is not linked to a fixed address is put, and where its
 /// interpreter is: Linux's places for them with randomizing off, brought down to
@@ -401,6 +402,8 @@ pub fn first_stack(
     // clock's ticks, no flags.
     if let Some((execfn, platform)) = named {
         aux.extend([(AT_FLAGS, 0), (AT_HWCAP, crate::cpu::FEATURES), (AT_HWCAP2, crate::cpu::hwcap2()), (AT_CLKTCK, 100), (AT_PLATFORM, platform), (AT_EXECFN, execfn)]);
+        // And the vDSO (R168), which C libraries look for at start.
+        aux.push((AT_SYSINFO_EHDR, crate::vdso::put(mem)?));
     }
     aux.push((AT_NULL, 0));
     let mut words = Vec::with_capacity(3 + args.len() + env.len() + 2 * aux.len());

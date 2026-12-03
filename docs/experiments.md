@@ -192,3 +192,4 @@ number passes the file's last, a new file is begun.
 - R166: the x87's exceptions (2026-12-03)
 - R167: time, and the calls only x86-64 has (2026-12-03)
 - R168: a vDSO for the program (2026-12-03)
+- R169: `fork_advice` by the checked JIT, failed once (2026-12-03)
