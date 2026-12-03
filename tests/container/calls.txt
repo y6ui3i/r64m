@@ -813,3 +813,17 @@ gettimeofday by it: 0, within a second 1
 time by it: the same as stored 1, within a second 1
 getcpu by it: 0, a cpu set 1
 ? 0
+$c fexecve
+run by a descriptor that closes on exec
+ended with 0
+run by one that does not
+ended with 0
+4
+ended with 0
+5
+ended with 0
+fexecve: No such file or directory
+ended with 99
+a script
+ended with 0
+? 0

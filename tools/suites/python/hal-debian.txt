@@ -1,0 +1,31 @@
+The necessary bits to build these optional modules were not found:
+_curses                   _curses_panel             _dbm                   
+_gdbm                     _tkinter                  _uuid                  
+readline                                                                   
+To find the necessary bits, look in configure.ac and config.log.
+
+Checked 112 modules (33 built-in, 71 shared, 1 n/a on linux-x86_64, 0 disabled, 7 missing, 0 failed on import)
+tests: ? 2
+
+31 tests skipped:
+    test.test_asyncio.test_windows_events
+    test.test_asyncio.test_windows_utils test.test_gdb.test_backtrace
+    test.test_gdb.test_cfunction test.test_gdb.test_cfunction_full
+    test.test_gdb.test_misc test.test_gdb.test_pretty_print
+    test_android test_apple test_curses test_dbm_gnu test_dbm_ndbm
+    test_devpoll test_free_threading test_idle test_kqueue
+    test_launcher test_msvcrt test_pyrepl test_readline test_startfile
+    test_tcl test_tkinter test_ttk test_ttk_textonly test_turtle
+    test_winapi test_winconsoleio test_winreg test_winsound test_wmi
+
+6 tests skipped (resource denied):
+    test_peg_generator test_smtpnet test_socketserver test_urllib2net
+    test_urllibnet test_zipfile64
+
+5 tests failed:
+    test.test_asyncio.test_base_events test_pathlib test_posix
+    test_posixpath test_socket
+
+438 tests OK.
+
+Total tests: run=44,278 skipped=2,080

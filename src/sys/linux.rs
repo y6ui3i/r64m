@@ -1380,6 +1380,32 @@ fn execve_of(m: &Mem, s: &Sys, name: Vec<u8>, argv: u64, envp: u64) -> Result<u6
     if !(got == 4 && magic == *b"\x7fELF" || got >= 2 && magic[..2] == *b"#!") {
         return Err(ENOEXEC);
     }
+    // A program named by a descriptor of this process that closes on exec
+    // (`fexecve`, `execveat` with AT_EMPTY_PATH): the host's `execve` would close
+    // it before the new r64m opened it, where the kernel holds the file first. The
+    // new r64m is given a copy that stays open, and closes it before the program's
+    // first instruction (R177). A script so named the kernel refuses: its
+    // interpreter could not open it.
+    let by = [&b"/proc/self/fd/"[..], b"/dev/fd/"].iter().find_map(|p| file.as_bytes().strip_prefix(*p));
+    let by = by.and_then(|n| std::str::from_utf8(n).ok()?.parse::<i32>().ok());
+    let mut copy = None;
+    if let Some(fd) = by {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags >= 0 && flags & libc::FD_CLOEXEC != 0 {
+            if magic[..2] == *b"#!" {
+                return Err(ENOENT);
+            }
+            let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD, 1000) };
+            if dup < 0 {
+                return Err(errno());
+            }
+            copy = Some(dup);
+        }
+    }
+    let file = match copy {
+        Some(dup) => CString::new(format!("/proc/self/fd/{dup}")).expect("no zero inside"),
+        None => file,
+    };
 
     let given = strings(m, argv)?;
     let env = strings(m, envp)?;
@@ -1398,6 +1424,9 @@ fn execve_of(m: &Mem, s: &Sys, name: Vec<u8>, argv: u64, envp: u64) -> Result<u6
     if s.seccomp.on() {
         args.push(CString::new(format!("--seccomp={}", s.seccomp.to_text())).map_err(|_| EINVAL)?);
     }
+    if let Some(dup) = copy {
+        args.push(CString::new(format!("--close={dup}")).map_err(|_| EINVAL)?);
+    }
     // The name the program is given for itself need not be its path.
     args.push(c"--argv0".to_owned());
     args.push(given.first().cloned().unwrap_or_else(|| file.clone()));
@@ -1410,7 +1439,11 @@ fn execve_of(m: &Mem, s: &Sys, name: Vec<u8>, argv: u64, envp: u64) -> Result<u6
     // What this process added to the cache of translations, before it is gone.
     crate::jit::cache::save();
     unsafe { libc::execve(args[0], args.as_ptr(), env.as_ptr()) };
-    Err(errno())
+    let e = errno();
+    if let Some(dup) = copy {
+        unsafe { libc::close(dup) };
+    }
+    Err(e)
 }
 
 // ---- the table ---------------------------------------------------------------------------------
@@ -2161,6 +2194,39 @@ static NOTES_THE_PIPE: extern "C" fn() = {
     }
     note
 };
+
+/// Which of the descriptors 0, 1 and 2 the process was started without. Rust's
+/// runtime opens /dev/null in their place before `main`, for its own programs'
+/// sake; the guest is to find them closed, as its parent left them (R175: Python's
+/// tests start it so, and it then makes no `sys.stdin` and ends as it is told). So
+/// they are noted before the runtime starts, as SIGPIPE is above.
+static CLOSED_AT_START: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[used]
+#[unsafe(link_section = ".init_array")]
+static NOTES_THE_CLOSED: extern "C" fn() = {
+    extern "C" fn note() {
+        let mut closed = 0;
+        for fd in 0..3 {
+            if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
+                closed |= 1 << fd;
+            }
+        }
+        CLOSED_AT_START.store(closed, std::sync::atomic::Ordering::Relaxed);
+    }
+    note
+};
+
+/// The descriptors the runtime opened in place of closed ones, closed again: right
+/// before the guest's first instruction, when r64m has opened what it keeps.
+pub fn close_what_was_closed() {
+    let closed = CLOSED_AT_START.load(std::sync::atomic::Ordering::Relaxed);
+    for fd in 0..3 {
+        if closed & 1 << fd != 0 {
+            unsafe { libc::close(fd) };
+        }
+    }
+}
 
 /// What the process was given that a program started by `execve` keeps and r64m
 /// must know of: the signals that are ignored, and those that are blocked.

@@ -14,6 +14,8 @@
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+pub use linux::close_what_was_closed;
+#[cfg(target_os = "linux")]
 pub mod signal;
 pub mod seccomp;
 #[cfg(target_os = "linux")]

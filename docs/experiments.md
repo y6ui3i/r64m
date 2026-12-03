@@ -196,3 +196,8 @@ number passes the file's last, a new file is begun.
 - R170: Lua 5.4.7's own test suite, held to hal (2026-12-03)
 - R171: zlib 1.3.1, its tests and a round trip at each level, held to hal (2026-12-03)
 - R172: SQLite 3.50.4's own test suite, held to hal (2026-12-03)
+- R173: CPython 3.13.9's own test suite, held to hal (2026-12-03)
+- R174: io_destroy's hole, which r64m allocated into (2026-12-03)
+- R175: standard descriptors a program is started without (2026-12-03)
+- R176: SIGSEGV and SIGBUS sent, not faults (2026-12-03)
+- R177: a program run by a descriptor that closes on exec (2026-12-03)

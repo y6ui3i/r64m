@@ -127,3 +127,18 @@ yes ended with 141
 $$ cd /tmp && ln -s nowhere r64m-l && chown -h 1234:5678 r64m-l && stat -c '%u:%g %N' r64m-l; rm -f r64m-l
 1234:5678 'r64m-l' -> 'nowhere'
 ? 0
+$$ cd /tmp && f=$(printf 'r64m-\377.sh') && printf '#!/bin/sh\nprintf "%%s|%%s\\n" "$0" "$1" | od -An -tx1\n' > "$f" && chmod +x "$f" && "./$f" "$(printf 'a\377b')"; echo $?; rm -f "$f"
+ 2e 2f 72 36 34 6d 2d ff 2e 73 68 7c 61 ff 62 0a
+0
+? 0
+$$ (exec 0<&-; ls /proc/self/fd > /tmp/r64m-fd; cat /tmp/r64m-fd | tr "\n" " "; echo); (exec 0<&- 2>&-; ls /proc/self/fd > /tmp/r64m-fd; cat /tmp/r64m-fd | tr "\n" " "; echo); rm -f /tmp/r64m-fd
+0 1 2 
+0 1 
+? 0
+$$ sh -c "kill -SEGV \$\$"; echo $?; sh -c "kill -BUS \$\$"; echo $?; sh -c "trap \"echo caught\" SEGV; kill -SEGV \$\$; echo after"; echo $?
+139
+135
+caught
+after
+0
+? 0
