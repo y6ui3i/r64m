@@ -204,3 +204,4 @@ number passes the file's last, a new file is begun.
 - R178: where the speed stands, on the Mac (2026-12-03)
 - R179: where the bench's time goes (2026-12-04)
 - R180: an instruction read once in each translation (2026-12-04)
+- R181: what a stack of return addresses would save (2026-12-04)
