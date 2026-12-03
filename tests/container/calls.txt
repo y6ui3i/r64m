@@ -797,7 +797,6 @@ ioperm beyond the ports: EPERM
 getcpu: 0, a cpu below 4096 1, node 0
 ? 0
 $c vdso
-! waits all: r64m gives the program no vDSO; AT_SYSINFO_EHDR is not in the auxiliary vector (R168)
 AT_SYSINFO_EHDR: given 1
 an ELF image 1, 64 bits 1, ET_DYN 1, x86-64 1
 a PT_LOAD 1, a PT_DYNAMIC 1

@@ -725,11 +725,15 @@ fn fork(c: &mut Cpu, m: &mut Mem, s: &mut Sys, flags: u64, stack: u64, parent_ti
         // they are its parent's to write (R087).
         let mut kept = crate::jit::cache::held();
         let pid = unsafe { libc::fork() };
+        // In the child, before r64m allocates anything there (R169): the pages the
+        // host left out (MADV_DONTFORK) reserved again.
+        let holes = if pid == 0 { Some(m.close_holes(_regions.as_deref().map(|r| r.as_slice()))) } else { None };
         if let (0, Some(kept)) = (pid, kept.as_mut()) {
             kept.forget();
         }
-        pid
+        (pid, holes)
     };
+    let (pid, holes) = pid;
     match pid {
         pid if pid < 0 => {
             let e = errno();
@@ -752,7 +756,9 @@ fn fork(c: &mut Cpu, m: &mut Mem, s: &mut Sys, flags: u64, stack: u64, parent_ti
             s.proc().robust.clear();
             // Nor is it traced, or a tracer of its parent's tracees (R140).
             super::trace::forked();
-            m.after_fork();
+            if let Some(holes) = &holes {
+                m.after_fork(holes);
+            }
             Ok(0)
         }
         pid => {
