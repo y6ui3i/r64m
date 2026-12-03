@@ -190,3 +190,5 @@ number passes the file's last, a new file is begun.
 - R164: SSE's unmasked exceptions trap (2026-12-03)
 - R165: what a C library does to its threads by signals (2026-12-03)
 - R166: the x87's exceptions (2026-12-03)
+- R167: time, and the calls only x86-64 has (2026-12-03)
+- R168: a vDSO for the program (2026-12-03)

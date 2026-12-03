@@ -1709,9 +1709,21 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
             p(m, a[3]).and_then(|until| raw(449, [words.as_ptr() as u64, a[1], a[2], until, a[4], 0]))
         }
         // The table of segments of the process's own (modify_ldt): read, there is
-        // none; to write one is for code of 16 and 32 bits, which r64m does not run.
-        154 if matches!(a[0], 0 | 2) => Ok(0),
-        154 => Err(ENOSYS),
+        // none; the default one, read, is as many zeros as asked, to 128 bytes; to
+        // write one is for code of 16 and 32 bits, which r64m does not run. The
+        // kernel answers as an int made unsigned (R167): an error comes back as
+        // 32 bits, not as a negative number.
+        154 => Ok(match a[0] {
+            0 => 0,
+            2 => {
+                let n = a[2].min(128);
+                match m.write_bytes(a[1], &vec![0; n as usize]) {
+                    Ok(()) => n,
+                    Err(_) => EFAULT.wrapping_neg() as u32 as u64,
+                }
+            }
+            _ => ENOSYS.wrapping_neg() as u32 as u64,
+        }),
         303 => same(m, libc::SYS_name_to_handle_at, 0b1110),
         // What reaches into the kernel or the machine itself, refused as a container
         // of Docker's refuses it whatever it is given (R137: asked of hal, each

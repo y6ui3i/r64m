@@ -750,3 +750,67 @@ setgroups 0, setgid 0, setuid 0
   threads with uid 1000: 3 of 3, gid 1000: 3 of 3, this one 1
   getgroups: 1, 1000
 ? 0
+$c time_calls
+time: within a second of the clock 1, stored the same 1
+time to a bad address: EFAULT
+gettimeofday: 0, within a second 1, microseconds below a million 1
+gettimeofday of the zone alone: 0, zone 0 0
+vsyscall gettimeofday: 0, within a second of the clock 1
+vsyscall time: the same as returned 1, within a second 1
+vsyscall getcpu: 0, a cpu set 1
+vsyscall page read: signal 11
+REALTIME: 0 0, not back 1, nanoseconds in range 1, resolution 0: 0.000000001
+MONOTONIC: 0 0, not back 1, nanoseconds in range 1, resolution 0: 0.000000001
+PROCESS_CPUTIME_ID: 0 0, not back 1, nanoseconds in range 1, resolution 0: 0.000000001
+THREAD_CPUTIME_ID: 0 0, not back 1, nanoseconds in range 1, resolution 0: 0.000000001
+MONOTONIC_RAW: 0 0, not back 1, nanoseconds in range 1, resolution 0: 0.000000001
+REALTIME_COARSE: 0 0, not back 1, nanoseconds in range 1, resolution 0: above a nanosecond 1, at most 10 ms 1
+MONOTONIC_COARSE: 0 0, not back 1, nanoseconds in range 1, resolution 0: above a nanosecond 1, at most 10 ms 1
+BOOTTIME: 0 0, not back 1, nanoseconds in range 1, resolution 0: 0.000000001
+TAI: 0 0, not back 1, nanoseconds in range 1, resolution 0: 0.000000001
+TAI less REALTIME, seconds: from 0 to 37 1
+BOOTTIME not below MONOTONIC: 1
+clock 99: EINVAL
+clock -1: EINVAL
+getres of clock 99: EINVAL
+getres to no place: 0
+clock_gettime to a bad address: EFAULT
+clock_settime of REALTIME: EPERM
+clock_settime of MONOTONIC: EPERM
+nanosleep of -1 s: EINVAL
+nanosleep of a billion ns: EINVAL
+nanosleep of nothing: 0
+clock_nanosleep of clock 99: 22
+clock_nanosleep of THREAD_CPUTIME_ID: 22
+clock_nanosleep to 50 ms on: 0, not woken early 1, within a second 1
+clock_nanosleep to a time past: 0, at once 1
+clock_nanosleep to a REALTIME time: 0, not woken early 1
+modify_ldt read: 0
+modify_ldt read of the default: 64, zeros 64
+modify_ldt read of the default, 4096 asked: 128
+modify_ldt read of the default to a bad address: 4294967282
+modify_ldt of function 7: 4294967258
+iopl(3): EPERM
+iopl(4): EPERM
+ioperm of port 0x80: EPERM
+ioperm beyond the ports: EPERM
+getcpu: 0, a cpu below 4096 1, node 0
+? 0
+$c vdso
+! waits all: r64m gives the program no vDSO; AT_SYSINFO_EHDR is not in the auxiliary vector (R168)
+AT_SYSINFO_EHDR: given 1
+an ELF image 1, 64 bits 1, ET_DYN 1, x86-64 1
+a PT_LOAD 1, a PT_DYNAMIC 1
+DT_SYMTAB 1, DT_STRTAB 1, DT_HASH 1, DT_VERSYM 1, DT_VERDEF 1
+  __vdso_clock_gettime: version LINUX_2.6
+  __vdso_clock_getres: version LINUX_2.6
+  __vdso_gettimeofday: version LINUX_2.6
+  __vdso_time: version LINUX_2.6
+  __vdso_getcpu: version LINUX_2.6
+clock_gettime by it: 0, within a second 1
+  of clock 99: -22
+clock_getres by it: 0, 0.000000001
+gettimeofday by it: 0, within a second 1
+time by it: the same as stored 1, within a second 1
+getcpu by it: 0, a cpu set 1
+? 0
