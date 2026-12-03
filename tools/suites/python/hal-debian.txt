@@ -28,4 +28,3 @@ tests: ? 2
 
 438 tests OK.
 
-Total tests: run=44,278 skipped=2,080

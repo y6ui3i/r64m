@@ -11,7 +11,9 @@ start=$(date +%s)
 timeout ${PY_LIMIT:-10800} ./python -m test -j4 -u all,-network,-urlfetch,-largefile,-cpu --timeout 1800 > test.log 2>&1
 echo "tests: ? $?"
 end=$(date +%s)
-# The summary: from regrtest's first line of counts to the end, without times.
-awk '/^== Tests result|^[0-9]+ tests? (OK|failed|skipped|altered)|^All [0-9]+ tests OK/{p=1} p' test.log | grep -v -E "^Total duration|^Total test files|^Result:|^== Tests result" | sed -E 's/ +$//'
+# The summary: from regrtest's first line of counts to the end, without times,
+# and without its count of test cases, which hangs on the host's kernel too (the
+# protocols it has: R173).
+awk '/^== Tests result|^[0-9]+ tests? (OK|failed|skipped|altered)|^All [0-9]+ tests OK/{p=1} p' test.log | grep -v -E "^Total duration|^Total test files|^Total tests|^Result:|^== Tests result" | sed -E 's/ +$//'
 echo "seconds: $((end - start))" > /tmp/seconds
 cp test.log /tmp/test.log
