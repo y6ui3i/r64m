@@ -556,6 +556,9 @@ pub fn deliver(c: &mut Cpu, m: &mut Mem, s: &mut Sys) {
 
 /// A fault of the guest's own: true if its handler for it was entered.
 pub fn fault(c: &mut Cpu, m: &mut Mem, s: &mut Sys, stop: &crate::cpu::Stop) -> bool {
+    if vsyscall(c, m, s, stop) {
+        return true;
+    }
     #[cfg(target_os = "linux")]
     return signal::fault(c, m, s, stop) == Some(true);
     #[cfg(not(target_os = "linux"))]
@@ -563,6 +566,38 @@ pub fn fault(c: &mut Cpu, m: &mut Mem, s: &mut Sys, stop: &crate::cpu::Stop) -> 
         let _ = (c, m, s, stop);
         false
     }
+}
+
+/// The vsyscall page (R167): x86-64 Linux keeps three entries at
+/// 0xffffffffff600000, gettimeofday, time and getcpu, 1 KiB apart, for programs
+/// older than the vDSO. The page is not the guest's to read (the kernel maps it to
+/// be executed only); a call to one of the three is taken where it faults, as the
+/// kernel takes it (`emulate_vsyscall`): the call is made, and the guest returns to
+/// the address on its stack. True if it was one.
+fn vsyscall(c: &mut Cpu, m: &mut Mem, s: &mut Sys, stop: &crate::cpu::Stop) -> bool {
+    const PAGE_AT: u64 = 0xffff_ffff_ff60_0000;
+    let crate::cpu::Stop::Fault(f) = stop else { return false };
+    if f.access != crate::mem::Access::Fetch || f.addr != c.rip {
+        return false;
+    }
+    let number = match c.rip.wrapping_sub(PAGE_AT) {
+        0 => 96,
+        0x400 => 201,
+        0x800 => 309,
+        _ => return false,
+    };
+    let rsp = c.reg[crate::cpu::RSP];
+    let Ok(back) = m.read_u64(rsp) else { return false };
+    // A signal that waits is delivered at the address the guest returns to, not
+    // before the call: none of the three waits.
+    let kick = std::mem::replace(&mut c.kick, 0);
+    c.reg[RAX] = number;
+    c.rip = back;
+    c.reg[crate::cpu::RSP] = rsp + 8;
+    let ended = call(c, m, s);
+    c.kick |= kick;
+    debug_assert!(ended.is_none());
+    true
 }
 
 /// The process ends for a fault of the guest's that nothing handles: as the signal
