@@ -428,6 +428,15 @@ fn hex(v: usize) -> [u8; 16] {
 /// A fault anywhere else is r64m's own: the handler steps aside, and the fault happens
 /// again and ends the process as it would have.
 extern "C" fn on_fault(signal: libc::c_int, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
+    // Not a fault but a signal sent, by `kill`, `tgkill` or `sigqueue` (a code of
+    // the sender's, not above zero): the guest's, as any other signal sent is
+    // (R176: Python's faulthandler raises SIGSEGV, and r64m took it for a fault of
+    // its own).
+    #[cfg(target_os = "linux")]
+    if !info.is_null() && unsafe { (*info).si_code } <= 0 {
+        crate::sys::signal::arrived(signal, info, context);
+        return;
+    }
     let (regs, pc) = unsafe { saved(context) };
     let at = *pc as usize;
     // A store of r64m's own into the guest's memory that the host refused: one of

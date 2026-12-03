@@ -83,7 +83,7 @@ pub fn look_word() -> *const u32 {
 
 /// The host's handler: the signal is noted for this thread, and its blocks are told
 /// to leave. Nothing else is done here.
-extern "C" fn arrived(signal: libc::c_int, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
+pub(crate) extern "C" fn arrived(signal: libc::c_int, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
     // A thread that was running generated code, or was about to, is told by the top
     // bit of its count of instructions, which its blocks test (R039).
     let registers = unsafe { &mut (*(context as *mut libc::ucontext_t)).uc_mcontext };
@@ -233,6 +233,12 @@ fn deliver_with(c: &mut Cpu, m: &mut Mem, s: &mut Sys, during: Option<u64>) -> b
         }
         let action = s.proc().actions[signal];
         if action[0] <= 1 {
+            // SIGBUS and SIGSEGV sent, not faults (R176): the host's are r64m's
+            // own, so their default, the end of the process, is r64m's to make.
+            if action[0] == 0 && matches!(signal, 7 | 11) {
+                super::process_ends(m, s);
+                die_of(signal as i32);
+            }
             continue;
         }
         let info = WAITING.with(|w| unsafe { (*w.info.get())[signal] });

@@ -176,18 +176,23 @@ fn environment() -> Vec<Vec<u8>> {
 
 /// The program a file that begins with "#!" names on its first line, and the one
 /// argument that may follow it.
-fn shebang(img: &[u8]) -> Option<(String, Option<String>)> {
+fn shebang(img: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     let line = img.strip_prefix(b"#!")?;
-    let line = String::from_utf8_lossy(line.split(|&b| b == b'\n').next()?).into_owned();
-    let line = line.trim();
-    let (program, rest) = match line.split_once([' ', '\t']) {
-        Some((program, rest)) => (program, rest.trim()),
-        None => (line, ""),
+    let line = line.split(|&b| b == b'\n').next()?.trim_ascii();
+    let (program, rest) = match line.iter().position(|&b| b == b' ' || b == b'\t') {
+        Some(i) => (&line[..i], line[i + 1..].trim_ascii()),
+        None => (line, &[][..]),
     };
     if program.is_empty() {
         return None;
     }
-    Some((program.to_string(), (!rest.is_empty()).then(|| rest.to_string())))
+    Some((program.to_vec(), (!rest.is_empty()).then(|| rest.to_vec())))
+}
+
+/// A path given as bytes, as the kernel takes it.
+fn as_path(bytes: &[u8]) -> &std::path::Path {
+    use std::os::unix::ffi::OsStrExt;
+    std::path::Path::new(std::ffi::OsStr::from_bytes(bytes))
 }
 
 fn fail(what: std::fmt::Arguments) -> ! {
@@ -269,18 +274,24 @@ fn account(program: &str, blocks: Option<&jit::run::Jit>, steps: u64) {
 
 fn main() {
     let _ = BEGAN.set(std::time::Instant::now());
-    let mut args: Vec<String> = std::env::args().collect();
+    // The arguments are bytes, as the kernel gives them: a program's arguments and
+    // its path need not be UTF-8 (R173, seen with Python's own tests). r64m's own
+    // options, the ones before the program, are text.
+    use std::os::unix::ffi::OsStringExt;
+    let mut rest: Vec<Vec<u8>> = std::env::args_os().map(|a| a.into_vec()).collect();
     // Started by the kernel for an x86-64 program (registered with `binfmt_misc`
     // under this name, with the flag that keeps the program's own first argument:
     // R049): what follows is the program's path, the first argument it was given,
     // and the rest. No option can be given this way: it is the JIT, as with
     // nothing said, and quiet.
-    let by_kernel = std::path::Path::new(&args.remove(0)).file_name().is_some_and(|n| n == "r64m-binfmt");
-    if by_kernel && args.len() >= 2 {
-        let path = args.remove(0);
-        let name = args.remove(0);
-        args.splice(0..0, ["--quiet".to_string(), "--argv0".to_string(), name, path]);
+    let by_kernel = as_path(&rest.remove(0)).file_name().is_some_and(|n| n == "r64m-binfmt");
+    if by_kernel && rest.len() >= 2 {
+        let path = rest.remove(0);
+        let name = rest.remove(0);
+        rest.splice(0..0, [b"--quiet".to_vec(), b"--argv0".to_vec(), name, path]);
     }
+    let options = rest.iter().take_while(|a| a.starts_with(b"--") && *a != b"--argv0").count();
+    let mut args: Vec<String> = rest.drain(..options).map(|a| String::from_utf8_lossy(&a).into_owned()).collect();
     // The options as they were given, for a program that starts another (`execve`
     // is r64m started again with them, ADR 0017).
     let mut own_options: Vec<String> = args.iter().take_while(|a| a.starts_with("--") && *a != "--argv0").cloned().collect();
@@ -297,6 +308,11 @@ fn main() {
     // Started by a traced `execve` (R140): not the options' to carry on.
     let traced = args.iter().take_while(|a| a.starts_with("--")).position(|a| a == "--traced").map(|i| args.remove(i)).is_some();
     own_options.retain(|o| o != "--traced");
+    // A copy of the descriptor the program was named by, which r64m is to close
+    // before the program's first instruction (R177): not the options' to carry on.
+    let close = args.iter().take_while(|a| a.starts_with("--")).position(|a| a.starts_with("--close=")).map(|i| args.remove(i));
+    let close: Option<i32> = close.and_then(|a| a["--close=".len()..].parse().ok());
+    own_options.retain(|o| !o.starts_with("--close="));
     own_options.retain(|o| !o.starts_with("--seccomp="));
     own_options.retain(|o| !o.starts_with("--limits="));
     let cache = cache.or_else(|| {
@@ -375,6 +391,8 @@ fn main() {
     if trace {
         args.remove(0);
     }
+    // An option r64m does not know is taken for the program, as it always was.
+    let mut args: Vec<Vec<u8>> = args.into_iter().map(String::into_bytes).chain(rest).collect();
     if asked_jit && interpret {
         fail(format_args!("--interpret and --jit: one or the other"));
     }
@@ -392,7 +410,7 @@ fn main() {
     // The name the program is given for itself, if it is not to be its path: as
     // `execve` hands it on.
     let mut argv0 = None;
-    if args.first().is_some_and(|a| a == "--argv0") && args.len() >= 2 {
+    if args.first().is_some_and(|a| a == b"--argv0") && args.len() >= 2 {
         args.remove(0);
         argv0 = Some(args.remove(0));
     }
@@ -414,14 +432,15 @@ fn main() {
     // seen with HAProxy).
     #[cfg(target_os = "linux")]
     {
-        let name = path.rsplit('/').next().unwrap_or(path);
+        let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
         let mut bytes = [0u8; 16];
         let n = name.len().min(15);
-        bytes[..n].copy_from_slice(&name.as_bytes()[..n]);
+        bytes[..n].copy_from_slice(&name[..n]);
         unsafe { libc::prctl(libc::PR_SET_NAME, bytes.as_ptr()) };
     }
 
-    let mut img = elf::File::open(path).unwrap_or_else(|e| fail(format_args!("{path}: {e}")));
+    let shown = |p: &[u8]| String::from_utf8_lossy(p).into_owned();
+    let mut img = elf::File::open(as_path(path)).unwrap_or_else(|e| fail(format_args!("{}: {e}", shown(path))));
     // A file that begins with "#!" names the program that is to run it: that one is
     // loaded, with its one argument if it has one, and then the file's own name.
     let mut args = args.clone();
@@ -432,11 +451,12 @@ fn main() {
         }
         args.insert(0, program);
         argv0 = None;
-        img = elf::File::open(&args[0]).unwrap_or_else(|e| fail(format_args!("{}: {e}", args[0])));
+        img = elf::File::open(as_path(&args[0])).unwrap_or_else(|e| fail(format_args!("{}: {e}", shown(&args[0]))));
     }
-    let path = &args[0].clone();
+    let path = &shown(&args[0]);
+    let path_bytes = args[0].clone();
     if let (true, false, Some(dir)) = (jit, jit_check || jit::translate::COUNTING.load(std::sync::atomic::Ordering::Relaxed), &cache) {
-        jit::cache::open(std::path::Path::new(dir), std::path::Path::new(path));
+        jit::cache::open(std::path::Path::new(dir), as_path(&path_bytes));
     }
     // (With `--copy-files` a file's bytes are copied as they were before R053.)
     let copy = sys::COPY_FILES.load(std::sync::atomic::Ordering::Relaxed);
@@ -451,15 +471,15 @@ fn main() {
     }
     // The program's file is looked at no more: its mapping in r64m is given back.
     drop(img);
-    let mut guest_args: Vec<&[u8]> = args.iter().map(|a| a.as_bytes()).collect();
+    let mut guest_args: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
     if let Some(name) = &argv0 {
-        guest_args[0] = name.as_bytes();
+        guest_args[0] = name.as_slice();
     }
     // The environment is r64m's own, but for a trace: the real CPU's traces were
     // taken with none, and the stack pointer is in every line.
     let own_env: Vec<Vec<u8>> = if trace { Vec::new() } else { environment() };
     let guest_env: Vec<&[u8]> = own_env.iter().map(|e| e.as_slice()).collect();
-    let rsp = elf::first_stack(&mut mem, &loaded, path.as_bytes(), &guest_args, &guest_env)
+    let rsp = elf::first_stack(&mut mem, &loaded, &path_bytes, &guest_args, &guest_env)
         .unwrap_or_else(|e| fail(format_args!("{path}: {e}")));
 
     // Where the arguments lie, for /proc/self/cmdline (R155): from the first's
@@ -525,6 +545,11 @@ fn main() {
     // instruction (R140).
     if traced {
         sys::exec_stop(&mut c, &mut mem, &mut system);
+    }
+    #[cfg(target_os = "linux")]
+    sys::close_what_was_closed();
+    if let Some(fd) = close {
+        unsafe { libc::close(fd) };
     }
     let code = loop {
         mem.sync();
@@ -679,10 +704,12 @@ mod tests {
 
     #[test]
     fn the_program_a_script_names() {
-        assert_eq!(shebang(b"#!/bin/sh\necho hi\n"), Some(("/bin/sh".to_string(), None)));
+        assert_eq!(shebang(b"#!/bin/sh\necho hi\n"), Some((b"/bin/sh".to_vec(), None)));
         // One argument, which is all the rest of the line as the kernel has it.
-        assert_eq!(shebang(b"#! /usr/bin/env  python3 -u \n"), Some(("/usr/bin/env".to_string(), Some("python3 -u".to_string()))));
-        assert_eq!(shebang(b"#!/bin/busybox sh"), Some(("/bin/busybox".to_string(), Some("sh".to_string()))));
+        assert_eq!(shebang(b"#! /usr/bin/env  python3 -u \n"), Some((b"/usr/bin/env".to_vec(), Some(b"python3 -u".to_vec()))));
+        assert_eq!(shebang(b"#!/bin/busybox sh"), Some((b"/bin/busybox".to_vec(), Some(b"sh".to_vec()))));
+        // Bytes as they are, UTF-8 or not (R173).
+        assert_eq!(shebang(b"#!/opt/\xff/sh \xfe\n"), Some((b"/opt/\xff/sh".to_vec(), Some(b"\xfe".to_vec()))));
         assert_eq!(shebang(b"\x7fELF"), None);
         assert_eq!(shebang(b"#!\n"), None);
     }

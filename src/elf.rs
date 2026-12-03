@@ -150,7 +150,8 @@ enum Held {
 }
 
 impl File {
-    pub fn open(path: &str) -> std::io::Result<File> {
+    pub fn open(path: impl AsRef<std::path::Path>) -> std::io::Result<File> {
+        let path = path.as_ref();
         let file = std::fs::File::open(path)?;
         let len = file.metadata()?.len() as usize;
         #[cfg(unix)]
