@@ -683,9 +683,14 @@ const CLONE_CHILD_SETTID: u64 = 0x100_0000;
 /// waits at a pipe whose other end the child holds until then.
 #[allow(clippy::too_many_arguments)]
 fn fork(c: &mut Cpu, m: &mut Mem, s: &mut Sys, flags: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64) -> Result<u64, u64> {
-    // Memory shared with a child that goes on beside: a thread.
-    if flags & CLONE_VM != 0 && flags & CLONE_VFORK == 0 {
+    // Memory shared with a child that goes on beside, in the same group: a thread.
+    if flags & CLONE_THREAD != 0 {
         return thread(c, m, s, flags, stack, parent_tid, child_tid, tls);
+    }
+    // Memory shared with a child of its own, as posix_spawn makes one (R161).
+    #[cfg(target_arch = "aarch64")]
+    if flags & CLONE_VM != 0 {
+        return sharing_child(c, m, s, flags, stack, parent_tid, child_tid, tls);
     }
     let mut wait = [-1i32; 2];
     if flags & CLONE_VFORK != 0 {
@@ -767,6 +772,130 @@ fn fork(c: &mut Cpu, m: &mut Mem, s: &mut Sys, flags: u64, stack: u64, parent_ti
 }
 
 const CLONE_SETTLS: u64 = 0x8_0000;
+const CLONE_THREAD: u64 = 0x1_0000;
+const CLONE_FS: u64 = 0x200;
+const CLONE_FILES: u64 = 0x400;
+
+/// The host's `clone` (220) with `flags`, the child on the host's stack `stack`
+/// and told by `ctid` (CLONE_CHILD_CLEARTID) when it starts a program or ends; the
+/// child calls `entry(arg)`, which never returns. The parent gets the child's
+/// number (with CLONE_VFORK, once the child has started a program or ended).
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn host_clone(flags: u64, stack: u64, ctid: *mut u32, entry: extern "C" fn(*mut libc::c_void) -> !, arg: *mut libc::c_void) -> i64 {
+    core::arch::naked_asm!(
+        "mov x9, x3",
+        "mov x10, x4",
+        "mov x4, x2",
+        "mov x2, xzr",
+        "mov x3, xzr",
+        "mov x8, #220",
+        "svc #0",
+        "cbz x0, 2f",
+        "ret",
+        "2: mov x29, xzr",
+        "mov x30, xzr",
+        "mov x0, x10",
+        "blr x9",
+        "brk #0",
+    )
+}
+
+/// What a child of CLONE_VM starts from (R161).
+#[cfg(target_arch = "aarch64")]
+struct ChildStart {
+    c: Cpu,
+    view: Mem,
+    its: Sys,
+    body: fn(Cpu, Mem, Sys),
+    set_tid: Option<u64>,
+}
+
+/// The first thing a child of CLONE_VM runs, on its own stack of the host's, with
+/// the thread-local storage of the thread of r64m's that made it.
+#[cfg(target_arch = "aarch64")]
+extern "C" fn child_starts(arg: *mut libc::c_void) -> ! {
+    let start = unsafe { Box::from_raw(arg as *mut ChildStart) };
+    let ChildStart { c, mut view, its, body, set_tid } = *start;
+    // The host's signals as the guest's (the lending thread blocked them all).
+    super::block_on_host(its.blocked);
+    if let Some(at) = set_tid {
+        let _ = view.write_u32(at, unsafe { libc::gettid() } as u32);
+    }
+    body(c, view, its);
+    // (`body` ends the process itself: `Sys::alone`.)
+    unsafe { libc::syscall(libc::SYS_exit_group, 0) };
+    unreachable!("exit_group came back")
+}
+
+/// A child of CLONE_VM without CLONE_THREAD (R161): a process of the host's that
+/// shares the memory with r64m, as the guest's shares it with its parent, made by
+/// the host's `clone` with CLONE_VM and what else of CLONE_VFORK, CLONE_FILES,
+/// CLONE_FS and the end signal the guest asked for. It runs the guest from where
+/// `clone` leaves a child, on a stack of the host's of its own, with the regions'
+/// list shared as a thread's is and a copy of what r64m keeps of the process.
+///
+/// The host's thread-local storage it runs with is lent by a thread made for
+/// that: the thread makes the `clone`, gives back the child's number, and waits,
+/// with every signal blocked, until the kernel clears the word it was given
+/// (CLONE_CHILD_CLEARTID: the child has started a program or ended). Nothing
+/// else uses that storage meanwhile. With CLONE_VFORK the kernel holds the thread
+/// in `clone` until then, and the guest's parent waits for the thread.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+fn sharing_child(c: &mut Cpu, m: &mut Mem, s: &mut Sys, flags: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64) -> Result<u64, u64> {
+    let Some(body) = s.thread else { return Err(ENOSYS) };
+    let mut child = c.clone();
+    child.reg[crate::cpu::RAX] = 0;
+    if stack != 0 {
+        child.reg[RSP] = stack;
+    }
+    if flags & CLONE_SETTLS != 0 {
+        child.fs_base = tls;
+    }
+    child.left_from = 0;
+    let mut its = s.for_child();
+    if flags & CLONE_CHILD_CLEARTID != 0 {
+        its.clear_tid = child_tid;
+    }
+    its.proc().robust.clear();
+    let view = m.view();
+    m.thread_has_x86_order(ask_x86_order());
+    let start = Box::new(ChildStart { c: child, view, its, body, set_tid: (flags & CLONE_CHILD_SETTID != 0).then_some(child_tid) });
+    let host_flags = CLONE_VM | CLONE_CHILD_CLEARTID | flags & (CLONE_VFORK | CLONE_FILES | CLONE_FS | 0xff);
+    let (tell, told) = std::sync::mpsc::channel::<Result<u64, u64>>();
+    std::thread::Builder::new()
+        .stack_size(64 << 10)
+        .spawn(move || {
+            super::signal::host_mask(libc::SIG_SETMASK, !0);
+            const SIZE: usize = 8 << 20;
+            let host_stack = unsafe { libc::mmap(std::ptr::null_mut(), SIZE, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0) };
+            if host_stack == libc::MAP_FAILED {
+                let _ = tell.send(Err(EAGAIN));
+                return;
+            }
+            let gone = Box::new(std::sync::atomic::AtomicU32::new(1));
+            let arg = Box::into_raw(start) as *mut libc::c_void;
+            let pid = unsafe { host_clone(host_flags, host_stack as u64 + SIZE as u64, gone.as_ptr(), child_starts, arg) };
+            if pid < 0 {
+                drop(unsafe { Box::from_raw(arg as *mut ChildStart) });
+                unsafe { libc::munmap(host_stack, SIZE) };
+                let _ = tell.send(Err(pid.unsigned_abs()));
+                return;
+            }
+            let _ = tell.send(Ok(pid as u64));
+            while gone.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                unsafe { libc::syscall(libc::SYS_futex, gone.as_ptr(), libc::FUTEX_WAIT, 1, 0usize) };
+            }
+            unsafe { libc::munmap(host_stack, SIZE) };
+        })
+        .map_err(|_| EAGAIN)?;
+    let pid = told.recv().map_err(|_| EAGAIN)??;
+    if flags & CLONE_PARENT_SETTID != 0 {
+        let _ = m.write_u32(parent_tid, pid as u32);
+    }
+    Ok(pid)
+}
 const EAGAIN: u64 = 11;
 
 /// A new thread of the guest's: a thread of the host's that runs the guest from the
