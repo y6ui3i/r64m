@@ -202,3 +202,5 @@ number passes the file's last, a new file is begun.
 - R176: SIGSEGV and SIGBUS sent, not faults (2026-12-03)
 - R177: a program run by a descriptor that closes on exec (2026-12-03)
 - R178: where the speed stands, on the Mac (2026-12-03)
+- R179: where the bench's time goes (2026-12-04)
+- R180: an instruction read once in each translation (2026-12-04)
