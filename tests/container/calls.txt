@@ -725,3 +725,16 @@ x87 0/0: 0x1
 x87 1/3: 0x20
 x87 divide by zero unmasked: signal 8, FPE_FLTDIV 1, at the divide 0, at the wait 1
 ? 0
+$c thread_signals
+pthread_cancel in read: 0, joined: cancelled 1
+pthread_cancel of an asynchronous one in a loop: 0, joined: cancelled 1
+pthread_cancel of one that disabled it: cancelled 1, after it went on 1
+pthread_kill: taken by that thread 1
+to the process, blocked by the first thread: taken by the other 1
+sigwait in a thread: 10
+pthread_detach: 0, it ran 1
+exit with two threads running: ended with 7
+setgroups 0, setgid 0, setuid 0
+  threads with uid 1000: 3 of 3, gid 1000: 3 of 3, this one 1
+  getgroups: 1, 1000
+? 0
