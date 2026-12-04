@@ -34,6 +34,10 @@ Before anything is timed, every r64m runs the work once, untimed and with no cac
 the image's files into the host's memory, and that would fall on the side named first
 (R087, R088).
 
+Without `--cache`, each run is a process tree of its own, and its cache, in memory
+shared through the tree (ADR 0021, R183), begins empty with it: the work as a user
+meets it.
+
 With `--cache` the container is given `R64M_CACHE` (ADR 0021, R084): each r64m then
 runs the work `--cold N` times (1 if not given), each from an empty directory of its
 own, said as a `cold` row with its least, median and most; the rounds are warm, on the

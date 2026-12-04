@@ -205,3 +205,7 @@ number passes the file's last, a new file is begun.
 - R179: where the bench's time goes (2026-12-04)
 - R180: an instruction read once in each translation (2026-12-04)
 - R181: what a stack of return addresses would save (2026-12-04)
+- R182: what a cache shared through the process tree would give (2026-12-04)
+- R183: a cache in memory shared through the process tree (2026-12-04)
+- R184: the shared cache's descriptor, not the guest's (2026-12-04)
+- R185: r64m beside Rosetta, on the Mac (2026-12-04)

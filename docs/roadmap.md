@@ -24,7 +24,8 @@ Stages, not dates. Each step is an experiment with a card in
   About 130 cases are held to what a real x86-64 machine printed. The list:
   [images.md](images.md).
 - A JIT with blocks joined, returns predicted, and translations kept from one
-  process to the next (`R64M_CACHE`, [0021](adr/0021-translations-kept-across-processes.md)).
+  process to the next (in memory shared by a process tree, or across runs in
+  `R64M_CACHE`: [0021](adr/0021-translations-kept-across-processes.md)).
 
 ## 1. Trust: x86-64-v1 without surprises
 

@@ -1115,6 +1115,91 @@ fn times(m: &Mem, n: u64, a: [u64; 6]) -> Result<u64, u64> {
     raw(libc::SYS_utimensat, [dir, p(m, path)?, if times == 0 { 0 } else { ts.as_ptr() as u64 }, 0, 0, 0])
 }
 
+/// `getdents64` into the host's `room` bytes at `into`, but for the descriptor of
+/// the shared cache in a listing of a process's descriptors (R184). A call that
+/// read nothing else is made again, that the end is not said before it is reached.
+fn getdents64(fd: u64, into: u64, room: u64) -> Result<u64, u64> {
+    loop {
+        let got = raw(libc::SYS_getdents64, [fd, into, room, 0, 0, 0])?;
+        if got == 0 || crate::jit::cache::shared_fd().is_none() {
+            return Ok(got);
+        }
+        let entries = unsafe { std::slice::from_raw_parts_mut(into as *mut u8, got as usize) };
+        let left = hide_own(fd, entries);
+        if left > 0 {
+            return Ok(left as u64);
+        }
+    }
+}
+
+/// What is left of the entries (`getdents64`'s) of directory `fd` once the shared
+/// cache's descriptor is taken out, if it is a listing of a process's descriptors
+/// (`/proc/PID/fd`, `/proc/PID/task/TID/fd`): an entry named by a number whose link
+/// is the region's (`/memfd:r64m`). How many bytes are left.
+fn hide_own(fd: u64, entries: &mut [u8]) -> usize {
+    let mut len = entries.len();
+    let Ok(dir) = std::fs::read_link(format!("/proc/self/fd/{fd}")) else { return len };
+    let Some(dir) = dir.to_str() else { return len };
+    let number = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    let parts: Vec<&str> = dir.split('/').collect();
+    let listing = match parts.as_slice() {
+        ["", "proc", pid, "fd"] => number(pid),
+        ["", "proc", pid, "task", tid, "fd"] => number(pid) && number(tid),
+        _ => false,
+    };
+    if !listing {
+        return len;
+    }
+    let mut at = 0;
+    while at + 19 < len {
+        let reclen = u16::from_le_bytes([entries[at + 16], entries[at + 17]]) as usize;
+        if reclen < 20 || at + reclen > len {
+            break;
+        }
+        let name = &entries[at + 19..at + reclen];
+        let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
+        let ours = std::str::from_utf8(name).ok().filter(|n| number(n)).is_some_and(|n| {
+            std::fs::read_link(format!("{dir}/{n}")).is_ok_and(|to| to.as_os_str().as_encoded_bytes().starts_with(b"/memfd:r64m"))
+        });
+        if ours {
+            entries.copy_within(at + reclen..len, at);
+            len -= reclen;
+        } else {
+            at += reclen;
+        }
+    }
+    len
+}
+
+/// A call on the shared cache's descriptor `own` (R184), answered as if it were
+/// not open; or one that would touch it, made around it. None for any other.
+fn own_descriptor(n: u64, a: &[u64; 6], own: u64) -> Option<Result<u64, u64>> {
+    match n {
+        // The calls whose first argument is a descriptor that the guest could
+        // make with it: read, write, close, fstat, lseek, ioctl, pread64, pwrite64,
+        // readv, writev, dup, dup2, fcntl, flock, fsync, fdatasync, ftruncate,
+        // getdents, fchdir, fchmod, fchown, fstatfs, fsetxattr, fgetxattr,
+        // flistxattr, fremovexattr, getdents64, fallocate, dup3, preadv, pwritev,
+        // syncfs, preadv2, pwritev2.
+        0 | 1 | 3 | 5 | 8 | 16..=20 | 32 | 33 | 72..=75 | 77 | 78 | 81 | 91 | 93 | 138 | 190 | 193 | 196 | 199 | 217 | 285 | 292 | 295 | 296 | 306 | 327 | 328 if a[0] == own => Some(Err(libc::EBADF as u64)),
+        // dup2 and dup3 onto its number: it is moved first.
+        33 | 292 if a[1] == own => {
+            crate::jit::cache::move_shared();
+            None
+        }
+        // close_range over it: the rest of the range.
+        436 if a[0] <= own && own <= a[1] => {
+            if a[0] < own
+                && let Err(e) = raw(libc::SYS_close_range, [a[0], own - 1, a[2], 0, 0, 0])
+            {
+                return Some(Err(e));
+            }
+            Some(if own < a[1] { raw(libc::SYS_close_range, [own + 1, a[1], a[2], 0, 0, 0]) } else { Ok(0) })
+        }
+        _ => None,
+    }
+}
+
 /// The older `getdents` (R135): the directory's entries as the kernel gave them
 /// before the newer call. An entry is as long in both forms; the older has the
 /// name one byte earlier and the entry's kind as its last byte, where the newer
@@ -1122,7 +1207,7 @@ fn times(m: &Mem, n: u64, a: [u64; 6]) -> Result<u64, u64> {
 /// entry is turned about where it lies.
 fn getdents(m: &mut Mem, fd: u64, into: u64, room: u64) -> Result<u64, u64> {
     let host = buf(m, into, room)?;
-    let got = raw(libc::SYS_getdents64, [fd, host, room, 0, 0, 0])?;
+    let got = getdents64(fd, host, room)?;
     let mut entries = vec![0u8; got as usize];
     m.read_bytes(into, &mut entries).map_err(|_| EFAULT)?;
     let mut at = 0;
@@ -1427,6 +1512,12 @@ fn execve_of(m: &Mem, s: &Sys, name: Vec<u8>, argv: u64, envp: u64) -> Result<u6
     if let Some(dup) = copy {
         args.push(CString::new(format!("--close={dup}")).map_err(|_| EINVAL)?);
     }
+    // The cache shared through the process tree goes on to the new r64m (R183): its
+    // descriptor left open across this `execve` alone.
+    let shared = crate::jit::cache::shared_fd();
+    if let Some(fd) = shared {
+        args.push(CString::new(format!("--shared={fd}")).map_err(|_| EINVAL)?);
+    }
     // The name the program is given for itself need not be its path.
     args.push(c"--argv0".to_owned());
     args.push(given.first().cloned().unwrap_or_else(|| file.clone()));
@@ -1438,8 +1529,14 @@ fn execve_of(m: &Mem, s: &Sys, name: Vec<u8>, argv: u64, envp: u64) -> Result<u6
     let (args, env) = (list(&args), list(&env));
     // What this process added to the cache of translations, before it is gone.
     crate::jit::cache::save();
+    if let Some(fd) = shared {
+        unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+    }
     unsafe { libc::execve(args[0], args.as_ptr(), env.as_ptr()) };
     let e = errno();
+    if let Some(fd) = shared {
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
     if let Some(dup) = copy {
         unsafe { libc::close(dup) };
     }
@@ -1473,6 +1570,12 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
         }
         raw(number, host)
     };
+    // The descriptor of the cache shared through the process tree is r64m's (R184).
+    if let Some(own) = crate::jit::cache::shared_fd()
+        && let Some(done) = own_descriptor(n, &a, own as u64)
+    {
+        return Some(done);
+    }
     Some(match n {
         // ---- files
         0 => buf(m, a[1], a[2]).and_then(|to| raw(libc::SYS_read, [a[0], to, a[2], 0, 0, 0])),
@@ -1534,7 +1637,7 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
         95 => same(m, libc::SYS_umask, 0),
         137 => same(m, libc::SYS_statfs, 0b11),
         138 => same(m, libc::SYS_fstatfs, 0b10),
-        217 => buf(m, a[1], a[2]).and_then(|to| raw(libc::SYS_getdents64, [a[0], to, a[2], 0, 0, 0])),
+        217 => buf(m, a[1], a[2]).and_then(|to| getdents64(a[0], to, a[2])),
         257 => open(m, s, a[0], a[1], a[2], a[3]),
         258 => same(m, libc::SYS_mkdirat, 0b10),
         260 => same(m, libc::SYS_fchownat, 0b10),

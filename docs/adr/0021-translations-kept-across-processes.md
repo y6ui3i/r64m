@@ -3,6 +3,9 @@
 **Status**: accepted (2026-11-28). The owner asked for it (「翻訳キャッシュのADRから」) and
 chose (a) for point 1 (「(a) R64M_CACHEで」). Points 2 to 5 as written. (c) stays a
 later step, to be weighed only after (a) has been measured.
+Amended 2026-12-04: (a) measured (R179, R182), the owner chose (c) for the cache on
+by default (「(c) 親子で共有メモリ」), built in R183 and R184. (a) stays, for a
+cache kept across runs.
 
 ## Context
 
@@ -53,12 +56,17 @@ What makes this possible:
    - **(b) A directory inside the container's own files (`/tmp/.r64m`, say).
      Not proposed.** It would work with nothing given, but the guest would see a
      file it did not make. That goes against 0018 (behave as x86-64).
-   - **(c) Memory shared through the process tree. A later step.** The first r64m
-     makes a shared region (a `memfd`), and each child inherits it as a descriptor
-     the guest is not shown. It works with nothing given, and it lasts exactly as
-     long as the build that uses it. The cost is hiding a descriptor: the guest's
-     `/proc/self/fd`, `close_range`, and a `dup2` onto its number. It is worth it
-     only if (a) shows the gain.
+   - **(c) Memory shared through the process tree. The default since R183.** The
+     first r64m makes a shared region (a `memfd`), and each child inherits it as a
+     descriptor the guest is not shown (R184: its number above the guest's soft
+     limit where it can be, left out of `/proc/PID/fd`, refused to the guest's
+     calls, kept by `close_range`, moved from under a `dup2`). It works with
+     nothing given, and it lasts exactly as long as the tree that uses it. Where
+     `R64M_CACHE` names a directory, (a) is used instead; `R64M_CACHE=off`, no
+     cache at all.
+     A program's blocks are looked for and kept from its second run in the tree
+     on: most programs run once, and for them looking and keeping cost a fifth
+     more (R183) for nothing.
 
 2. **A kept block is used only if the guest's bytes are the same.** The cache is
    keyed by the guest's address. With each block it holds the bytes the block was
