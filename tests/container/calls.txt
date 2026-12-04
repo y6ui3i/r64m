@@ -827,3 +827,20 @@ ended with 99
 a script
 ended with 0
 ? 0
+$c descriptors
+own: 0 1 2
+own by its task: 0 1 2
+a child's: 0 1 2 3 4
+opened 61, the highest 63, then errno 24
+dup2 onto 1000: 1000, closed 0, closed again -9
+dup2 onto 1023: 1023, closed 0, closed again -9
+dup2 onto 1024: -9, closed -9, closed again -9
+fcntl F_GETFD of 1000: -9
+with two more: 0 1 2 3 4
+close_range: 0
+after close_range: 0 1 2
+4
+ended with 0
+4
+ended with 0
+? 0

@@ -71,7 +71,7 @@ pub fn key(rip: u64, ordered: bool) -> u64 {
 
 /// Whether a cache is in use in this process.
 pub fn on() -> bool {
-    KEPT.get().is_some()
+    KEPT.get().is_some() || SHARED.get().is_some_and(|s| s.keeps)
 }
 
 fn fnv(h: &mut u64, bytes: &[u8]) {
@@ -79,6 +79,22 @@ fn fnv(h: &mut u64, bytes: &[u8]) {
         *h ^= b as u64;
         *h = h.wrapping_mul(0x100_0000_01b3);
     }
+}
+
+/// What a cache's blocks are made by: r64m's own build (its file's identity and
+/// version), and the CPU it is (R123).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn build() -> Option<u64> {
+    let me = identity(Path::new("/proc/self/exe")).or_else(|| std::env::current_exe().ok().and_then(|p| identity(&p)))?;
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for v in &me {
+        fnv(&mut h, &v.to_le_bytes());
+    }
+    fnv(&mut h, env!("CARGO_PKG_VERSION").as_bytes());
+    if crate::cpu::v1() {
+        fnv(&mut h, b"v1");
+    }
+    Some(h)
 }
 
 fn identity(path: &Path) -> Option<[u64; 4]> {
@@ -144,6 +160,9 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
 /// The block kept for `key`, if there is one and the guest's bytes are what it was
 /// made from.
 pub fn find(key: u64, m: &Mem) -> Option<Built> {
+    if let Some(s) = SHARED.get() {
+        return if s.keeps { s.find(key, m) } else { None };
+    }
     let k = KEPT.get()?;
     find_in(k.bytes, k.n, key, m)
 }
@@ -238,6 +257,22 @@ pub(crate) fn read(e: &[u8], m: &Mem) -> Option<Built> {
 /// Nothing if no cache is in use or its bytes cannot be read.
 pub fn keep(key: u64, rip: u64, b: &Built, m: &Mem) {
     if !on() || b.counted.is_some() {
+        return;
+    }
+    if let Some(s) = SHARED.get() {
+        if !s.keeps {
+            return;
+        }
+        if let Ok(mut new) = NEW.lock() {
+            let new = &mut *new;
+            new.data.clear();
+            new.data.extend_from_slice(&s.program.to_le_bytes());
+            new.data.extend_from_slice(&key.to_le_bytes());
+            if put(&mut new.data, &mut new.pieces, rip, b, m) {
+                s.insert(s.tag(key), &new.data);
+            }
+            new.data.clear();
+        }
         return;
     }
     if let Ok(mut new) = NEW.lock() {
@@ -405,4 +440,235 @@ pub(crate) fn merged(b: &[u8], n: usize, new: &[(u64, Vec<u8>)]) -> Option<Vec<u
     }
     let (head, parts) = layout(b, n, &each)?;
     Some([&[&head[..]][..], &parts].concat().concat())
+}
+
+// ---- the cache shared through the process tree (ADR 0021, point 1 (c); R183) ----
+
+/// The region: a header, a table of `SLOTS` places, then the entries, each written
+/// once at the end of what is used. A place is the hash of a block's key (never
+/// nothing) and where its entry is in the region; an entry is the program's hash
+/// and the block's key, then the block as `put` writes it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const SHARED_MAGIC: u64 = u64::from_le_bytes(*b"r64msh01");
+const SHARED_SIZE: usize = 1 << 30;
+const SLOTS: usize = 1 << 20;
+/// The programs the tree has run, in the header: each its hash and how many times
+/// it has begun.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const PROGRAMS_AT: usize = 32;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const PROGRAMS: usize = (4096 - PROGRAMS_AT) / 16;
+const TABLE_AT: usize = 4096;
+const DATA_AT: usize = TABLE_AT + 16 * SLOTS;
+/// How many places are looked at for a key before it is given up.
+const PROBES: usize = 64;
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct Shared {
+    base: *mut u8,
+    /// The descriptor, handed to an r64m that `execve` starts (moved if the guest
+    /// asks for its number: R184).
+    fd: std::sync::atomic::AtomicI32,
+    /// The hash of the program's file (its identity), part of each block's key.
+    program: u64,
+    /// Whether this process looks for blocks and keeps those it makes: not in the
+    /// tree's first run of its program, which has none to find, and whose blocks
+    /// would cost a program run once (as most are) for nothing (R183).
+    keeps: bool,
+}
+
+unsafe impl Sync for Shared {}
+unsafe impl Send for Shared {}
+
+static SHARED: OnceLock<Shared> = OnceLock::new();
+
+impl Shared {
+    fn word(&self, at: usize) -> &std::sync::atomic::AtomicU64 {
+        unsafe { &*(self.base.add(at) as *const std::sync::atomic::AtomicU64) }
+    }
+
+    /// How many times the tree began this program before this process: one added.
+    /// Where the list of programs is full, taken for more than once.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn runs_before(&self) -> u64 {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let mut i = self.program as usize % PROGRAMS;
+        for _ in 0..PROGRAMS {
+            let at = PROGRAMS_AT + 16 * i;
+            match self.word(at).compare_exchange(0, self.program, AcqRel, Acquire) {
+                Ok(_) => return self.word(at + 8).fetch_add(1, AcqRel),
+                Err(k) if k == self.program => return self.word(at + 8).fetch_add(1, AcqRel),
+                Err(_) => i = (i + 1) % PROGRAMS,
+            }
+        }
+        1
+    }
+
+    fn tag(&self, key: u64) -> u64 {
+        let mut h = self.program ^ 0x9e37_79b9_7f4a_7c15;
+        fnv(&mut h, &key.to_le_bytes());
+        h | 1
+    }
+
+    fn find(&self, key: u64, m: &Mem) -> Option<Built> {
+        use std::sync::atomic::Ordering::Acquire;
+        let tag = self.tag(key);
+        let used = (self.word(16).load(Acquire) as usize).min(SHARED_SIZE);
+        let all = unsafe { std::slice::from_raw_parts(self.base as *const u8, used) };
+        let mut i = tag as usize & (SLOTS - 1);
+        for _ in 0..PROBES {
+            let t = self.word(TABLE_AT + 16 * i).load(Acquire);
+            if t == 0 {
+                return None;
+            }
+            if t == tag {
+                let off = self.word(TABLE_AT + 16 * i + 8).load(Acquire) as usize;
+                if off >= DATA_AT {
+                    let e = all.get(off..)?;
+                    if u64_at(e, 0) == Some(self.program) && u64_at(e, 8) == Some(key) {
+                        if let Some(b) = read(&e[16..], m) {
+                            return Some(b);
+                        }
+                    }
+                }
+            }
+            i = (i + 1) & (SLOTS - 1);
+        }
+        None
+    }
+
+    /// Puts entry `e` in: written where an atomic addition gives room, then a place
+    /// claimed for it. Nothing if the region or the places looked at are full.
+    fn insert(&self, tag: u64, e: &[u8]) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+        let len = (e.len() + 7) & !7;
+        let off = self.word(16).fetch_add(len as u64, AcqRel) as usize;
+        if off < DATA_AT || off + len > SHARED_SIZE {
+            return;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(e.as_ptr(), self.base.add(off), e.len()) };
+        let mut i = tag as usize & (SLOTS - 1);
+        for _ in 0..PROBES {
+            let place = self.word(TABLE_AT + 16 * i);
+            let won = match place.compare_exchange(0, tag, AcqRel, Acquire) {
+                Ok(_) => true,
+                Err(_) => false,
+            };
+            if won {
+                self.word(TABLE_AT + 16 * i + 8).store(off as u64, Release);
+                return;
+            }
+            i = (i + 1) & (SLOTS - 1);
+        }
+    }
+}
+
+/// The descriptor of the shared region, if one is in use: for `execve` to hand on.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn shared_fd() -> Option<i32> {
+    SHARED.get().map(|s| s.fd.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// A copy of descriptor `fd` where the guest's are not (R184), closing on exec, or
+/// -1: the soft limit of descriptors, where the hard one is above it and it is not
+/// large (raised for the one call), so that it is above every number the guest may
+/// have; else `at_least` or above (1000 at the least) where the soft limit is above
+/// that.
+#[cfg(target_os = "linux")]
+fn out_of_the_way(fd: i32, at_least: i32) -> i32 {
+    let at_least = at_least.max(1000);
+    let mut r: libc::rlimit = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) } != 0 {
+        return -1;
+    }
+    let soft = r.rlim_cur;
+    if r.rlim_max > soft && soft < 1 << 16 && soft >= at_least as u64 {
+        let raised = libc::rlimit { rlim_cur: soft + 1, rlim_max: r.rlim_max };
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0 {
+            let n = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, soft as libc::c_int) };
+            unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &r) };
+            if n >= 0 {
+                return n;
+            }
+        }
+    }
+    if soft > at_least as u64 { unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, at_least) } } else { -1 }
+}
+
+/// The guest asks for the shared region's number (`dup2`, `dup3`): it is moved
+/// out of the way first (R184).
+#[cfg(target_os = "linux")]
+pub fn move_shared() {
+    let Some(s) = SHARED.get() else { return };
+    let old = s.fd.load(std::sync::atomic::Ordering::Relaxed);
+    let new = out_of_the_way(old, old + 1);
+    if new >= 0 {
+        s.fd.store(new, std::sync::atomic::Ordering::Relaxed);
+        unsafe { libc::close(old) };
+    }
+}
+
+/// Opens the region shared through the process tree for `program`: the one named by
+/// descriptor `fd` (made by an r64m above this one), or a new one if there is none or
+/// it was made by another build of r64m.
+#[cfg(target_os = "linux")]
+pub fn open_shared(fd: Option<i32>, program: &Path) {
+    let (Some(prog), Some(build)) = (identity(program), build()) else { return };
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for v in &prog {
+        fnv(&mut h, &v.to_le_bytes());
+    }
+    let h = h | 1;
+    let map = |fd: i32| {
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), SHARED_SIZE, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0) };
+        (p != libc::MAP_FAILED).then_some(p as *mut u8)
+    };
+    let given = fd.and_then(|fd| {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 || st.st_size as usize != SHARED_SIZE {
+            return None;
+        }
+        let base = map(fd)?;
+        let s = Shared { base, fd: fd.into(), program: h, keeps: false };
+        if s.word(0).load(std::sync::atomic::Ordering::Acquire) == SHARED_MAGIC && s.word(8).load(std::sync::atomic::Ordering::Acquire) == build {
+            Some(s)
+        } else {
+            unsafe { libc::munmap(base as *mut libc::c_void, SHARED_SIZE) };
+            None
+        }
+    });
+    // The descriptor was left open across `execve` for this r64m: closed on the next
+    // one again. (If it is not used, `main` closes it.)
+    if let (Some(fd), true) = (fd, given.is_some()) {
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    let s = given.or_else(|| {
+        let made = unsafe { libc::memfd_create(c"r64m".as_ptr(), libc::MFD_CLOEXEC) };
+        if made < 0 {
+            return None;
+        }
+        // Out of the way of the numbers a program takes for itself, or none.
+        let fd = out_of_the_way(made, 1000);
+        unsafe { libc::close(made) };
+        if fd < 0 {
+            return None;
+        }
+        if unsafe { libc::ftruncate(fd, SHARED_SIZE as libc::off_t) } != 0 {
+            unsafe { libc::close(fd) };
+            return None;
+        }
+        let Some(base) = map(fd) else {
+            unsafe { libc::close(fd) };
+            return None;
+        };
+        let s = Shared { base, fd: fd.into(), program: h, keeps: false };
+        s.word(16).store(DATA_AT as u64, std::sync::atomic::Ordering::Relaxed);
+        s.word(8).store(build, std::sync::atomic::Ordering::Relaxed);
+        s.word(0).store(SHARED_MAGIC, std::sync::atomic::Ordering::Release);
+        Some(s)
+    });
+    if let Some(mut s) = s {
+        s.keeps = s.runs_before() > 0;
+        let _ = SHARED.set(s);
+    }
 }

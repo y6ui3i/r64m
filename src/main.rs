@@ -313,6 +313,12 @@ fn main() {
     let close = args.iter().take_while(|a| a.starts_with("--")).position(|a| a.starts_with("--close=")).map(|i| args.remove(i));
     let close: Option<i32> = close.and_then(|a| a["--close=".len()..].parse().ok());
     own_options.retain(|o| !o.starts_with("--close="));
+    // The descriptor of the cache shared through the process tree (R183): not the
+    // options' to carry on, but what this process has.
+    let shared = args.iter().take_while(|a| a.starts_with("--")).position(|a| a.starts_with("--shared=")).map(|i| args.remove(i));
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    let shared: Option<i32> = shared.and_then(|a| a["--shared=".len()..].parse().ok());
+    own_options.retain(|o| !o.starts_with("--shared="));
     own_options.retain(|o| !o.starts_with("--seccomp="));
     own_options.retain(|o| !o.starts_with("--limits="));
     let cache = cache.or_else(|| {
@@ -455,8 +461,24 @@ fn main() {
     }
     let path = &shown(&args[0]);
     let path_bytes = args[0].clone();
-    if let (true, false, Some(dir)) = (jit, jit_check || jit::translate::COUNTING.load(std::sync::atomic::Ordering::Relaxed), &cache) {
-        jit::cache::open(std::path::Path::new(dir), as_path(&path_bytes));
+    // Where no directory is named, the cache is the tree's own, in memory (R183);
+    // `R64M_CACHE=off`, none.
+    if jit && !jit_check && !jit::translate::COUNTING.load(std::sync::atomic::Ordering::Relaxed) {
+        match cache.as_deref() {
+            Some("off") => {}
+            Some(dir) => jit::cache::open(std::path::Path::new(dir), as_path(&path_bytes)),
+            #[cfg(target_os = "linux")]
+            None => jit::cache::open_shared(shared, as_path(&path_bytes)),
+            #[cfg(not(target_os = "linux"))]
+            None => {}
+        }
+    }
+    // A shared cache handed on that is not used is not left to the guest.
+    #[cfg(target_os = "linux")]
+    if let Some(fd) = shared
+        && jit::cache::shared_fd() != Some(fd)
+    {
+        unsafe { libc::close(fd) };
     }
     // (With `--copy-files` a file's bytes are copied as they were before R053.)
     let copy = sys::COPY_FILES.load(std::sync::atomic::Ordering::Relaxed);
