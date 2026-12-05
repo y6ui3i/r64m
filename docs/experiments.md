@@ -215,3 +215,4 @@ number passes the file's last, a new file is begun.
 - R189: nanosleep and clock_nanosleep cut short, as the kernel starts them again (2026-12-05)
 - R190: strace -p of a process asleep (2026-12-05)
 - R191: where `compile`'s generated code is spent, against Rosetta's (2026-12-06)
+- R192: what the address checks cost `compile` (2026-12-06)
