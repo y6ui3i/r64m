@@ -38,6 +38,10 @@ static void on_signal(int sig) { (void)sig; }
 
 // How long the sleep is to take as the kernel has it, set before each child.
 static long expected;
+// Whether only that the time left was written is said, not how much: stopped by
+// a tracer, when the stop comes depends on how fast the tracer and the tracee go
+// (R190: by r64m's interpreter, later than on the real machine).
+static int written_only;
 
 enum { NANO, REL, ABS, REAL };
 static const char *names[] = {"nanosleep", "clock_nanosleep", "clock_nanosleep TIMER_ABSTIME", "clock_nanosleep CLOCK_REALTIME"};
@@ -66,6 +70,8 @@ static void sleep_once(int how) {
     printf("  %s: %ld (%s), %s", names[how], r, e ? strerror(e) : "-", about(ms, expected));
     if (rem.tv_sec == -1)
         printf(", nothing left written\n");
+    else if (written_only)
+        printf(", the time left written\n");
     else
         printf(", left %ld00 ms\n", (rem.tv_sec * 1000 + rem.tv_nsec / 1000000 + 50) / 100);
 }
@@ -94,6 +100,7 @@ static void untraced(int how, int sig, int stop, long ms) {
 // the stop and at the next call's entry.
 static void traced(int how, int stop) {
     expected = 400;
+    written_only = 1;
     pid_t pid = fork();
     if (pid == 0) {
         sleep_once(how);
@@ -122,6 +129,7 @@ static void traced(int how, int stop) {
     ptrace(PTRACE_CONT, pid, 0, 0);
     waitpid(pid, &status, 0);
     printf("  then %#x\n", status);
+    written_only = 0;
 }
 
 int main(void) {

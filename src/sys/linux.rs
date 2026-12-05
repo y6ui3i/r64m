@@ -142,6 +142,22 @@ fn cut(c: &mut Cpu, m: &mut Mem, s: &Sys, mut r: Restart, shown: u64, had: Optio
     }
 }
 
+/// A stop shows the thread in a sleep cut short unseen (by a tracer's SEIZE): the
+/// guest sees the cut from here, and the time left is written then, as the
+/// kernel writes it when it cuts a sleep short for a stop (R190).
+pub fn sleep_seen(m: &mut Mem) {
+    let Some(mut r) = RESTART.get() else { return };
+    if r.shown == 219 {
+        return;
+    }
+    if r.rem != 0 {
+        let at = now(r.clock).unwrap_or(r.end);
+        let _ = m.write_bytes(r.rem, &timespec_of(r.end - at));
+    }
+    r.shown = 219;
+    RESTART.set(Some(r));
+}
+
 /// A sleep cut short, slept on to its end (R189).
 fn slept_on(c: &mut Cpu, m: &mut Mem, s: &Sys, r: Restart, had: Option<[u8; 16]>) -> Result<u64, u64> {
     let result = if r.absolute {
@@ -920,6 +936,8 @@ fn fork(c: &mut Cpu, m: &mut Mem, s: &mut Sys, flags: u64, stack: u64, parent_ti
         // And the blocks made for the cache of translations, which the child forgets:
         // they are its parent's to write (R087).
         let mut kept = crate::jit::cache::held();
+        // And the list of what this process traces for the guest (R190).
+        let _tracees = super::trace::tracees_held();
         let pid = unsafe { libc::fork() };
         // In the child, before r64m allocates anything there (R169): the pages the
         // host left out (MADV_DONTFORK) reserved again.

@@ -536,6 +536,9 @@ pub fn stop(c: &mut Cpu, m: &mut Mem, s: &mut Sys, kind: u32, signo: u32, info: 
     if let Some((_, error, _)) = cut {
         b.regs[16] = c.rip.wrapping_add(2);
         b.regs[10] = error.wrapping_neg();
+        if error == ERESTART_RESTARTBLOCK && kind != ANNOUNCE {
+            super::linux::sleep_seen(m);
+        }
     }
     b.fp = [0; 512];
     b.fp[..416].copy_from_slice(&cpu::fx_image(c));
@@ -731,12 +734,24 @@ struct Tracee {
     /// How the tracer let it go on while it was held (`held`): for when its r64m
     /// says where its block is.
     pending: Option<(u32, u32)>,
+    /// INTERRUPT asked for while it was held: asked of it when its r64m says where
+    /// its block is (R190). A tracer's askings go by SIGBUS, of which the kernel
+    /// keeps one: sent while SEIZE's was still to be taken, it was lost.
+    interrupt: bool,
 }
 
 static TRACEES: Mutex<BTreeMap<i32, Tracee>> = Mutex::new(BTreeMap::new());
 
 fn tracees() -> std::sync::MutexGuard<'static, BTreeMap<i32, Tracee>> {
     TRACEES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The list of tracees, held while `fork` copies the process (R190: a thread of
+/// a program that forks again and again waited for its children, which takes the
+/// list as each ends; a child copied meanwhile found it taken for ever, in
+/// `forked`).
+pub fn tracees_held() -> impl Drop {
+    tracees()
 }
 
 const TRACESYSGOOD: u64 = 1;
@@ -832,7 +847,11 @@ pub fn classify(tid: i32, status: i32) -> Option<i32> {
                 let _ = write_field(tid, block, offset_of!(Block, resume), &mode.to_le_bytes());
                 let _ = write_field(tid, block, offset_of!(Block, resume_signal), &signal.to_le_bytes());
             }
+            let interrupt = std::mem::take(&mut t.interrupt);
             drop(all);
+            if interrupt {
+                let _ = ask(tid, ASKED_INTERRUPT);
+            }
             let _ = host_ptrace(libc::PTRACE_CONT as libc::c_long, tid, 0, 0);
             return None;
         }
@@ -1019,8 +1038,15 @@ pub fn request(m: &mut Mem, s: &mut Sys, c: &mut Cpu, req: u64, pid: u64, addr: 
     if matches!(req, 16 | 0x4206) {
         return Err(libc::EPERM as u64);
     }
-    // INTERRUPT (R187): it stops where it is, between two instructions.
+    // INTERRUPT (R187): it stops where it is, between two instructions. Held,
+    // when its r64m says where its block is (R190).
     if req == 0x4207 {
+        if is_held(tid) {
+            if let Some(t) = tracees().get_mut(&tid) {
+                t.interrupt = true;
+            }
+            return Ok(0);
+        }
         return ask(tid, ASKED_INTERRUPT).map(|()| 0);
     }
     // Held (R187, R188): the host's requests, the way it is to go on kept for

@@ -84,3 +84,18 @@ $2 = 7
 [Inferior 1 (process N) detached]
 ended with 143
 ? 0
+
+# strace -p of a process asleep (R190): SEIZE and INTERRUPT with no wait between,
+# the sleep started again by restart_syscall and the calls after it shown. (strace
+# says what restart_syscall resumes by its own guess: on the real machine too.)
+# strace is the sleep's parent, the shell that started it: where Yama lets a
+# process trace only what it started (the CI's Ubuntu, hal), as where it does not.
+$$ sh -c 'sleep 5 & sleep 1; exec strace -p $!' 2>&1 | sed -E 's/Process [0-9]+/Process N/'; echo "ended with $?"
+strace: Process N attached
+restart_syscall(<... resuming interrupted read ...>) = 0
+close(1)                                = 0
+close(2)                                = 0
+exit_group(0)                           = ?
++++ exited with 0 +++
+ended with 0
+? 0

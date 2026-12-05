@@ -936,7 +936,7 @@ nanosleep
   SEIZE 0, INTERRUPT 0
   stopped (0x8005): A -516, orig_rax 35
   at the entry of 219
-  nanosleep: 0 (-), on time, left 300 ms
+  nanosleep: 0 (-), on time, the time left written
   then 0
 clock_nanosleep
  stopped 100 ms by SIGSTOP:
@@ -949,7 +949,7 @@ clock_nanosleep
   SEIZE 0, INTERRUPT 0
   stopped (0x8005): A -516, orig_rax 230
   at the entry of 219
-  clock_nanosleep: 0 (-), on time, left 300 ms
+  clock_nanosleep: 0 (-), on time, the time left written
   then 0
 clock_nanosleep TIMER_ABSTIME
  stopped 100 ms by SIGSTOP:
@@ -975,7 +975,7 @@ clock_nanosleep CLOCK_REALTIME
   SEIZE 0, INTERRUPT 0
   stopped (0x8005): A -516, orig_rax 230
   at the entry of 219
-  clock_nanosleep CLOCK_REALTIME: 0 (-), on time, left 300 ms
+  clock_nanosleep CLOCK_REALTIME: 0 (-), on time, the time left written
   then 0
 nanosleep
  SIGUSR1, handled:
