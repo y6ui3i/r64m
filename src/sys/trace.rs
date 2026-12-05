@@ -142,6 +142,10 @@ pub fn gone_on() {
 const TRACEFORK: u64 = 2;
 const TRACEVFORK: u64 = 4;
 const TRACECLONE: u64 = 8;
+/// Not the kernel's: a mark among the options that the tracer took the thread by
+/// PTRACE_SEIZE, which the new ones it follows have too, and which makes their
+/// first stop PTRACE_EVENT_STOP, not SIGSTOP (R187).
+const SEIZED: u64 = 1 << 63;
 pub const EVENT_FORK: u32 = 1;
 pub const EVENT_VFORK: u32 = 2;
 pub const EVENT_CLONE: u32 = 3;
@@ -170,7 +174,8 @@ pub fn begins_followed(options: u64) {
     BEGINS_STOPPED.with(|b| b.set(true));
 }
 
-/// The first stop of a new one traced from its start, as the kernel's: SIGSTOP.
+/// The first stop of a new one traced from its start, as the kernel's: SIGSTOP, or
+/// PTRACE_EVENT_STOP if its tracer took its maker by SEIZE.
 pub fn begun(c: &mut Cpu, m: &mut Mem, s: &mut Sys) {
     if !BEGINS_STOPPED.with(|b| b.replace(false)) {
         return;
@@ -184,6 +189,10 @@ pub fn begun(c: &mut Cpu, m: &mut Mem, s: &mut Sys) {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    if block().options & SEIZED != 0 {
+        made(c, m, s, EVENT_STOP, 0, u64::MAX);
+        return;
     }
     let mut info = [0u8; 128];
     info[0..4].copy_from_slice(&19u32.to_le_bytes());
@@ -273,7 +282,7 @@ fn take(tid: i32, seize: bool, addr: u64, options: u64) -> Result<u64, u64> {
     if seize && (addr != 0 || options & !(0x7f | EXITKILL | 1 << 21) != 0) {
         return Err(libc::EIO as u64);
     }
-    let options = if seize { options } else { 0 };
+    let options = if seize { options | SEIZED } else { 0 };
     let host = libc::PTRACE_O_TRACEEXEC as u64 | options & EXITKILL;
     host_ptrace(libc::PTRACE_SEIZE as libc::c_long, tid, 0, host)?;
     tracees().insert(tid, Tracee { options, ..Default::default() });
@@ -673,6 +682,11 @@ struct Tracee {
     message: u64,
     stopped: bool,
     kind: u32,
+    /// Taken by SEIZE while it was stopped by a signal (R187): the host's
+    /// PTRACE_EVENT_STOP, shown as it is, before its r64m has said where its block
+    /// is; how the tracer let it go on then, for when it has.
+    held: bool,
+    pending: Option<(u32, u32)>,
 }
 
 static TRACEES: Mutex<BTreeMap<i32, Tracee>> = Mutex::new(BTreeMap::new());
@@ -735,6 +749,14 @@ pub fn classify(tid: i32, status: i32) -> Option<i32> {
     // An event of the host's own: r64m's `execve` of itself, or its making of a
     // thread or process (the guest's are told by the r64m that makes them, R186).
     if status >> 16 != 0 {
+        // But a SEIZE of one stopped by a signal stops it so at once, as the
+        // kernel's does (strace's start: its child stops itself to be taken).
+        if status >> 16 == EVENT_STOP as i32 {
+            if let Some(t) = tracees().get_mut(&tid).filter(|t| t.block == 0 && t.options & SEIZED != 0) {
+                t.held = true;
+                return Some(status);
+            }
+        }
         let _ = host_ptrace(libc::PTRACE_CONT as libc::c_long, tid, 0, 0);
         return None;
     }
@@ -763,6 +785,10 @@ pub fn classify(tid: i32, status: i32) -> Option<i32> {
             // a SEIZE gave are its block's too (R187).
             let _ = host_ptrace(libc::PTRACE_SETOPTIONS as libc::c_long, tid, 0, libc::PTRACE_O_TRACEEXEC as u64 | t.options & EXITKILL);
             let _ = write_field(tid, block, offset_of!(Block, options), &t.options.to_le_bytes());
+            if let Some((mode, signal)) = t.pending.take() {
+                let _ = write_field(tid, block, offset_of!(Block, resume), &mode.to_le_bytes());
+                let _ = write_field(tid, block, offset_of!(Block, resume_signal), &signal.to_le_bytes());
+            }
             drop(all);
             let _ = host_ptrace(libc::PTRACE_CONT as libc::c_long, tid, 0, 0);
             return None;
@@ -939,6 +965,28 @@ pub fn request(m: &mut Mem, s: &mut Sys, c: &mut Cpu, req: u64, pid: u64, addr: 
     if req == 0x4207 {
         return ask(tid, ASKED_INTERRUPT).map(|()| 0);
     }
+    // Held (R187): let go on, the way it is to go kept for when its block is known.
+    if t.held {
+        // LISTEN: the host's, the thread staying stopped for the signal until a
+        // SIGCONT, which the host's kernel stops it for again (strace waits so).
+        if req == 0x4208 {
+            return host_ptrace(0x4208, tid, 0, 0);
+        }
+        let mode = match req {
+            7 => CONT,
+            24 => SYSCALL,
+            9 => SINGLESTEP,
+            _ => return Err(ESRCH),
+        };
+        if data > 64 {
+            return Err(EIO);
+        }
+        if let Some(t) = tracees().get_mut(&tid) {
+            t.held = false;
+            t.pending = Some((mode, data as u32));
+        }
+        return host_ptrace(libc::PTRACE_CONT as libc::c_long, tid, 0, 0);
+    }
     let block = t.block;
     let base = read_u64(tid, block, offset_of!(Block, base))?;
     let size = m.size();
@@ -1110,6 +1158,7 @@ pub fn request(m: &mut Mem, s: &mut Sys, c: &mut Cpu, req: u64, pid: u64, addr: 
             if data & !(0x7f | EXITKILL | 1 << 21) != 0 {
                 return Err(EINVAL);
             }
+            let data = data | t.options & SEIZED;
             if let Some(t) = tracees().get_mut(&tid) {
                 t.options = data;
             }
