@@ -1685,7 +1685,7 @@ fn execve_of(m: &Mem, s: &Sys, name: Vec<u8>, argv: u64, envp: u64) -> Result<u6
     // is told so.
     // With the tracer's options and whether it stops at calls (R186), which the
     // r64m started forgets otherwise.
-    if super::trace::traced() {
+    if super::trace::before_exec() {
         args.push(CString::new(format!("--traced={}", super::trace::carried())).map_err(|_| EINVAL)?);
     }
     // RLIMIT_DATA and RLIMIT_AS, which are r64m's to keep (R159), likewise.
@@ -2276,6 +2276,10 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
             // PR_GET_TIMING, PR_SET_TIMING, PR_CAPBSET_READ, PR_CAPBSET_DROP,
             // PR_SET_THP_DISABLE, PR_GET_THP_DISABLE: numbers (R153).
             13 | 14 | 23 | 24 | 41 | 42 => raw(libc::SYS_prctl, [a[0], a[1], a[2], a[3], a[4], 0]),
+            // PR_SET_PTRACER: who may trace this process where the host's Yama asks
+            // (R187: `gdb -p` on the CI, whose Ubuntu has it, attached to nothing).
+            // The guest's numbers of processes are the host's.
+            0x5961_6d61 => raw(libc::SYS_prctl, [a[0], a[1], a[2], a[3], a[4], 0]),
             // PR_GET_TID_ADDRESS: the guest's, which r64m keeps (R153).
             40 => m.write_u64(a[1], s.clear_tid).map(|()| 0).map_err(|_| EFAULT),
             // PR_GET_TSC, PR_SET_TSC: x86's, and r64m's to keep (R153). (That RDTSC

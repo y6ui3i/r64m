@@ -113,6 +113,9 @@ thread_local! {
     static TRACED: Cell<bool> = const { Cell::new(false) };
     static MODE: Cell<u32> = const { Cell::new(CONT) };
     static IN_VFORK: Cell<bool> = const { Cell::new(false) };
+    /// A child of `vfork` that asked to be traced, which the host traces from its
+    /// `execve` (R187).
+    static TRACED_FROM_EXEC: Cell<bool> = const { Cell::new(false) };
     /// The thread's debug registers (R186), and the bytes each watched place held
     /// when the thread last went on.
     static DEBUG_REGS: Cell<[u64; 8]> = const { Cell::new([0; 8]) };
@@ -588,6 +591,18 @@ pub fn stop(c: &mut Cpu, m: &mut Mem, s: &mut Sys, kind: u32, signo: u32, info: 
 /// `vfork`, whose tracer waits for it and could not let it go on (R186): it is
 /// told at the stop after the child's `execve`.
 pub fn trace_me(c: &mut Cpu, m: &mut Mem, s: &mut Sys) -> Result<u64, u64> {
+    // A child of `vfork` is traced by the host from its `execve` on (R187): its
+    // tracer waits for it until then, and a fault of r64m's own meanwhile (the
+    // JIT's, on the CI) stopped it for that tracer, the two waiting for each other.
+    if IN_VFORK.with(|v| v.get()) {
+        if tracer() != 0 || TRACED_FROM_EXEC.with(|t| t.get()) {
+            return Err(libc::EPERM as u64);
+        }
+        // (Untraced till then: a signal meanwhile is its own, as no tracer could
+        // be told of it.)
+        TRACED_FROM_EXEC.with(|t| t.set(true));
+        return Ok(0);
+    }
     if unsafe { libc::syscall(libc::SYS_ptrace, libc::PTRACE_TRACEME, 0, 0, 0) } != 0 {
         return Err(super::errno());
     }
@@ -596,6 +611,15 @@ pub fn trace_me(c: &mut Cpu, m: &mut Mem, s: &mut Sys) -> Result<u64, u64> {
         stop(c, m, s, ANNOUNCE, 0, &[0; 128], u64::MAX);
     }
     Ok(0)
+}
+
+/// Just before an `execve`: the host's tracing of a child of `vfork` that asked.
+/// Whether the program is started traced.
+pub fn before_exec() -> bool {
+    if TRACED_FROM_EXEC.with(|t| t.replace(false)) {
+        return unsafe { libc::syscall(libc::SYS_ptrace, libc::PTRACE_TRACEME, 0, 0, 0) } == 0;
+    }
+    traced()
 }
 
 /// What an `execve` hands on to the r64m it starts of this thread's tracing
