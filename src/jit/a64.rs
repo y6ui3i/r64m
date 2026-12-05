@@ -631,6 +631,13 @@ pub fn stp_d(rt: u8, rt2: u8, rn: u8, offset: u32) -> u32 {
     0x6d00_0000 | offset / 8 << 15 | r(rt2) << 10 | r(rn) << 5 | r(rt)
 }
 
+/// A load of two general registers' 64 bits, side by side at a register and a
+/// constant that is a multiple of eight (R194).
+pub fn ldp_x(rt: u8, rt2: u8, rn: u8, offset: u32) -> u32 {
+    debug_assert!(offset % 8 == 0 && offset < 512);
+    0xa940_0000 | offset / 8 << 15 | r(rt2) << 10 | r(rn) << 5 | r(rt)
+}
+
 pub fn ldp_q(rt: u8, rt2: u8, rn: u8, offset: u32) -> u32 {
     debug_assert!(offset % 16 == 0 && offset < 1024);
     0xad40_0000 | offset / 16 << 15 | r(rt2) << 10 | r(rn) << 5 | r(rt)
@@ -936,6 +943,8 @@ mod tests {
             (ext(9, 16, 9, 12), 0x6e096209, "ext v9.16b, v16.16b, v9.16b, #12"),
             (stp_d(8, 9, 31, 96), 0x6d0627e8, "stp d8, d9, [sp, #96]"),
             (stp_d(14, 15, 31, 144), 0x6d093fee, "stp d14, d15, [sp, #144]"),
+            (ldp_x(25, 26, 9, 0), 0xa9406939, "ldp x25, x26, [x9]"),
+            (ldp_x(1, 2, 3, 504), 0xa95f8861, "ldp x1, x2, [x3, #504]"),
             (ldp_q(0, 1, 16, 0), 0xad400600, "ldp q0, q1, [x16]"),
             (ldp_q(14, 15, 16, 224), 0xad473e0e, "ldp q14, q15, [x16, #224]"),
             (mem_imm(Size::X, Mem::Load, 16, 31, 160), 0xf94053f0, "ldr x16, [sp, #160]"),
@@ -944,7 +953,7 @@ mod tests {
         for (ours, theirs, name) in cases {
             assert_eq!(ours, theirs, "{name}: {ours:08x}, the assembler {theirs:08x}");
         }
-        assert_eq!(cases.len(), 285);
+        assert_eq!(cases.len(), 287);
     }
 
     #[test]

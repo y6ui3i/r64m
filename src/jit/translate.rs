@@ -2444,8 +2444,8 @@ impl Emit<'_> {
         self.lookups.push(self.w.len() as u32);
         self.put(lookup_word(TABLE_BITS));
         self.put(a64::arith(true, false, false, T1, TABLE, T1, 4));
-        self.put(a64::mem_imm(Size::X, Op::Load, T2, T1, 0));
-        self.put(a64::mem_imm(Size::X, Op::Load, T3, T1, 8));
+        // The place's address and code, side by side: one load of the pair (R194).
+        self.put(a64::ldp_x(T2, T3, T1, 0));
         self.put(a64::arith(true, true, true, a64::ZR, T2, T0, 0));
         self.put(a64::b_cond(Cond::Ne, 2));
         self.put(if back { a64::ret_to(T3) } else { a64::br(T3) });

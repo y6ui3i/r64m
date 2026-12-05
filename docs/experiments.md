@@ -217,3 +217,4 @@ number passes the file's last, a new file is begun.
 - R191: where `compile`'s generated code is spent, against Rosetta's (2026-12-06)
 - R192: what the address checks cost `compile` (2026-12-06)
 - R193: the most an RSP held within the memory would give (2026-12-06)
+- R194: the lookup's two loads as one pair (2026-12-06)
