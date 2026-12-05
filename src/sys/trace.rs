@@ -54,6 +54,13 @@ const MAGIC: u32 = 0x7236_346d;
 /// sends itself after its tracer has seen it, which the tracer lets through.
 const FORWARD: i32 = -0x7236;
 const PASS: i32 = -0x7237;
+/// And one the tracer's r64m sends a thread it has taken by ATTACH or SEIZE, or
+/// tells to stop by INTERRUPT (R187): its word 24 says which (`ASKED_*`).
+const ASKS: i32 = -0x7238;
+const ASKED_ATTACH: u32 = 1;
+const ASKED_SEIZE: u32 = 2;
+const ASKED_INTERRUPT: u32 = 3;
+const EVENT_STOP: u32 = 128;
 
 /// A tracee's block: what the tracer may ask of it at a stop, and how it is to go
 /// on. One for each thread, where it stays; the tracer's r64m is the same program,
@@ -112,6 +119,23 @@ thread_local! {
     static WATCHED: Cell<[u64; 4]> = const { Cell::new([0; 4]) };
     /// A new thread or process traced from its start: it stops first (SIGSTOP).
     static BEGINS_STOPPED: Cell<bool> = const { Cell::new(false) };
+    /// What a tracer that took this thread by ATTACH or SEIZE asked of it (R187),
+    /// set by the host's handler and done between two instructions.
+    static ASKED: Cell<u32> = const { Cell::new(0) };
+    /// A call a signal cut short, which is to be started again (R187): a stop
+    /// before it is, shows the thread in it, as the kernel's does.
+    static CUT_SHORT: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// The call `number` was cut short and is to be started again: the thread is back
+/// at its SYSCALL instruction (R187).
+pub fn cut_short(number: u64) {
+    CUT_SHORT.with(|c| c.set(Some(number)));
+}
+
+/// The thread has gone on from where the call was cut short.
+pub fn gone_on() {
+    CUT_SHORT.with(|c| c.set(None));
 }
 
 /// The options of PTRACE_SETOPTIONS that follow new ones, and their events.
@@ -151,6 +175,16 @@ pub fn begun(c: &mut Cpu, m: &mut Mem, s: &mut Sys) {
     if !BEGINS_STOPPED.with(|b| b.replace(false)) {
         return;
     }
+    // Its tracer takes it when it is told of its maker's event (R187): until then,
+    // which may be as long as the tracer waits for another, it waits.
+    // A tracer gone meanwhile never comes: after a while it goes on, untraced.
+    let since = std::time::Instant::now();
+    while tracer() == 0 {
+        if since.elapsed() > std::time::Duration::from_secs(30) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     let mut info = [0u8; 128];
     info[0..4].copy_from_slice(&19u32.to_le_bytes());
     stop(c, m, s, SIGNAL, 19, &info, u64::MAX);
@@ -169,6 +203,86 @@ pub fn forwarded(signal: i32, info: &[u8; 128]) -> Option<(usize, [u8; 128])> {
     }
     let real = word(24) as usize;
     (1..=64).contains(&real).then(|| (real, unsafe { (*b).forwarded }))
+}
+
+/// A tracer's asking (R187), as the host's handler finds it: noted, to be done
+/// between two instructions (`asked`). From a handler: nothing is made.
+pub fn asking(signal: i32, info: &[u8; 128]) -> bool {
+    let word = |at: usize| u32::from_le_bytes(info[at..at + 4].try_into().expect("four"));
+    if signal != libc::SIGBUS || word(4) != MAGIC || word(8) as i32 != ASKS {
+        return false;
+    }
+    ASKED.with(|a| a.set(word(24)));
+    true
+}
+
+/// What a tracer asked of this thread, done (R187). Taken by ATTACH or SEIZE, it
+/// is traced from here and says where its block is, unseen; ATTACH stops it then
+/// for SIGSTOP, as the kernel's does. INTERRUPT stops it (PTRACE_EVENT_STOP).
+pub fn asked(c: &mut Cpu, m: &mut Mem, s: &mut Sys) {
+    let asked = ASKED.with(|a| a.replace(0));
+    if asked == 0 {
+        return;
+    }
+    if matches!(asked, ASKED_ATTACH | ASKED_SEIZE) {
+        TRACED.with(|t| t.set(true));
+        MODE.with(|m| m.set(CONT));
+        stop(c, m, s, ANNOUNCE, 0, &[0; 128], u64::MAX);
+    }
+    match asked {
+        ASKED_ATTACH => {
+            let mut info = [0u8; 128];
+            info[0..4].copy_from_slice(&19u32.to_le_bytes());
+            info[16..20].copy_from_slice(&(tracer() as u32).to_le_bytes());
+            let (to, said, _) = stop(c, m, s, SIGNAL, 19, &info, u64::MAX);
+            let _ = said;
+            if to == 19 {
+                as_the_kernel(19);
+            }
+        }
+        ASKED_INTERRUPT => made(c, m, s, EVENT_STOP, 0, u64::MAX),
+        _ => {}
+    }
+}
+
+/// Is a tracer's asking waiting to be done (R187)? A call it cut short is started
+/// again.
+pub fn is_asked() -> bool {
+    ASKED.with(|a| a.get()) != 0
+}
+
+/// Sends a thread of another process the tracer's asking (R187).
+fn ask(tid: i32, what: u32) -> Result<(), u64> {
+    let status = std::fs::read_to_string(format!("/proc/{tid}/status")).map_err(|_| libc::ESRCH as u64)?;
+    let tgid: i32 = status.lines().find_map(|l| l.strip_prefix("Tgid:")).and_then(|v| v.trim().parse().ok()).ok_or(libc::ESRCH as u64)?;
+    let mut si = [0u8; 128];
+    si[0..4].copy_from_slice(&(libc::SIGBUS as u32).to_le_bytes());
+    si[4..8].copy_from_slice(&MAGIC.to_le_bytes());
+    si[8..12].copy_from_slice(&ASKS.to_le_bytes());
+    si[16..20].copy_from_slice(&unsafe { libc::getpid() }.to_le_bytes());
+    si[24..28].copy_from_slice(&what.to_le_bytes());
+    if unsafe { libc::syscall(libc::SYS_rt_tgsigqueueinfo, tgid, tid, libc::SIGBUS, si.as_ptr()) } != 0 {
+        return Err(super::errno());
+    }
+    Ok(())
+}
+
+/// ATTACH and SEIZE (R187): the host's SEIZE makes the relation, and the thread
+/// is asked to say where its block is (and, by ATTACH, to stop).
+fn take(tid: i32, seize: bool, addr: u64, options: u64) -> Result<u64, u64> {
+    if seize && (addr != 0 || options & !(0x7f | EXITKILL | 1 << 21) != 0) {
+        return Err(libc::EIO as u64);
+    }
+    let options = if seize { options } else { 0 };
+    let host = libc::PTRACE_O_TRACEEXEC as u64 | options & EXITKILL;
+    host_ptrace(libc::PTRACE_SEIZE as libc::c_long, tid, 0, host)?;
+    tracees().insert(tid, Tracee { options, ..Default::default() });
+    if let Err(e) = ask(tid, if seize { ASKED_SEIZE } else { ASKED_ATTACH }) {
+        tracees().remove(&tid);
+        let _ = host_ptrace(libc::PTRACE_DETACH as libc::c_long, tid, 0, 0);
+        return Err(e);
+    }
+    Ok(0)
 }
 
 /// A signal whose action is the default one, seen by the tracer and let be: what
@@ -380,7 +494,14 @@ pub fn stop(c: &mut Cpu, m: &mut Mem, s: &mut Sys, kind: u32, signo: u32, info: 
     b.program = s.program.as_ptr() as u64;
     b.program_len = s.program.len() as u64;
     b.debug = DEBUG_REGS.with(|d| d.get());
-    b.regs = regs_of(c, orig_rax);
+    // In a call cut short, as the kernel shows it: past the SYSCALL instruction,
+    // the A register -ERESTARTSYS, the call's number in `orig_rax` (R187).
+    let cut = CUT_SHORT.with(|x| x.get()).filter(|_| orig_rax == u64::MAX);
+    b.regs = regs_of(c, cut.unwrap_or(orig_rax));
+    if cut.is_some() {
+        b.regs[16] = c.rip.wrapping_add(2);
+        b.regs[10] = 512u64.wrapping_neg();
+    }
     b.fp = [0; 512];
     b.fp[..416].copy_from_slice(&cpu::fx_image(c));
     b.ymm = c.ymm;
@@ -410,6 +531,16 @@ pub fn stop(c: &mut Cpu, m: &mut Mem, s: &mut Sys, kind: u32, signo: u32, info: 
     let b = block();
     if b.dirty & REGS != 0 {
         set_regs(c, &b.regs);
+        // Still in the call cut short, as it was shown: it is started again.
+        if let Some(number) = cut {
+            if b.regs[16] == c.rip && b.regs[10] == 512u64.wrapping_neg() {
+                c.rip = c.rip.wrapping_sub(2);
+                c.reg[0] = b.regs[15];
+                let _ = number;
+            } else {
+                CUT_SHORT.with(|x| x.set(None));
+            }
+        }
     }
     if b.dirty & FP != 0 {
         let mut image = [0u8; 416];
@@ -628,8 +759,10 @@ pub fn classify(tid: i32, status: i32) -> Option<i32> {
         let t = all.entry(tid).or_default();
         t.block = block;
         if kind == ANNOUNCE {
-            // Its later `execve`s are events, which are let go on unseen.
-            let _ = host_ptrace(libc::PTRACE_SETOPTIONS as libc::c_long, tid, 0, libc::PTRACE_O_TRACEEXEC as u64 | t.options & (EXITKILL | TRACEFORK | TRACEVFORK | TRACECLONE));
+            // Its later `execve`s are events, which are let go on unseen. The options
+            // a SEIZE gave are its block's too (R187).
+            let _ = host_ptrace(libc::PTRACE_SETOPTIONS as libc::c_long, tid, 0, libc::PTRACE_O_TRACEEXEC as u64 | t.options & EXITKILL);
+            let _ = write_field(tid, block, offset_of!(Block, options), &t.options.to_le_bytes());
             drop(all);
             let _ = host_ptrace(libc::PTRACE_CONT as libc::c_long, tid, 0, 0);
             return None;
@@ -657,6 +790,8 @@ pub fn classify(tid: i32, status: i32) -> Option<i32> {
         };
         if let Some((new, options)) = new_one {
             all.entry(new).or_default().options = options;
+            // Taken here: it waits for its tracer before its first stop.
+            let _ = host_ptrace(libc::PTRACE_SEIZE as libc::c_long, new, 0, libc::PTRACE_O_TRACEEXEC as u64 | options & EXITKILL);
         }
         return Some(stop << 8 | 0x7f);
     }
@@ -671,7 +806,7 @@ pub fn classify(tid: i32, status: i32) -> Option<i32> {
     // two instructions. (The host's kernel would act on a signal whose action is
     // the default one, and on SIGSTOP, with no r64m between.)
     let fault = matches!(sig, 4 | 5 | 7 | 8 | 11) && code > 0;
-    let passes = word(4) == MAGIC && code == PASS;
+    let passes = word(4) == MAGIC && (code == PASS || code == ASKS);
     let block = tracees().get(&tid).map_or(0, |t| t.block);
     if !to_itself && !fault && !passes && block != 0 && write_field(tid, block, offset_of!(Block, forwarded), &si).is_ok() {
         let mut carrier = [0u8; 128];
@@ -789,10 +924,21 @@ pub fn request(m: &mut Mem, s: &mut Sys, c: &mut Cpu, req: u64, pid: u64, addr: 
     }
     let tid = pid as i32;
     let Some(t) = tracees().get(&tid).copied() else {
-        // Of a process r64m does not trace for the guest: ATTACH and SEIZE are not
-        // written (R140); the rest as the kernel says of one not traced.
-        return Err(if matches!(req, 16 | 0x4206) { libc::EPERM as u64 } else { ESRCH });
+        // ATTACH and SEIZE (R187); the rest as the kernel says of one not traced.
+        return match req {
+            16 => take(tid, false, 0, 0),
+            0x4206 => take(tid, true, addr, data),
+            _ => Err(ESRCH),
+        };
     };
+    // Taken already.
+    if matches!(req, 16 | 0x4206) {
+        return Err(libc::EPERM as u64);
+    }
+    // INTERRUPT (R187): it stops where it is, between two instructions.
+    if req == 0x4207 {
+        return ask(tid, ASKED_INTERRUPT).map(|()| 0);
+    }
     let block = t.block;
     let base = read_u64(tid, block, offset_of!(Block, base))?;
     let size = m.size();
@@ -967,9 +1113,11 @@ pub fn request(m: &mut Mem, s: &mut Sys, c: &mut Cpu, req: u64, pid: u64, addr: 
             if let Some(t) = tracees().get_mut(&tid) {
                 t.options = data;
             }
-            // The host's: its `execve`s, and the threads and processes it makes that
-            // the guest's tracer follows, traced from their start (R186).
-            let host = libc::PTRACE_O_TRACEEXEC as u64 | data & (EXITKILL | TRACEFORK | TRACEVFORK | TRACECLONE);
+            // The host's: its `execve`s. The threads and processes it makes that the
+            // guest's tracer follows are taken by the tracer when it is told of them
+            // (`classify`), not by the host's options: a thread the host traced from
+            // its start would wait, stopped, for a tracer waiting for another (R187).
+            let host = libc::PTRACE_O_TRACEEXEC as u64 | data & EXITKILL;
             host_ptrace(libc::PTRACE_SETOPTIONS as libc::c_long, tid, 0, host)?;
             write_field(tid, block, offset_of!(Block, options), &data.to_le_bytes())?;
             Ok(0)

@@ -2351,8 +2351,10 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
 
         // ---- processes
         56 => fork(c, m, s, a[0], a[1], a[2], a[3], a[4]),
-        57 => fork(c, m, s, 0, 0, 0, 0, 0),
-        58 => fork(c, m, s, CLONE_VM | CLONE_VFORK, 0, 0, 0, 0),
+        // As the kernel has them: with SIGCHLD, which makes them a tracer's fork and
+        // vfork events, not clone's (R187: musl's fork is 57).
+        57 => fork(c, m, s, libc::SIGCHLD as u64, 0, 0, 0, 0),
+        58 => fork(c, m, s, CLONE_VM | CLONE_VFORK | libc::SIGCHLD as u64, 0, 0, 0, 0),
         59 => execve(m, s, a[0], a[1], a[2]),
         322 => execveat(m, s, a[0], a[1], a[2], a[3], a[4]),
         // Who the process is and what it may do (R136): the kernel's own, the

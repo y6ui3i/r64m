@@ -104,6 +104,16 @@ pub(crate) extern "C" fn arrived(signal: libc::c_int, info: *mut libc::siginfo_t
     // A signal its tracer's r64m carried here (R186): the one it carries.
     #[cfg(target_os = "linux")]
     if !info.is_null() {
+        // Or a tracer's asking (R187): done between two instructions.
+        if super::trace::asking(signal, unsafe { &*(info as *const [u8; 128]) }) {
+            WAITING.with(|w| {
+                let kick = w.kick.get();
+                if !kick.is_null() {
+                    unsafe { kick.write_volatile(1) };
+                }
+            });
+            return;
+        }
         let carried = super::trace::forwarded(signal, unsafe { &*(info as *const [u8; 128]) });
         if let Some((real, said)) = carried {
             WAITING.with(|w| {
@@ -196,12 +206,26 @@ pub fn take_noted(set: u64) -> Option<(u64, [u8; 128])> {
     })
 }
 
-/// Is a signal waiting whose handler asked for calls it cuts short to be started
-/// again?
+/// Is a call a signal cut short to be started again? If a handler is to be
+/// entered, as it asked (SA_RESTART); if none is, as the kernel starts it again
+/// for a signal that stops the thread or is ignored (R186: a traced thread's
+/// signals arrive by r64m's handler, whatever the guest's action, and a read
+/// cut short by a debugger's SIGSTOP came back EINTR).
 pub fn restarts(s: &Sys) -> bool {
     let pending = WAITING.with(|w| w.pending.load(Ordering::Acquire));
     let actions = s.proc().actions;
-    (1..=64).any(|signal| pending >> (signal - 1) & 1 != 0 && actions[signal][0] > 1 && actions[signal][1] & SA_RESTART != 0)
+    let handled: Vec<usize> = (1..=64).filter(|&signal| pending >> (signal - 1) & 1 != 0 && actions[signal][0] > 1).collect();
+    if handled.is_empty() {
+        return super::trace::traced() || super::trace::is_asked();
+    }
+    handled.iter().any(|&signal| actions[signal][1] & SA_RESTART != 0)
+}
+
+/// The same for a call that is started again only if no handler is to be entered.
+pub fn restarts_unhandled(s: &Sys) -> bool {
+    let pending = WAITING.with(|w| w.pending.load(Ordering::Acquire));
+    let actions = s.proc().actions;
+    (1..=64).all(|signal| pending >> (signal - 1) & 1 == 0 || actions[signal][0] <= 1) && (super::trace::traced() || super::trace::is_asked())
 }
 
 /// The signals noted for this thread and not yet delivered.
@@ -235,6 +259,8 @@ pub fn deliver_after_wait(c: &mut Cpu, m: &mut Mem, s: &mut Sys, during: u64) ->
 
 fn deliver_with(c: &mut Cpu, m: &mut Mem, s: &mut Sys, during: Option<u64>) -> bool {
     unsafe { (&mut c.kick as *mut u32).write_volatile(0) };
+    // What a tracer asked of the thread first (R187).
+    super::trace::asked(c, m, s);
     let waiting = WAITING.with(|w| w.pending.swap(0, Ordering::AcqRel));
     // The set to put back after the first handler; then each saves what it finds.
     let mut before = during.map(|set| std::mem::replace(&mut s.blocked, set));
@@ -282,6 +308,8 @@ fn deliver_with(c: &mut Cpu, m: &mut Mem, s: &mut Sys, during: Option<u64>) -> b
             continue;
         }
         let saved = before.take().unwrap_or(s.blocked);
+        // A handler is entered: the thread is no longer in the call it cut short.
+        super::trace::gone_on();
         if !enter(c, m, s, signal as u64, &info, action, [0; 3], saved) {
             return false;
         }

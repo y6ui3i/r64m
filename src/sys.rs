@@ -666,6 +666,8 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys) -> Option<Exit> {
         c.rip = c.rip.wrapping_sub(2);
         return None;
     }
+    #[cfg(target_os = "linux")]
+    trace::gone_on();
     // A tracer's stop at the call's entry (R140), before the filters as the kernel's
     // is: the tracer may change the call and its arguments, or make it none (-1).
     #[allow(unused_mut)]
@@ -771,8 +773,20 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys) -> Option<Exit> {
     // if the handler asked for that and the call is one that can be: the guest comes
     // back to the SYSCALL instruction with the call's number in the A register.
     #[cfg(target_os = "linux")]
-    if result == Err(EINTR) && !matches!(number, 7 | 23 | 34 | 35 | 128 | 130 | 230 | 232 | 270 | 271 | 281) && signal::restarts(s) {
+    // The calls that wait for a signal's handler (the kernel's ERESTARTNOHAND: poll,
+    // select, pause, pselect6, ppoll) are started again only if no handler is to be
+    // entered: when the signal was a tracer's, which stopped the thread (R187: a
+    // program in pause() that gdb took and let go ended).
+    #[cfg(target_os = "linux")]
+    if result == Err(EINTR)
+        && match number {
+            35 | 128 | 130 | 230 | 232 | 281 => false,
+            7 | 23 | 34 | 270 | 271 => signal::restarts_unhandled(s),
+            _ => signal::restarts(s),
+        }
+    {
         c.rip = c.rip.wrapping_sub(2);
+        trace::cut_short(number);
         return None;
     }
     c.reg[RAX] = match result {

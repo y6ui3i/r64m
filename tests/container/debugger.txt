@@ -63,3 +63,19 @@ exit_group(3)                     = ?
 write(1, "the parent\n", 11)      = N
 exit_group(3)                     = ?
 ? 0
+# gdb -p (R187): a program that waits, taken by gdb; the stack, a variable read and
+# written, and let go.
+$$ cd /tmp && printf '%s\n' '#include <sys/prctl.h>' '#include <unistd.h>' 'long counted;' 'static void waits(void) { pause(); }' 'int main(void) {' '    prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY);' '    for (int i = 0; i < 1000; i++)' '        counted++;' '    waits();' '    return 0;' '}' > r64m-att.c && gcc -g -O0 r64m-att.c -o r64m-att && { ./r64m-att & pid=$!; sleep 1; gdb -q -batch -ex 'bt 3' -ex 'frame 1' -ex 'print counted' -ex 'set var counted = 7' -ex 'print counted' -ex 'detach' -p $pid 2>/dev/null | sed -E 's/0x[0-9a-f]+/0xX/g; s/(LWP|process) [0-9]+/\1 N/g'; kill $pid; wait $pid; echo "ended with $?"; }; rm -f r64m-att.c r64m-att
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/lib/x86_64-linux-gnu/libthread_db.so.1".
+0xX in pause () from /lib/x86_64-linux-gnu/libc.so.6
+#0  0xX in pause () from /lib/x86_64-linux-gnu/libc.so.6
+#1  0xX in waits () at r64m-att.c:4
+#2  0xX in main () at r64m-att.c:9
+#1  0xX in waits () at r64m-att.c:4
+4	static void waits(void) { pause(); }
+$1 = 1000
+$2 = 7
+[Inferior 1 (process N) detached]
+ended with 143
+? 0
