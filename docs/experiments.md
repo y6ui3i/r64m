@@ -211,3 +211,4 @@ number passes the file's last, a new file is begun.
 - R185: r64m beside Rosetta, on the Mac (2026-12-04)
 - R186: a real gdb and strace, held to hal (2026-12-05)
 - R187: a tracer that takes a process that did not ask (2026-12-05)
+- R188: a seized tracee let go on by SIGCONT before it is waited for (2026-12-05)

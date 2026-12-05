@@ -901,3 +901,22 @@ the child read 2 bytes
 it went on: ended with 2
 refused: itself -1 (errno 1), no such -1 (errno 3), options of no meaning -1 (errno 5)
 ? 0
+
+# A tracer that seizes a child stopped by SIGSTOP and lets it go on by SIGCONT
+# before it waits (R188), with hal's answers (in both images, the same): see
+# tests/c/seizing.c.
+$c seizing
+stopped itself: 19
+SEIZE: 0
+CONT before a wait: 0
+the process: stopped by 5, event 128; its siginfo 0: 5, code 0x8005
+the process: stopped by 18, event 0; its siginfo 0: 18, code 0
+the process: stopped by 5, event 3; its siginfo 0: 5, code 0x305
+the thread: stopped by 5, event 128; its siginfo 0: 5, code 0x8005
+the thread: ended with 0
+the process: stopped by 5, event 1; its siginfo 0: 5, code 0x105
+its child: stopped by 5, event 128; its siginfo 0: 5, code 0x8005
+its child: ended with 3
+the process: stopped by 17, event 0; its siginfo 0: 17, code 0x1
+the process: ended with 3
+? 0
