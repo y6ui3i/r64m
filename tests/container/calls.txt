@@ -920,3 +920,81 @@ its child: ended with 3
 the process: stopped by 17, event 0; its siginfo 0: 17, code 0x1
 the process: ended with 3
 ? 0
+
+# nanosleep and clock_nanosleep cut short by a stop, a signal ignored and a
+# handled one, and what a tracer sees at the stop and after (R189), with hal's
+# answers (in both images, the same, three runs each): see tests/c/sleeping.c.
+$c sleeping
+nanosleep
+ stopped 100 ms by SIGSTOP:
+  nanosleep: 0 (-), on time, left 300 ms
+ stopped past its end by SIGSTOP:
+  nanosleep: 0 (-), on time, left 300 ms
+ SIGWINCH, its action the default (ignored):
+  nanosleep: 0 (-), on time, nothing left written
+ stopped 100 ms by a tracer:
+  SEIZE 0, INTERRUPT 0
+  stopped (0x8005): A -516, orig_rax 35
+  at the entry of 219
+  nanosleep: 0 (-), on time, left 300 ms
+  then 0
+clock_nanosleep
+ stopped 100 ms by SIGSTOP:
+  clock_nanosleep: 0 (-), on time, left 300 ms
+ stopped past its end by SIGSTOP:
+  clock_nanosleep: 0 (-), on time, left 300 ms
+ SIGWINCH, its action the default (ignored):
+  clock_nanosleep: 0 (-), on time, nothing left written
+ stopped 100 ms by a tracer:
+  SEIZE 0, INTERRUPT 0
+  stopped (0x8005): A -516, orig_rax 230
+  at the entry of 219
+  clock_nanosleep: 0 (-), on time, left 300 ms
+  then 0
+clock_nanosleep TIMER_ABSTIME
+ stopped 100 ms by SIGSTOP:
+  clock_nanosleep TIMER_ABSTIME: 0 (-), on time, nothing left written
+ stopped past its end by SIGSTOP:
+  clock_nanosleep TIMER_ABSTIME: 0 (-), on time, nothing left written
+ SIGWINCH, its action the default (ignored):
+  clock_nanosleep TIMER_ABSTIME: 0 (-), on time, nothing left written
+ stopped 100 ms by a tracer:
+  SEIZE 0, INTERRUPT 0
+  stopped (0x8005): A -514, orig_rax 230
+  at the entry of 230
+  clock_nanosleep TIMER_ABSTIME: 0 (-), on time, nothing left written
+  then 0
+clock_nanosleep CLOCK_REALTIME
+ stopped 100 ms by SIGSTOP:
+  clock_nanosleep CLOCK_REALTIME: 0 (-), on time, left 300 ms
+ stopped past its end by SIGSTOP:
+  clock_nanosleep CLOCK_REALTIME: 0 (-), on time, left 300 ms
+ SIGWINCH, its action the default (ignored):
+  clock_nanosleep CLOCK_REALTIME: 0 (-), on time, nothing left written
+ stopped 100 ms by a tracer:
+  SEIZE 0, INTERRUPT 0
+  stopped (0x8005): A -516, orig_rax 230
+  at the entry of 219
+  clock_nanosleep CLOCK_REALTIME: 0 (-), on time, left 300 ms
+  then 0
+nanosleep
+ SIGUSR1, handled:
+  nanosleep: -1 (Interrupted system call), on time, left 300 ms
+ SIGUSR2, handled, SA_RESTART:
+  nanosleep: -1 (Interrupted system call), on time, left 300 ms
+clock_nanosleep
+ SIGUSR1, handled:
+  clock_nanosleep: -1 (Interrupted system call), on time, left 300 ms
+ SIGUSR2, handled, SA_RESTART:
+  clock_nanosleep: -1 (Interrupted system call), on time, left 300 ms
+clock_nanosleep TIMER_ABSTIME
+ SIGUSR1, handled:
+  clock_nanosleep TIMER_ABSTIME: -1 (Interrupted system call), on time, nothing left written
+ SIGUSR2, handled, SA_RESTART:
+  clock_nanosleep TIMER_ABSTIME: -1 (Interrupted system call), on time, nothing left written
+clock_nanosleep CLOCK_REALTIME
+ SIGUSR1, handled:
+  clock_nanosleep CLOCK_REALTIME: -1 (Interrupted system call), on time, left 300 ms
+ SIGUSR2, handled, SA_RESTART:
+  clock_nanosleep CLOCK_REALTIME: -1 (Interrupted system call), on time, left 300 ms
+? 0

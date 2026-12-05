@@ -779,6 +779,13 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys) -> Option<Exit> {
         c.rip = c.rip.wrapping_sub(2);
         return None;
     }
+    // A sleep cut short, started again as the kernel does (R189): the A register
+    // is set already, and a stop before it is shows it.
+    #[cfg(target_os = "linux")]
+    if result == Err(linux::AGAIN) {
+        c.rip = c.rip.wrapping_sub(2);
+        return None;
+    }
     // A call that a signal cut short is started again after the signal's handler,
     // if the handler asked for that and the call is one that can be: the guest comes
     // back to the SYSCALL instruction with the call's number in the A register.
@@ -790,7 +797,7 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys) -> Option<Exit> {
     #[cfg(target_os = "linux")]
     if result == Err(EINTR)
         && match number {
-            35 | 128 | 130 | 230 | 232 | 281 => false,
+            35 | 128 | 130 | 219 | 230 | 232 | 281 => false,
             7 | 23 | 34 | 270 | 271 => signal::restarts_unhandled(s),
             _ => signal::restarts(s),
         }

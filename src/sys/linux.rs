@@ -30,6 +30,136 @@ pub fn errno() -> u64 {
 thread_local! {
     /// Whether the guest's call being answered is one that waits (`call`).
     static WAITS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A sleep cut short that restart_syscall goes on with (R189): the kernel's
+    /// restart block.
+    static RESTART: std::cell::Cell<Option<Restart>> = const { std::cell::Cell::new(None) };
+}
+
+/// What answers for a call that is to be made again from its SYSCALL instruction,
+/// the A register set already (R189): not an error of the kernel's.
+pub const AGAIN: u64 = u64::MAX - 1;
+
+/// A sleep of nanosleep or clock_nanosleep, cut short (R189).
+#[derive(Clone, Copy)]
+struct Restart {
+    clock: i32,
+    /// To an absolute time (TIMER_ABSTIME), as asked; else relative.
+    absolute: bool,
+    /// When it ends, in nanoseconds of `clock`.
+    end: i128,
+    /// Where the guest asked the time left to be written (relative only).
+    rem: u64,
+    /// The number a stop in it shows: the call's, or restart_syscall's once a
+    /// stop has shown it cut short.
+    shown: u64,
+}
+
+/// The time of a clock in nanoseconds, if the host has it.
+fn now(clock: i32) -> Option<i128> {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    (unsafe { libc::clock_gettime(clock, &mut t) } == 0).then(|| t.tv_sec as i128 * 1_000_000_000 + t.tv_nsec as i128)
+}
+
+fn timespec_of(ns: i128) -> [u8; 16] {
+    let ns = ns.max(0);
+    let mut t = [0u8; 16];
+    t[0..8].copy_from_slice(&((ns / 1_000_000_000) as i64).to_le_bytes());
+    t[8..16].copy_from_slice(&((ns % 1_000_000_000) as i64).to_le_bytes());
+    t
+}
+
+/// nanosleep (`number` 35, on CLOCK_MONOTONIC) or clock_nanosleep (230), the
+/// request at `req`, the time left at `rem` (R189). Cut short with no handler to
+/// enter, it is started again as the kernel does, until the time it was to end:
+/// a relative one by restart_syscall, one to an absolute time as it was; with
+/// none to stop the thread either (a signal of r64m's own), unseen.
+#[allow(clippy::too_many_arguments)]
+fn sleep(c: &mut Cpu, m: &mut Mem, s: &Sys, number: u64, clock: i32, absolute: bool, req: u64, rem: u64) -> Result<u64, u64> {
+    let mut t = [0u8; 16];
+    m.read_bytes(req, &mut t).map_err(|_| EFAULT)?;
+    let asked = i64::from_le_bytes(t[0..8].try_into().expect("eight")) as i128 * 1_000_000_000 + i64::from_le_bytes(t[8..16].try_into().expect("eight")) as i128;
+    let rem = if absolute { 0 } else { rem };
+    // What the guest had where the time left goes, put back if a signal of r64m's
+    // own cut the sleep short: the kernel writes it only when the guest sees the cut.
+    let mut had = [0u8; 16];
+    let had = (rem != 0 && m.read_bytes(rem, &mut had).is_ok()).then_some(had);
+    let start = if absolute { Some(0) } else { now(clock) };
+    let result = if number == 35 {
+        raw(libc::SYS_nanosleep, [p(m, req)?, p(m, rem)?, 0, 0, 0, 0])
+    } else {
+        raw(libc::SYS_clock_nanosleep, [clock as u64, if absolute { libc::TIMER_ABSTIME as u64 } else { 0 }, p(m, req)?, p(m, rem)?, 0, 0])
+    };
+    match (result, start) {
+        (Err(e), Some(start)) if e == libc::EINTR as u64 => {
+            let r = Restart { clock, absolute, end: start + asked, rem, shown: number };
+            cut(c, m, s, r, number, had)
+        }
+        (result, _) => result,
+    }
+}
+
+/// A sleep cut short (R189), the call shown at a stop as `shown`: what the guest is
+/// to see.
+fn cut(c: &mut Cpu, m: &mut Mem, s: &Sys, mut r: Restart, shown: u64, had: Option<[u8; 16]>) -> Result<u64, u64> {
+    let left = |m: &mut Mem, r: &Restart| {
+        if r.rem != 0 {
+            let at = now(r.clock).unwrap_or(r.end);
+            let _ = m.write_bytes(r.rem, &timespec_of(r.end - at));
+        }
+    };
+    let put_back = |m: &mut Mem, r: &Restart| {
+        if let Some(had) = had {
+            let _ = m.write_bytes(r.rem, &had);
+        }
+    };
+    match super::signal::after_cut(s) {
+        // A handler to enter: EINTR, SA_RESTART or not, and the time left.
+        super::signal::Cut::Handler => {
+            left(m, &r);
+            Err(libc::EINTR as u64)
+        }
+        // A stop to come (a tracer's), or a tracer's taking the thread unseen: the
+        // thread goes back to its SYSCALL instruction, restart_syscall's number
+        // in the A register or the call's own.
+        super::signal::Cut::Stop(seen) => {
+            if seen { left(m, &r) } else { put_back(m, &r) }
+            if r.absolute {
+                super::trace::cut_short_as(shown, super::trace::ERESTARTNOHAND, shown);
+                c.reg[0] = shown;
+            } else {
+                super::trace::cut_short_as(shown, super::trace::ERESTART_RESTARTBLOCK, 219);
+                c.reg[0] = 219;
+                r.shown = if seen { 219 } else { shown };
+                RESTART.set(Some(r));
+            }
+            Err(AGAIN)
+        }
+        // Nothing the guest sees: it sleeps on.
+        super::signal::Cut::Nothing => {
+            put_back(m, &r);
+            slept_on(c, m, s, r, had)
+        }
+    }
+}
+
+/// A sleep cut short, slept on to its end (R189).
+fn slept_on(c: &mut Cpu, m: &mut Mem, s: &Sys, r: Restart, had: Option<[u8; 16]>) -> Result<u64, u64> {
+    let result = if r.absolute {
+        let t = timespec_of(r.end);
+        raw(libc::SYS_clock_nanosleep, [r.clock as u64, libc::TIMER_ABSTIME as u64, t.as_ptr() as u64, 0, 0, 0])
+    } else {
+        let left = r.end - now(r.clock).unwrap_or(r.end);
+        if left <= 0 {
+            return Ok(0);
+        }
+        let t = timespec_of(left);
+        raw(libc::SYS_clock_nanosleep, [r.clock as u64, 0, t.as_ptr() as u64, p(m, r.rem)?, 0, 0])
+    };
+    match result {
+        // Cut short again, or not begun over a signal noted.
+        Err(e) if e == libc::EINTR as u64 || e == NOT_MADE => cut(c, m, s, r, r.shown, had),
+        result => result,
+    }
 }
 
 /// What `raw` answers for a call that waits and was not made because a signal had
@@ -1759,7 +1889,7 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
             WAITS.set(false);
         }
     }
-    WAITS.set(matches!(n, 0 | 7 | 19 | 23 | 34 | 35 | 42 | 43 | 45 | 47 | 61 | 128 | 130 | 202 | 230 | 232 | 247 | 270 | 271 | 281 | 288));
+    WAITS.set(matches!(n, 0 | 7 | 19 | 23 | 34 | 35 | 42 | 43 | 45 | 47 | 61 | 128 | 130 | 202 | 219 | 230 | 232 | 247 | 270 | 271 | 281 | 288));
     let _waits = Waits;
     // A call whose arguments mean the same to both kernels, with those among the
     // first that are pointers named by a mask (bit 0: the first argument).
@@ -2130,7 +2260,7 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
         324 => same(m, libc::SYS_membarrier, 0),
 
         // ---- time, and what the machine is
-        35 => same(m, libc::SYS_nanosleep, 0b11),
+        35 => sleep(c, m, s, 35, libc::CLOCK_MONOTONIC, false, a[0], a[1]),
         63 => buf(m, a[0], 390).and_then(|to| {
             raw(libc::SYS_uname, [to, 0, 0, 0, 0, 0])?;
             // The machine is the guest's, whatever the host is: the fifth of six
@@ -2217,7 +2347,7 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
         24 => same(m, libc::SYS_sched_yield, 0),
         228 => same(m, libc::SYS_clock_gettime, 0b10),
         229 => same(m, libc::SYS_clock_getres, 0b10),
-        230 => same(m, libc::SYS_clock_nanosleep, 0b1100),
+        230 => sleep(c, m, s, 230, a[0] as i32, a[1] & libc::TIMER_ABSTIME as u64 != 0, a[2], a[3]),
         302 => same(m, libc::SYS_prlimit64, 0b1100),
         318 => buf(m, a[0], a[1]).and_then(|to| raw(libc::SYS_getrandom, [to, a[1], a[2], 0, 0, 0])),
         // madvise: advice, which need not be taken, but for "this is not needed"
@@ -2422,9 +2552,12 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys, n: u64, a: [u64; 6]) -> Optio
                 (Err(e), _) | (_, Err(e)) => Err(e),
             }
         }
-        // restart_syscall is the kernel's own, for a call a signal broke off; asked
-        // for with none broken off, it says so.
-        219 => Err(libc::EINTR as u64),
+        // restart_syscall is the kernel's own, for a call a signal broke off: a
+        // sleep's (R189). Asked for with none broken off, it says so.
+        219 => match RESTART.take() {
+            Some(r) => slept_on(c, m, s, r, None),
+            None => Err(libc::EINTR as u64),
+        },
         61 => wait4(m, a[0], a[1], a[2], a[3]),
         // A signal the process sends itself that will end it (`abort` does): its
         // threads' robust lists are walked first, since nothing of r64m runs after
