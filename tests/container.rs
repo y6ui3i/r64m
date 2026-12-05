@@ -283,6 +283,7 @@ fn main() {
         ("ruby", include_str!("container/ruby.txt")),
         ("php", include_str!("container/php.txt")),
         ("rabbitmq", include_str!("container/rabbitmq.txt")),
+        ("debugger", include_str!("container/debugger.txt")),
     ];
     for (file, text) in files {
         // Only where the file's programs are.

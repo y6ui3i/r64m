@@ -120,13 +120,14 @@ fn thread(mut c: cpu::Cpu, mut mem: mem::Mem, mut system: sys::Sys) {
         jit::run::Jit::new(mode.check, mode.hot).unwrap_or_else(|e| fail(format_args!("no memory for a thread's generated code: {e}")))
     });
     sys::attend(&mut c);
+    sys::begun(&mut c, &mut mem, &mut system);
     loop {
         mem.sync();
         let stepping = sys::stepping();
         match one(&mut c, &mut mem, &mut blocks) {
             Ok(Went::Next) => {
                 if stepping {
-                    sys::stepped(&mut c, &mut mem, &mut system);
+                    sys::stepped(&mut c, &mut mem, &mut system, false);
                 }
             }
             Ok(Went::Signal) => sys::deliver(&mut c, &mut mem, &mut system),
@@ -151,8 +152,11 @@ fn thread(mut c: cpu::Cpu, mut mem: mem::Mem, mut system: sys::Sys) {
                     }
                     None => {}
                 }
+                // A child traced from its start stops first after the call that
+                // made it (R186).
+                sys::begun(&mut c, &mut mem, &mut system);
                 if stepping {
-                    sys::stepped(&mut c, &mut mem, &mut system);
+                    sys::stepped(&mut c, &mut mem, &mut system, true);
                 }
             }
             Err(stop) => stopped(stop, &mut c, &mut mem, &mut system),
@@ -306,8 +310,8 @@ fn main() {
     // (R159): not the options' to carry on.
     let limits = args.iter().take_while(|a| a.starts_with("--")).position(|a| a.starts_with("--limits=")).map(|i| args.remove(i)["--limits=".len()..].to_string());
     // Started by a traced `execve` (R140): not the options' to carry on.
-    let traced = args.iter().take_while(|a| a.starts_with("--")).position(|a| a == "--traced").map(|i| args.remove(i)).is_some();
-    own_options.retain(|o| o != "--traced");
+    let traced = args.iter().take_while(|a| a.starts_with("--")).position(|a| a == "--traced" || a.starts_with("--traced=")).map(|i| args.remove(i));
+    own_options.retain(|o| o != "--traced" && !o.starts_with("--traced="));
     // A copy of the descriptor the program was named by, which r64m is to close
     // before the program's first instruction (R177): not the options' to carry on.
     let close = args.iter().take_while(|a| a.starts_with("--")).position(|a| a.starts_with("--close=")).map(|i| args.remove(i));
@@ -565,8 +569,8 @@ fn main() {
     sys::attend(&mut c);
     // A program started by a traced `execve` stops for its tracer before its first
     // instruction (R140).
-    if traced {
-        sys::exec_stop(&mut c, &mut mem, &mut system);
+    if let Some(traced) = traced {
+        sys::exec_stop(&mut c, &mut mem, &mut system, traced.strip_prefix("--traced=").unwrap_or(""));
     }
     #[cfg(target_os = "linux")]
     sys::close_what_was_closed();
@@ -579,7 +583,7 @@ fn main() {
         match one(&mut c, &mut mem, &mut blocks) {
             Ok(Went::Next) => {
                 if stepping {
-                    sys::stepped(&mut c, &mut mem, &mut system);
+                    sys::stepped(&mut c, &mut mem, &mut system, false);
                 }
             }
             Ok(Went::Signal) => sys::deliver(&mut c, &mut mem, &mut system),
@@ -594,8 +598,11 @@ fn main() {
                     Some(sys::Exit::Thread(code)) => break code,
                     None => {}
                 }
+                // A child traced from its start stops first after the call that
+                // made it (R186).
+                sys::begun(&mut c, &mut mem, &mut system);
                 if stepping {
-                    sys::stepped(&mut c, &mut mem, &mut system);
+                    sys::stepped(&mut c, &mut mem, &mut system, true);
                 }
             }
             Err(stop) => {

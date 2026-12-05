@@ -101,6 +101,22 @@ pub(crate) extern "C" fn arrived(signal: libc::c_int, info: *mut libc::siginfo_t
     if (32..=64).contains(&signal) {
         unsafe { *(&mut (*(context as *mut libc::ucontext_t)).uc_sigmask as *mut libc::sigset_t as *mut u64) |= 1 << (signal - 1) };
     }
+    // A signal its tracer's r64m carried here (R186): the one it carries.
+    #[cfg(target_os = "linux")]
+    if !info.is_null() {
+        let carried = super::trace::forwarded(signal, unsafe { &*(info as *const [u8; 128]) });
+        if let Some((real, said)) = carried {
+            WAITING.with(|w| {
+                unsafe { (*w.info.get())[real] = said };
+                w.pending.fetch_or(1 << (real - 1), Ordering::AcqRel);
+                let kick = w.kick.get();
+                if !kick.is_null() {
+                    unsafe { kick.write_volatile(1) };
+                }
+            });
+            return;
+        }
+    }
     WAITING.with(|w| {
         if (1..=64).contains(&signal) {
             if !info.is_null() {
@@ -232,7 +248,8 @@ fn deliver_with(c: &mut Cpu, m: &mut Mem, s: &mut Sys, during: Option<u64>) -> b
             continue;
         }
         let action = s.proc().actions[signal];
-        if action[0] <= 1 {
+        // (A traced thread's tracer sees every signal, whatever its action, R186.)
+        if action[0] <= 1 && !super::trace::traced() {
             // SIGBUS and SIGSEGV sent, not faults (R176): the host's are r64m's
             // own, so their default, the end of the process, is r64m's to make.
             if action[0] == 0 && matches!(signal, 7 | 11) {
@@ -252,10 +269,15 @@ fn deliver_with(c: &mut Cpu, m: &mut Mem, s: &mut Sys, during: Option<u64>) -> b
         }
         if action[0] <= 1 {
             // Made one whose action is the default: the end of the process, for
-            // those whose default that is.
+            // those whose default that is; and for a traced thread a stop (R186),
+            // the host's kernel's.
             if action[0] == 0 && !matches!(signal, 17..=23 | 28) {
                 super::process_ends(m, s);
                 die_of(signal as i32);
+            }
+            #[cfg(target_os = "linux")]
+            if action[0] == 0 && matches!(signal, 19..=22) && super::trace::traced() {
+                super::trace::as_the_kernel(signal as i32);
             }
             continue;
         }
@@ -509,6 +531,11 @@ pub fn die_of(signal: i32) -> ! {
     unsafe {
         host_action(signal as u64, libc::SIG_DFL, 0, 0);
         host_mask(libc::SIG_UNBLOCK, 1 << (signal - 1));
+        // A traced thread's, marked so that its tracer lets it through (R186).
+        #[cfg(target_os = "linux")]
+        if super::trace::traced() {
+            super::trace::as_the_kernel(signal);
+        }
         libc::syscall(libc::SYS_tgkill, libc::getpid(), libc::syscall(libc::SYS_gettid), signal);
     }
     std::process::exit(128 + signal)

@@ -100,10 +100,11 @@ pub struct Proc {
     /// and the name. r64m's own, as the host's kernel may have none.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     names: std::collections::BTreeMap<u64, (u64, String)>,
-    /// The descriptors of /proc/self/mem the guest has open (R155): their places
+    /// The descriptors of /proc/self/mem the guest has open (R155), and of a
+    /// tracee's /proc/PID/mem (R186: the process's number, else 0): their places
     /// are the guest's addresses, the base added.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    mem_fds: BTreeSet<i32>,
+    mem_fds: std::collections::BTreeMap<i32, i32>,
     /// RLIMIT_DATA's and RLIMIT_AS's soft and hard limits (R159): r64m's to keep
     /// for the guest, as on the host they would hold r64m's own memory.
     pub(crate) limits: [(u64, u64); 2],
@@ -169,7 +170,7 @@ impl Sys {
     pub fn new(out: Output, brk: u64) -> Sys {
         // A gap under the interpreter, as much as a stack: nothing of the two meets.
         let mmap_top = INTERP_AT - (256 << 20);
-        let proc = Proc { brk, brk_start: brk, mmap_top, actions: [[0; 4]; 65], named: BTreeSet::new(), segments: Default::default(), robust: Default::default(), rings: Default::default(), seccomp_given: None, auxv: Vec::new(), names: Default::default(), mem_fds: BTreeSet::new(), limits: [host_limit(libc::RLIMIT_DATA as i32), host_limit(libc::RLIMIT_AS as i32)], tsc: 1 };
+        let proc = Proc { brk, brk_start: brk, mmap_top, actions: [[0; 4]; 65], named: BTreeSet::new(), segments: Default::default(), robust: Default::default(), rings: Default::default(), seccomp_given: None, auxv: Vec::new(), names: Default::default(), mem_fds: Default::default(), limits: [host_limit(libc::RLIMIT_DATA as i32), host_limit(libc::RLIMIT_AS as i32)], tsc: 1 };
         #[allow(unused_mut)]
         let mut s = Sys {
             out,
@@ -319,25 +320,40 @@ pub fn attend(c: &mut Cpu) {
 /// Is the thread to stop after each instruction, for its tracer (R140)?
 pub fn stepping() -> bool {
     #[cfg(target_os = "linux")]
-    return trace::stepping();
+    return trace::stepping() || trace::watching();
     #[cfg(not(target_os = "linux"))]
     false
 }
 
-/// The stop after a single step (R140).
-pub fn stepped(c: &mut Cpu, m: &mut Mem, s: &mut Sys) {
+/// A new thread's first stop, if it is traced from its start (R186).
+pub fn begun(c: &mut Cpu, m: &mut Mem, s: &mut Sys) {
     #[cfg(target_os = "linux")]
-    trace::step_stop(c, m, s);
+    trace::begun(c, m, s);
     #[cfg(not(target_os = "linux"))]
     let _ = (c, m, s);
 }
 
-/// The stop after a traced `execve` (R140).
-pub fn exec_stop(c: &mut Cpu, m: &mut Mem, s: &mut Sys) {
+/// The stop after a single step (R140), and what the debug registers watch,
+/// after an instruction or a call (R186).
+pub fn stepped(c: &mut Cpu, m: &mut Mem, s: &mut Sys, call: bool) {
     #[cfg(target_os = "linux")]
-    trace::exec_stop(c, m, s);
+    {
+        let hit = trace::watching() && trace::after_instruction(c, m, s, call);
+        if trace::stepping() && !hit {
+            trace::step_stop(c, m, s);
+        }
+    }
     #[cfg(not(target_os = "linux"))]
-    let _ = (c, m, s);
+    let _ = (c, m, s, call);
+}
+
+/// The stop after a traced `execve` (R140), with what the r64m before it said of
+/// its tracer (R186).
+pub fn exec_stop(c: &mut Cpu, m: &mut Mem, s: &mut Sys, carried: &str) {
+    #[cfg(target_os = "linux")]
+    trace::exec_stop(c, m, s, carried);
+    #[cfg(not(target_os = "linux"))]
+    let _ = (c, m, s, carried);
 }
 
 /// How many times a thread has given its filters to every thread (`TSYNC`).
@@ -684,9 +700,9 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys) -> Option<Exit> {
     let result: Result<u64, u64> = match number {
         // Of /proc/self/mem (R155): the guest's addresses.
         #[cfg(target_os = "linux")]
-        0 | 1 | 8 | 17 | 18 if !s.proc().mem_fds.is_empty() && s.proc().mem_fds.contains(&(a as i32)) => linux::proc_mem(m, s, number, a, b, d, e),
+        0 | 1 | 8 | 17 | 18 if !s.proc().mem_fds.is_empty() && s.proc().mem_fds.contains_key(&(a as i32)) => linux::proc_mem(m, s, number, a, b, d, e),
         #[cfg(target_os = "linux")]
-        3 if s.proc().mem_fds.remove(&(a as i32)) => linux::call(c, m, s, 3, [a, 0, 0, 0, 0, 0]).unwrap_or(Ok(0)),
+        3 if s.proc().mem_fds.remove(&(a as i32)).is_some() => linux::call(c, m, s, 3, [a, 0, 0, 0, 0, 0]).unwrap_or(Ok(0)),
         1 => write(m, s, a, b, d),
         9 => mmap(m, s, a, b, d, e, f, g),
         10 => mprotect(m, s, a, b, d),
@@ -721,8 +737,13 @@ pub fn call(c: &mut Cpu, m: &mut Mem, s: &mut Sys) -> Option<Exit> {
         206 => io_setup(m, s, a, b),
         #[cfg(target_os = "linux")]
         207 => io_destroy(m, s, a),
-        60 => return Some(Exit::Thread((a & 0xff) as i32)),
-        231 => return Some(Exit::Group((a & 0xff) as i32)),
+        60 | 231 => {
+            // The tracer's stop before the thread ends, if it asked (R186).
+            #[cfg(target_os = "linux")]
+            trace::ending(c, m, s, number, (a & 0xff) << 8);
+            let code = (a & 0xff) as i32;
+            return Some(if number == 60 { Exit::Thread(code) } else { Exit::Group(code) });
+        }
         158 => arch_prctl(c, m, a, b),
         218 => {
             s.clear_tid = a;

@@ -2,7 +2,7 @@
 //!
 //!   cargo xtask test [ARGUMENTS]       the unit tests, the primitives and the traces
 //!   cargo xtask guest                  the guest's own programs, built and run
-//!   cargo xtask images build [DIR]     the two images that are built here
+//!   cargo xtask images build [DIR]     the images that are built here
 //!   cargo xtask images load DIR        the same, taken from files `build DIR` left
 //!   cargo xtask container [--ways W] [--jobs N] [SUITE ...]
 //!                                      programs of x86-64 images, held to the real machine
@@ -60,10 +60,13 @@ enum Image {
 
 /// The files of cases (`tests/container/*.txt`) and the image each was taken in.
 /// A file is chosen by its name as a filter of the tests' names.
-const SUITES: [(&str, Image, &[&str]); 17] = [
+const SUITES: [(&str, Image, &[&str]); 18] = [
     ("gcc", Image::Built("gcc"), &["busybox::", "shell::", "gcc::", "threads::", "shared::", "calls::", "memory::"]),
     // The same programs of threads and fork with the GNU C library (R065).
     ("glibc", Image::Built("glibc"), &["threads::", "shared::", "calls::", "memory::"]),
+    // A real gdb and strace (R186), in an image of their own: Python's suite runs
+    // gdb's tests where there is a gdb.
+    ("debug", Image::Built("debug"), &["debugger::"]),
     ("python", Image::Hub("python@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90"), &["python::"]),
     ("redis", Image::Hub("redis@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3"), &["redis::"]),
     ("goal", Image::Built("goal"), &["goal::"]),

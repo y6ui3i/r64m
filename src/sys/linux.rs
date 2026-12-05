@@ -279,17 +279,41 @@ fn own_file(path: &[u8]) -> Option<Own> {
     }
 }
 
+/// Whether a path is the file `name` in `/proc` of a process (or one of its
+/// threads) this one traces for the guest (R186): the process's number.
+fn tracee_file(path: &[u8], name: &str) -> Option<i32> {
+    let rest = std::str::from_utf8(path.strip_prefix(b"/proc/")?).ok()?;
+    let parts: Vec<&str> = rest.split('/').collect();
+    let (who, last) = match parts.as_slice() {
+        [who, last] => (*who, *last),
+        [who, "task", tid, last] if tid.parse::<i32>().is_ok() => (*tid, *last),
+        _ => return None,
+    };
+    let pid = who.parse::<i32>().ok()?;
+    (last == name && super::trace::is_tracee(pid)).then_some(pid)
+}
+
 /// `open` and `openat`. The list of the process's own mappings (R097) and its
 /// auxiliary vector are the guest's, not r64m's: written into a file of memory, and
 /// that opened.
 fn open(m: &mut Mem, s: &Sys, dir: u64, path: u64, flags: u64, mode: u64) -> Result<u64, u64> {
-    const CLOEXEC: u64 = 0o2000000;
-    let Some(own) = own_file(&string(m, path, 4096)?) else {
-        return raw(libc::SYS_openat, [dir, p(m, path)?, open_flags(flags, true), mode, 0, 0]);
+    let name = string(m, path, 4096)?;
+    // A tracee's auxiliary vector (R186): its guest's, as a debugger finds where
+    // the program and the vDSO are by it.
+    if let Some(text) = tracee_file(&name, "auxv").and_then(super::trace::auxv_of) {
+        return as_file(c"auxv", &text, flags);
+    }
+    let Some(own) = own_file(&name) else {
+        let fd = raw(libc::SYS_openat, [dir, p(m, path)?, open_flags(flags, true), mode, 0, 0])?;
+        // A tracee's memory (R186), at its guest's addresses as this one's is.
+        if let Some(pid) = tracee_file(&name, "mem") {
+            s.proc().mem_fds.insert(fd as i32, pid);
+        }
+        return Ok(fd);
     };
     if own == Own::Mem {
         let fd = raw(libc::SYS_openat, [dir, p(m, path)?, open_flags(flags, true), mode, 0, 0])?;
-        s.proc().mem_fds.insert(fd as i32);
+        s.proc().mem_fds.insert(fd as i32, 0);
         return Ok(fd);
     }
     let text = match own {
@@ -346,6 +370,12 @@ fn open(m: &mut Mem, s: &Sys, dir: u64, path: u64, flags: u64, mode: u64) -> Res
         Own::CpuInfo => c"cpuinfo",
         Own::Arch | Own::Mem => c"arch",
     };
+    as_file(name, &text, flags)
+}
+
+/// A file of memory that holds `text`, opened at its start.
+fn as_file(name: &std::ffi::CStr, text: &[u8], flags: u64) -> Result<u64, u64> {
+    const CLOEXEC: u64 = 0o2000000;
     let fd = unsafe { libc::memfd_create(name.as_ptr(), if flags & CLOEXEC != 0 { libc::MFD_CLOEXEC } else { 0 }) };
     if fd < 0 {
         return Err(errno());
@@ -440,10 +470,16 @@ fn guest_limit(m: &mut Mem, s: &mut Sys, resource: u64, new: u64, old: u64) -> R
 /// the translations of it.
 pub(super) fn proc_mem(m: &mut Mem, s: &mut Sys, number: u64, fd: u64, b: u64, d: u64, e: u64) -> Result<u64, u64> {
     const EIO: u64 = 5;
-    let base = m.base() as u64;
+    let pid = s.proc().mem_fds.get(&(fd as i32)).copied().unwrap_or(0);
+    // Another process's (a tracee's, R186): its base, size and mappings.
+    let theirs = if pid != 0 { Some(super::trace::memory_of(pid).ok_or(EIO)?) } else { None };
+    let (base, size) = match &theirs {
+        Some(t) => (t.base, t.size),
+        None => (m.base() as u64, m.size()),
+    };
     if number == 8 {
         return match d {
-            0 if b < m.size() => raw(libc::SYS_lseek, [fd, base + b, 0, 0, 0, 0]).map(|at| at - base),
+            0 if b < size => raw(libc::SYS_lseek, [fd, base + b, 0, 0, 0, 0]).map(|at| at - base),
             1 => raw(libc::SYS_lseek, [fd, b, 1, 0, 0, 0]).map(|at| at.wrapping_sub(base)),
             _ => Err(EINVAL),
         };
@@ -452,18 +488,38 @@ pub(super) fn proc_mem(m: &mut Mem, s: &mut Sys, number: u64, fd: u64, b: u64, d
         17 | 18 => e,
         _ => raw(libc::SYS_lseek, [fd, 0, 1, 0, 0, 0])?.wrapping_sub(base),
     };
-    m.sync();
-    if d != 0 && (at.checked_add(d).is_none_or(|end| end > m.size()) || (at / super::PAGE..(at + d).div_ceil(super::PAGE)).any(|page| !m.mapped_in(page * super::PAGE, page * super::PAGE + 1))) {
-        return Err(EIO);
+    // How much from `at` is mapped, page by page: the kernel reads and writes up to
+    // the first page that is not, and says EIO if that is the first.
+    if theirs.is_none() {
+        m.sync();
     }
-    let host = buf(m, b, d)?;
+    let mapped = |page: u64| match &theirs {
+        Some(t) => t.mapped_in(page * super::PAGE, page * super::PAGE + 1),
+        None => m.mapped_in(page * super::PAGE, page * super::PAGE + 1),
+    };
+    let mut len = d;
+    if d != 0 {
+        if at.checked_add(d).is_none_or(|end| end > size) {
+            return Err(EIO);
+        }
+        match (at / super::PAGE..(at + d).div_ceil(super::PAGE)).find(|&page| !mapped(page)) {
+            Some(page) if page * super::PAGE <= at => return Err(EIO),
+            Some(page) if theirs.is_some() => len = page * super::PAGE - at,
+            Some(_) => return Err(EIO),
+            None => {}
+        }
+    }
+    let host = buf(m, b, len)?;
     let writes = matches!(number, 1 | 18);
-    let done = raw(if writes { libc::SYS_pwrite64 } else { libc::SYS_pread64 }, [fd, host, d, base + at, 0, 0])?;
+    let done = raw(if writes { libc::SYS_pwrite64 } else { libc::SYS_pread64 }, [fd, host, len, base + at, 0, 0])?;
     if matches!(number, 0 | 1) {
         raw(libc::SYS_lseek, [fd, done, 1, 0, 0, 0])?;
     }
     if writes {
-        s.change(at, at + done);
+        match &theirs {
+            Some(_) => super::trace::poked(pid, at, at + done),
+            None => s.change(at, at + done),
+        }
     }
     Ok(done)
 }
@@ -471,7 +527,14 @@ pub(super) fn proc_mem(m: &mut Mem, s: &mut Sys, number: u64, fd: u64, b: u64, d
 /// What a link in `/proc` that names the running program says: the guest's program,
 /// not r64m.
 fn readlink(m: &mut Mem, s: &Sys, dir: u64, path: u64, to: u64, len: u64) -> Result<u64, u64> {
-    if string(m, path, 4096)? == b"/proc/self/exe" {
+    let asked = string(m, path, 4096)?;
+    // A tracee's program (R186), not the r64m it runs in.
+    if let Some(name) = tracee_file(&asked, "exe").and_then(super::trace::program_of) {
+        let n = name.len().min(len as usize);
+        m.write_bytes(to, &name[..n]).map_err(|_| EFAULT)?;
+        return Ok(n as u64);
+    }
+    if asked == b"/proc/self/exe" {
         let name = s.program.as_bytes();
         let n = name.len().min(len as usize);
         m.write_bytes(to, &name[..n]).map_err(|_| EFAULT)?;
@@ -692,6 +755,9 @@ fn fork(c: &mut Cpu, m: &mut Mem, s: &mut Sys, flags: u64, stack: u64, parent_ti
     if flags & CLONE_VM != 0 {
         return sharing_child(c, m, s, flags, stack, parent_tid, child_tid, tls);
     }
+    // Traced from its start, if the tracer follows such children (R186).
+    let event = new_event(flags);
+    let follow = super::trace::follows(event);
     let mut wait = [-1i32; 2];
     if flags & CLONE_VFORK != 0 {
         // Closed by the kernel when a program is started; put high, out of the way
@@ -754,16 +820,23 @@ fn fork(c: &mut Cpu, m: &mut Mem, s: &mut Sys, flags: u64, stack: u64, parent_ti
             // A child has no robust list until it says one (the kernel gives it
             // none), and its parent's threads are not in it.
             s.proc().robust.clear();
-            // Nor is it traced, or a tracer of its parent's tracees (R140).
-            super::trace::forked();
+            // Nor is it traced, or a tracer of its parent's tracees (R140), unless
+            // its parent's tracer follows it (R186).
+            super::trace::forked(follow);
             if let Some(holes) = &holes {
                 m.after_fork(holes);
             }
+            // (Its first stop, if it is traced from its start, is after the call: the
+            // kernel's child has no stop at the call's exit.)
             Ok(0)
         }
         pid => {
             if flags & CLONE_PARENT_SETTID != 0 {
                 let _ = m.write_u32(parent_tid, pid as u32);
+            }
+            if follow.is_some() {
+                c.reg[crate::cpu::RAX] = pid as u64;
+                super::trace::made(c, m, s, event, pid, 56);
             }
             if wait[0] >= 0 {
                 unsafe { libc::close(wait[1]) };
@@ -777,24 +850,37 @@ fn fork(c: &mut Cpu, m: &mut Mem, s: &mut Sys, flags: u64, stack: u64, parent_ti
     }
 }
 
+/// The event of ptrace a child made with `flags` is (R186): of `vfork`, of `fork`
+/// (it ends with SIGCHLD to its parent), else of `clone`.
+fn new_event(flags: u64) -> u32 {
+    if flags & CLONE_VFORK != 0 {
+        super::trace::EVENT_VFORK
+    } else if flags & 0xff == libc::SIGCHLD as u64 {
+        super::trace::EVENT_FORK
+    } else {
+        super::trace::EVENT_CLONE
+    }
+}
+
 const CLONE_SETTLS: u64 = 0x8_0000;
 const CLONE_THREAD: u64 = 0x1_0000;
 const CLONE_FS: u64 = 0x200;
 const CLONE_FILES: u64 = 0x400;
 
 /// The host's `clone` (220) with `flags`, the child on the host's stack `stack`
-/// and told by `ctid` (CLONE_CHILD_CLEARTID) when it starts a program or ends; the
-/// child calls `entry(arg)`, which never returns. The parent gets the child's
-/// number (with CLONE_VFORK, once the child has started a program or ended).
+/// with the thread pointer `tls` (CLONE_SETTLS) and told by `ctid`
+/// (CLONE_CHILD_CLEARTID) when it starts a program or ends; the child calls
+/// `entry(arg)`, which never returns. The parent gets the child's number (with
+/// CLONE_VFORK, once the child has started a program or ended).
 #[cfg(target_arch = "aarch64")]
 #[unsafe(naked)]
-unsafe extern "C" fn host_clone(flags: u64, stack: u64, ctid: *mut u32, entry: extern "C" fn(*mut libc::c_void) -> !, arg: *mut libc::c_void) -> i64 {
+unsafe extern "C" fn host_clone(flags: u64, stack: u64, ctid: *mut u32, entry: extern "C" fn(*mut libc::c_void) -> !, arg: *mut libc::c_void, tls: u64) -> i64 {
     core::arch::naked_asm!(
         "mov x9, x3",
         "mov x10, x4",
         "mov x4, x2",
         "mov x2, xzr",
-        "mov x3, xzr",
+        "mov x3, x5",
         "mov x8, #220",
         "svc #0",
         "cbz x0, 2f",
@@ -815,23 +901,79 @@ struct ChildStart {
     its: Sys,
     body: fn(Cpu, Mem, Sys),
     set_tid: Option<u64>,
+    vfork: bool,
+    follow: Option<u64>,
 }
 
 /// The first thing a child of CLONE_VM runs, on its own stack of the host's, with
-/// the thread-local storage of the thread of r64m's that made it.
+/// the thread-local storage of the thread of r64m's that lends it.
 #[cfg(target_arch = "aarch64")]
 extern "C" fn child_starts(arg: *mut libc::c_void) -> ! {
     let start = unsafe { Box::from_raw(arg as *mut ChildStart) };
-    let ChildStart { c, mut view, its, body, set_tid } = *start;
-    // The host's signals as the guest's (the lending thread blocked them all).
+    let ChildStart { c, mut view, its, body, set_tid, vfork, follow } = *start;
+    // The host's signals as the guest's (the parent blocked them all for the clone).
     super::block_on_host(its.blocked);
     if let Some(at) = set_tid {
         let _ = view.write_u32(at, unsafe { libc::gettid() } as u32);
+    }
+    if vfork {
+        super::trace::in_vfork_child();
+    }
+    if let Some(options) = follow {
+        super::trace::begins_followed(options);
     }
     body(c, view, its);
     // (`body` ends the process itself: `Sys::alone`.)
     unsafe { libc::syscall(libc::SYS_exit_group, 0) };
     unreachable!("exit_group came back")
+}
+
+/// Where a thread that lends its thread-local storage to a child of CLONE_VM and
+/// the thread that makes the child meet (R161, R186).
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+struct Lending {
+    /// 1 once the lending thread uses its storage no more.
+    ready: std::sync::atomic::AtomicU32,
+    /// 1 until the child has started a program or ended (CLONE_CHILD_CLEARTID).
+    gone: std::sync::atomic::AtomicU32,
+    /// The lending thread's thread pointer.
+    tls: std::sync::atomic::AtomicU64,
+    /// Kept when the lending thread is done: the parent waits on `gone` too.
+    kept: bool,
+}
+
+/// The lending thread: says it is ready and waits until the child is gone, with
+/// nothing between that uses its thread-local storage (no call into the C library,
+/// whose `errno` is there).
+#[cfg(target_arch = "aarch64")]
+unsafe fn lend_until_gone(l: *const Lending) {
+    let ready = l as u64;
+    let gone = ready + 4;
+    unsafe {
+        core::arch::asm!(
+            "mov w9, #1",
+            "stlr w9, [{ready}]",
+            "mov x0, {ready}",
+            "mov x1, #1",
+            "mov x2, #1",
+            "mov x8, #98",
+            "svc #0",
+            "2: ldar w9, [{gone}]",
+            "cbz w9, 3f",
+            "mov x0, {gone}",
+            "mov x1, xzr",
+            "mov x2, #1",
+            "mov x3, xzr",
+            "mov x8, #98",
+            "svc #0",
+            "b 2b",
+            "3:",
+            ready = in(reg) ready,
+            gone = in(reg) gone,
+            out("x0") _, out("x1") _, out("x2") _, out("x3") _, out("x8") _, out("x9") _,
+        );
+    }
 }
 
 /// A child of CLONE_VM without CLONE_THREAD (R161): a process of the host's that
@@ -842,14 +984,17 @@ extern "C" fn child_starts(arg: *mut libc::c_void) -> ! {
 /// list shared as a thread's is and a copy of what r64m keeps of the process.
 ///
 /// The host's thread-local storage it runs with is lent by a thread made for
-/// that: the thread makes the `clone`, gives back the child's number, and waits,
-/// with every signal blocked, until the kernel clears the word it was given
-/// (CLONE_CHILD_CLEARTID: the child has started a program or ended). Nothing
-/// else uses that storage meanwhile. With CLONE_VFORK the kernel holds the thread
-/// in `clone` until then, and the guest's parent waits for the thread.
+/// that, which waits, with every signal blocked and nothing that touches its
+/// storage, until the kernel clears the word it was given (CLONE_CHILD_CLEARTID:
+/// the child has started a program or ended). The `clone` itself is made by the
+/// guest's thread that asked (R186), with the lent storage (CLONE_SETTLS), so
+/// that the child is that thread's as the kernel sees it: its tracer, if it asks
+/// to be traced, is that thread, as a debugger's `vfork` expects. With
+/// CLONE_VFORK the kernel holds that thread in `clone` until the child is gone.
 #[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments)]
 fn sharing_child(c: &mut Cpu, m: &mut Mem, s: &mut Sys, flags: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64) -> Result<u64, u64> {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     let Some(body) = s.thread else { return Err(ENOSYS) };
     let mut child = c.clone();
     child.reg[crate::cpu::RAX] = 0;
@@ -867,40 +1012,69 @@ fn sharing_child(c: &mut Cpu, m: &mut Mem, s: &mut Sys, flags: u64, stack: u64, 
     its.proc().robust.clear();
     let view = m.view();
     m.thread_has_x86_order(ask_x86_order());
-    let start = Box::new(ChildStart { c: child, view, its, body, set_tid: (flags & CLONE_CHILD_SETTID != 0).then_some(child_tid) });
-    let host_flags = CLONE_VM | CLONE_CHILD_CLEARTID | flags & (CLONE_VFORK | CLONE_FILES | CLONE_FS | 0xff);
-    let (tell, told) = std::sync::mpsc::channel::<Result<u64, u64>>();
-    std::thread::Builder::new()
-        .stack_size(64 << 10)
-        .spawn(move || {
-            super::signal::host_mask(libc::SIG_SETMASK, !0);
-            const SIZE: usize = 8 << 20;
-            let host_stack = unsafe { libc::mmap(std::ptr::null_mut(), SIZE, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0) };
-            if host_stack == libc::MAP_FAILED {
-                let _ = tell.send(Err(EAGAIN));
-                return;
-            }
-            let gone = Box::new(std::sync::atomic::AtomicU32::new(1));
-            let arg = Box::into_raw(start) as *mut libc::c_void;
-            let pid = unsafe { host_clone(host_flags, host_stack as u64 + SIZE as u64, gone.as_ptr(), child_starts, arg) };
-            if pid < 0 {
-                drop(unsafe { Box::from_raw(arg as *mut ChildStart) });
-                unsafe { libc::munmap(host_stack, SIZE) };
-                let _ = tell.send(Err(pid.unsigned_abs()));
-                return;
-            }
-            let _ = tell.send(Ok(pid as u64));
-            while gone.load(std::sync::atomic::Ordering::Acquire) != 0 {
-                unsafe { libc::syscall(libc::SYS_futex, gone.as_ptr(), libc::FUTEX_WAIT, 1, 0usize) };
-            }
-            unsafe { libc::munmap(host_stack, SIZE) };
-        })
-        .map_err(|_| EAGAIN)?;
-    let pid = told.recv().map_err(|_| EAGAIN)??;
+    const SIZE: usize = 8 << 20;
+    let host_stack = unsafe { libc::mmap(std::ptr::null_mut(), SIZE, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0) };
+    if host_stack == libc::MAP_FAILED {
+        return Err(EAGAIN);
+    }
+    // Traced from its start, if the tracer follows such children (R186). The
+    // event of a `vfork` is told before the parent waits: the host's `clone` is
+    // then not told to wait, and the parent waits on the word as the lending
+    // thread does.
+    let event = new_event(flags);
+    let follow = super::trace::follows(event);
+    let waits = follow.is_some() && flags & CLONE_VFORK != 0;
+    let lending: &'static Lending = Box::leak(Box::new(Lending { ready: AtomicU32::new(0), gone: AtomicU32::new(1), tls: AtomicU64::new(0), kept: waits }));
+    let stack_at = host_stack as usize;
+    let lender = std::thread::Builder::new().stack_size(64 << 10).spawn(move || {
+        super::signal::host_mask(libc::SIG_SETMASK, !0);
+        let tp: u64;
+        unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp) };
+        lending.tls.store(tp, Ordering::Release);
+        unsafe { lend_until_gone(lending) };
+        unsafe { libc::munmap(stack_at as *mut libc::c_void, SIZE) };
+        if !lending.kept {
+            drop(unsafe { Box::from_raw(lending as *const Lending as *mut Lending) });
+        }
+    });
+    if lender.is_err() {
+        unsafe { libc::munmap(host_stack, SIZE) };
+        drop(unsafe { Box::from_raw(lending as *const Lending as *mut Lending) });
+        return Err(EAGAIN);
+    }
+    while lending.ready.load(Ordering::Acquire) == 0 {
+        unsafe { libc::syscall(libc::SYS_futex, lending.ready.as_ptr(), libc::FUTEX_WAIT, 0, 0usize) };
+    }
+    let start = Box::new(ChildStart { c: child, view, its, body, set_tid: (flags & CLONE_CHILD_SETTID != 0).then_some(child_tid), vfork: flags & CLONE_VFORK != 0, follow });
+    let host_flags = CLONE_VM | CLONE_SETTLS | CLONE_CHILD_CLEARTID | flags & (CLONE_VFORK | CLONE_FILES | CLONE_FS | 0xff) & if waits { !CLONE_VFORK } else { !0 };
+    let arg = Box::into_raw(start) as *mut libc::c_void;
+    // The child starts with every signal blocked: it runs on storage that is not
+    // this thread's until it has said the guest's.
+    let mut was = 0u64;
+    let all = !0u64;
+    unsafe { libc::syscall(libc::SYS_rt_sigprocmask, libc::SIG_SETMASK, &all as *const u64, &mut was as *mut u64, 8usize) };
+    let pid = unsafe { host_clone(host_flags, host_stack as u64 + SIZE as u64, lending.gone.as_ptr(), child_starts, arg, lending.tls.load(Ordering::Acquire)) };
+    unsafe { libc::syscall(libc::SYS_rt_sigprocmask, libc::SIG_SETMASK, &was as *const u64, 0usize, 8usize) };
+    if pid < 0 {
+        drop(unsafe { Box::from_raw(arg as *mut ChildStart) });
+        lending.gone.store(0, Ordering::Release);
+        unsafe { libc::syscall(libc::SYS_futex, lending.gone.as_ptr(), libc::FUTEX_WAKE, 1, 0usize) };
+        return Err(pid.unsigned_abs());
+    }
     if flags & CLONE_PARENT_SETTID != 0 {
         let _ = m.write_u32(parent_tid, pid as u32);
     }
-    Ok(pid)
+    if follow.is_some() {
+        c.reg[crate::cpu::RAX] = pid as u64;
+        super::trace::made(c, m, s, event, pid as i32, 56);
+    }
+    if waits {
+        while lending.gone.load(Ordering::Acquire) != 0 {
+            unsafe { libc::syscall(libc::SYS_futex, lending.gone.as_ptr(), libc::FUTEX_WAIT, 1, 0usize) };
+        }
+        super::trace::vfork_done(c, m, s, pid as i32);
+    }
+    Ok(pid as u64)
 }
 const EAGAIN: u64 = 11;
 
@@ -929,6 +1103,8 @@ fn thread(c: &mut Cpu, m: &mut Mem, s: &mut Sys, flags: u64, stack: u64, parent_
     let (tell, told) = std::sync::mpsc::channel();
     let set_tid = flags & CLONE_CHILD_SETTID != 0;
     let set_parent_tid = flags & CLONE_PARENT_SETTID != 0;
+    // Traced from its start, if the tracer follows new threads (R186).
+    let follow = super::trace::follows(super::trace::EVENT_CLONE);
     super::THREADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     std::thread::Builder::new()
         .spawn(move || {
@@ -946,10 +1122,17 @@ fn thread(c: &mut Cpu, m: &mut Mem, s: &mut Sys, flags: u64, stack: u64, parent_
                 let _ = view.write_u32(parent_tid, tid as u32);
             }
             let _ = tell.send(tid);
+            if let Some(options) = follow {
+                super::trace::begins_followed(options);
+            }
             body(child, view, its);
         })
         .map_err(|_| EAGAIN)?;
     let tid = told.recv().map_err(|_| EAGAIN)?;
+    if follow.is_some() {
+        c.reg[crate::cpu::RAX] = tid as u64;
+        super::trace::made(c, m, s, super::trace::EVENT_CLONE, tid, 56);
+    }
     Ok(tid as u64)
 }
 
@@ -1500,8 +1683,10 @@ fn execve_of(m: &Mem, s: &Sys, name: Vec<u8>, argv: u64, envp: u64) -> Result<u6
     }
     // A traced program stops after its `execve` (R140): the r64m it is started in
     // is told so.
+    // With the tracer's options and whether it stops at calls (R186), which the
+    // r64m started forgets otherwise.
     if super::trace::traced() {
-        args.push(c"--traced".to_owned());
+        args.push(CString::new(format!("--traced={}", super::trace::carried())).map_err(|_| EINVAL)?);
     }
     // RLIMIT_DATA and RLIMIT_AS, which are r64m's to keep (R159), likewise.
     args.push(CString::new(format!("--limits={}", s.limits_text())).map_err(|_| EINVAL)?);

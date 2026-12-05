@@ -1,0 +1,65 @@
+#! needs /usr/bin/gdb
+# A real debugger and a real strace (R186), Debian 12's gdb 13.1 and strace 6.1
+# (tools/images/debug), held to what they printed on the real machine (hal,
+# 2026-12-05, three times each, the same). Addresses, process numbers and the
+# numbers of threads are put out of the way: the real machine's are its own.
+# gdb: a breakpoint, the stack, `finish` and `next`, a watchpoint by the debug
+# registers, a breakpoint met in a second thread and the watchpoint met there.
+$$ cd /tmp && printf '%s\n' '#include <pthread.h>' 'int counter;' 'static int square(int x) { int y = x * x; return y; }' 'static void *worker(void *arg) {' '    int n = *(int *)arg;' '    counter += n;' '    return 0;' '}' 'int main(void) {' '    int total = 0;' '    for (int i = 1; i <= 3; i++)' '        total += square(i);' '    counter = total;' '    pthread_t t;' '    int n = 5;' '    pthread_create(&t, 0, worker, &n);' '    pthread_join(t, 0);' '    return counter - 19;' '}' > r64m-dbg.c && gcc -g -O0 -pthread r64m-dbg.c -o r64m-dbg && gdb -q -batch -ex 'set pagination off' -ex 'break square' -ex 'run' -ex 'bt' -ex 'info args' -ex 'finish' -ex 'next' -ex 'print total' -ex 'delete 1' -ex 'watch counter' -ex 'continue' -ex 'break worker' -ex 'continue' -ex 'thread' -ex 'next' -ex 'continue' -ex 'continue' ./r64m-dbg 2>/dev/null | sed -E 's/0x[0-9a-f]+/0xX/g; s/(LWP|process) [0-9]+/\1 N/g'; rm -f r64m-dbg.c r64m-dbg
+Breakpoint 1 at 0xX: file r64m-dbg.c, line 3.
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/lib/x86_64-linux-gnu/libthread_db.so.1".
+
+Breakpoint 1, square (x=1) at r64m-dbg.c:3
+3	static int square(int x) { int y = x * x; return y; }
+#0  square (x=1) at r64m-dbg.c:3
+#1  0xX in main () at r64m-dbg.c:12
+x = 1
+0xX in main () at r64m-dbg.c:12
+12	        total += square(i);
+Value returned is $1 = 1
+11	    for (int i = 1; i <= 3; i++)
+$2 = 1
+Hardware watchpoint 2: counter
+
+Hardware watchpoint 2: counter
+
+Old value = 0
+New value = 14
+main () at r64m-dbg.c:15
+15	    int n = 5;
+Breakpoint 3 at 0xX: file r64m-dbg.c, line 5.
+[New Thread 0xX (LWP N)]
+[Switching to Thread 0xX (LWP N)]
+
+Thread 2 "r64m-dbg" hit Breakpoint 3, worker (arg=0xX) at r64m-dbg.c:5
+5	    int n = *(int *)arg;
+[Current thread is 2 (Thread 0xX (LWP N))]
+6	    counter += n;
+
+Thread 2 "r64m-dbg" hit Hardware watchpoint 2: counter
+
+Old value = 14
+New value = 19
+worker (arg=0xX) at r64m-dbg.c:7
+7	    return 0;
+[Thread 0xX (LWP N) exited]
+[Inferior 1 (process N) exited normally]
+? 0
+# strace following a thread and a child made by fork, with the calls' exits, the
+# call cut short by another process's, and a signal.
+$$ cd /tmp && printf '%s\n' '#include <pthread.h>' '#include <sys/wait.h>' '#include <unistd.h>' 'static void *worker(void *a) { write(1, "a thread\n", 9); return 0; }' 'int main(void) {' '    pthread_t t;' '    pthread_create(&t, 0, worker, 0);' '    pthread_join(t, 0);' '    pid_t child = fork();' '    if (child == 0) { usleep(100000); write(1, "a child\n", 8); _exit(3); }' '    int status;' '    waitpid(child, &status, 0);' '    write(1, "the parent\n", 11);' '    return WEXITSTATUS(status);' '}' > r64m-st.c && gcc -O1 -pthread r64m-st.c -o r64m-st && strace -f -qq -o r64m-st.txt -e trace=write,exit,exit_group,wait4 ./r64m-st; echo "ended with $?"; sed -E 's/^[0-9]+ +//; s/0x[0-9a-f]+/0xX/g; s/^wait4\([0-9]+/wait4(N/; s/= [0-9]+$/= N/; s/(si_pid|si_utime|si_stime)=[0-9]+/\1=N/g' r64m-st.txt; rm -f r64m-st.c r64m-st r64m-st.txt
+a thread
+a child
+the parent
+ended with 3
+write(1, "a thread\n", 9)         = N
+exit(0)                           = ?
+wait4(N,  <unfinished ...>
+write(1, "a child\n", 8)          = N
+exit_group(3)                     = ?
+<... wait4 resumed>[{WIFEXITED(s) && WEXITSTATUS(s) == 3}], 0, NULL) = N
+--- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=N, si_uid=0, si_status=3, si_utime=N, si_stime=N} ---
+write(1, "the parent\n", 11)      = N
+exit_group(3)                     = ?
+? 0
