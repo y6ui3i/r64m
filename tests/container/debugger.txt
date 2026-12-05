@@ -84,3 +84,16 @@ $2 = 7
 [Inferior 1 (process N) detached]
 ended with 143
 ? 0
+
+# strace -p of a process asleep (R190): SEIZE and INTERRUPT with no wait between,
+# the sleep started again by restart_syscall and the calls after it shown. (strace
+# says what restart_syscall resumes by its own guess: on the real machine too.)
+$$ sleep 5 & p=$!; sleep 1; strace -p $p 2>&1 | sed -E 's/Process [0-9]+/Process N/'; wait $p; echo "ended with $?"
+strace: Process N attached
+restart_syscall(<... resuming interrupted read ...>) = 0
+close(1)                                = 0
+close(2)                                = 0
+exit_group(0)                           = ?
++++ exited with 0 +++
+ended with 0
+? 0
