@@ -706,10 +706,8 @@ struct Tracee {
     message: u64,
     stopped: bool,
     kind: u32,
-    /// Taken by SEIZE while it was stopped by a signal (R187): the host's
-    /// PTRACE_EVENT_STOP, shown as it is, before its r64m has said where its block
-    /// is; how the tracer let it go on then, for when it has.
-    held: bool,
+    /// How the tracer let it go on while it was held (`held`): for when its r64m
+    /// says where its block is.
     pending: Option<(u32, u32)>,
 }
 
@@ -776,8 +774,7 @@ pub fn classify(tid: i32, status: i32) -> Option<i32> {
         // But a SEIZE of one stopped by a signal stops it so at once, as the
         // kernel's does (strace's start: its child stops itself to be taken).
         if status >> 16 == EVENT_STOP as i32 {
-            if let Some(t) = tracees().get_mut(&tid).filter(|t| t.block == 0 && t.options & SEIZED != 0) {
-                t.held = true;
+            if is_held(tid) {
                 return Some(status);
             }
         }
@@ -860,6 +857,11 @@ pub fn classify(tid: i32, status: i32) -> Option<i32> {
     // blocked, and stops for it once more when it is delivered. R187: on the CI,
     // by the JIT, it was carried again, the guest shown a SIGBUS.)
     let passes = word(4) == MAGIC && (code == PASS || code == ASKS || code == FORWARD);
+    // One held (R188): shown as it is, as the host's kernel stopped it, before its
+    // r64m can be told of it (a SIGCONT to one seized while stopped).
+    if !passes && !fault && !to_itself && is_held(tid) {
+        return Some(status);
+    }
     let block = tracees().get(&tid).map_or(0, |t| t.block);
     if !to_itself && !fault && !passes && block != 0 && write_field(tid, block, offset_of!(Block, forwarded), &si).is_ok() {
         let mut carrier = [0u8; 128];
@@ -876,6 +878,12 @@ pub fn classify(tid: i32, status: i32) -> Option<i32> {
     // guest (and stops there): let it go on with it.
     let _ = host_ptrace(libc::PTRACE_CONT as libc::c_long, tid, 0, if to_itself { 0 } else { sig as u64 });
     None
+}
+
+/// Is it held: taken by SEIZE, and its r64m has not yet said where its block is
+/// (R187)? The host's kernel's ptrace is the guest's then.
+fn is_held(tid: i32) -> bool {
+    tracees().get(&tid).is_some_and(|t| t.block == 0 && t.options & SEIZED != 0)
 }
 
 /// A tracee is gone.
@@ -992,12 +1000,21 @@ pub fn request(m: &mut Mem, s: &mut Sys, c: &mut Cpu, req: u64, pid: u64, addr: 
     if req == 0x4207 {
         return ask(tid, ASKED_INTERRUPT).map(|()| 0);
     }
-    // Held (R187): let go on, the way it is to go kept for when its block is known.
-    if t.held {
-        // LISTEN: the host's, the thread staying stopped for the signal until a
-        // SIGCONT, which the host's kernel stops it for again (strace waits so).
-        if req == 0x4208 {
-            return host_ptrace(0x4208, tid, 0, 0);
+    // Held (R187, R188): the host's requests, the way it is to go on kept for
+    // when its block is known.
+    if is_held(tid) {
+        match req {
+            // LISTEN: the thread stays stopped for the signal until a SIGCONT,
+            // which the host's kernel stops it for again (strace waits so).
+            0x4208 => return host_ptrace(0x4208, tid, 0, 0),
+            // GETSIGINFO: the host's says what the guest's would.
+            0x4202 => {
+                let mut si = [0u8; 128];
+                host_ptrace(libc::PTRACE_GETSIGINFO as libc::c_long, tid, 0, si.as_mut_ptr() as u64)?;
+                m.write_bytes(data, &si).map_err(|_| EFAULT)?;
+                return Ok(0);
+            }
+            _ => {}
         }
         let mode = match req {
             7 => CONT,
@@ -1008,11 +1025,12 @@ pub fn request(m: &mut Mem, s: &mut Sys, c: &mut Cpu, req: u64, pid: u64, addr: 
         if data > 64 {
             return Err(EIO);
         }
+        // The signal, one its r64m was stopped for by the host, goes on to it.
+        host_ptrace(libc::PTRACE_CONT as libc::c_long, tid, 0, data)?;
         if let Some(t) = tracees().get_mut(&tid) {
-            t.held = false;
-            t.pending = Some((mode, data as u32));
+            t.pending = Some((mode, 0));
         }
-        return host_ptrace(libc::PTRACE_CONT as libc::c_long, tid, 0, 0);
+        return Ok(0);
     }
     let block = t.block;
     let base = read_u64(tid, block, offset_of!(Block, base))?;
