@@ -854,8 +854,9 @@ pub fn classify(tid: i32, status: i32) -> Option<i32> {
     // the default one, and on SIGSTOP, with no r64m between.)
     let fault = matches!(sig, 4 | 5 | 7 | 8 | 11) && code > 0;
     // (A carrier itself, seen again: the host put it back while the thread had it
-    // blocked, and stops for it once more when it is delivered. R187: on the CI,
-    // by the JIT, it was carried again, the guest shown a SIGBUS.)
+    // blocked, and stops for it once more when it is delivered. R187: on the CI
+    // it was carried again, the guest shown a SIGBUS; what had SIGBUS blocked
+    // there is not known.)
     let passes = word(4) == MAGIC && (code == PASS || code == ASKS || code == FORWARD);
     // One held (R188): shown as it is, as the host's kernel stopped it, before its
     // r64m can be told of it (a SIGCONT to one seized while stopped).
