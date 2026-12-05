@@ -844,3 +844,60 @@ ended with 0
 4
 ended with 0
 ? 0
+# What a debugger and strace ask of the kernel (R186), with hal's answers (in both
+# images, the same): see tests/c/debugging.c.
+$c debugging
+a child of vfork asked to be traced and started a program: stopped by 5
+and went on: ended with 0
+stopped where it reads: stopped by 19
+the child read 3 bytes (no error)
+and went on: ended with 0
+clone: stopped by 5, event 3, a new thread named
+the new thread first: stopped by 19
+the thread's exit event: stopped by 5, event 6, the status to be 0
+the thread: ended with 0
+the process's exit event: stopped by 5, event 6, the status to be 0x700
+the process: ended with 7
+fork: stopped by 5, event 1
+the new process first: stopped by 19
+and then: ended with 4
+the parent: stopped by 17
+and then: ended with 4
+the debug registers written: 0 0
+a write watched: stopped by 5, code 4, DR6 0x1, the value 5
+and again: stopped by 5, the value 6
+the debug register DR7 read back 0
+DR4 written: -1 (errno 5)
+and went on: ended with 0
+its memory: read 4 bytes (41), wrote 4, where nothing is -1 (errno 5)
+its auxiliary vector says the entry is ours: 1
+its program is ours: 1
+the child has 42
+and went on: ended with 0
+a call's stop: 59, A -ENOSYS
+then: stopped by 5, event 4, orig_rax 59
+a call's stop: 59, A 0
+killed: killed by 9
+SIGTERM, its action the default: stopped by 15, from us 1
+let through: killed by 15
+? 0
+# A tracer that takes a process that did not ask (R187), with hal's answers (in
+# both images, the same): see tests/c/attaching.c.
+$c attaching
+ATTACH: 0
+it stops: stopped by 19
+ATTACH again: -1 (errno 1)
+what it counted: 1000; its registers: 0, in the call 0
+DETACH: 0
+read after: -1 (errno 3)
+the child read 3 bytes
+it went on: ended with 3
+SEIZE: 0
+not stopped: 1
+INTERRUPT: 0
+it stops: stopped by 5, event 128
+then: stopped by 133, the call 0, A -ENOSYS
+the child read 2 bytes
+it went on: ended with 2
+refused: itself -1 (errno 1), no such -1 (errno 3), options of no meaning -1 (errno 5)
+? 0

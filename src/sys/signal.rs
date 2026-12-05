@@ -101,6 +101,32 @@ pub(crate) extern "C" fn arrived(signal: libc::c_int, info: *mut libc::siginfo_t
     if (32..=64).contains(&signal) {
         unsafe { *(&mut (*(context as *mut libc::ucontext_t)).uc_sigmask as *mut libc::sigset_t as *mut u64) |= 1 << (signal - 1) };
     }
+    // A signal its tracer's r64m carried here (R186): the one it carries.
+    #[cfg(target_os = "linux")]
+    if !info.is_null() {
+        // Or a tracer's asking (R187): done between two instructions.
+        if super::trace::asking(signal, unsafe { &*(info as *const [u8; 128]) }) {
+            WAITING.with(|w| {
+                let kick = w.kick.get();
+                if !kick.is_null() {
+                    unsafe { kick.write_volatile(1) };
+                }
+            });
+            return;
+        }
+        let carried = super::trace::forwarded(signal, unsafe { &*(info as *const [u8; 128]) });
+        if let Some((real, said)) = carried {
+            WAITING.with(|w| {
+                unsafe { (*w.info.get())[real] = said };
+                w.pending.fetch_or(1 << (real - 1), Ordering::AcqRel);
+                let kick = w.kick.get();
+                if !kick.is_null() {
+                    unsafe { kick.write_volatile(1) };
+                }
+            });
+            return;
+        }
+    }
     WAITING.with(|w| {
         if (1..=64).contains(&signal) {
             if !info.is_null() {
@@ -180,12 +206,26 @@ pub fn take_noted(set: u64) -> Option<(u64, [u8; 128])> {
     })
 }
 
-/// Is a signal waiting whose handler asked for calls it cuts short to be started
-/// again?
+/// Is a call a signal cut short to be started again? If a handler is to be
+/// entered, as it asked (SA_RESTART); if none is, as the kernel starts it again
+/// for a signal that stops the thread or is ignored (R186: a traced thread's
+/// signals arrive by r64m's handler, whatever the guest's action, and a read
+/// cut short by a debugger's SIGSTOP came back EINTR).
 pub fn restarts(s: &Sys) -> bool {
     let pending = WAITING.with(|w| w.pending.load(Ordering::Acquire));
     let actions = s.proc().actions;
-    (1..=64).any(|signal| pending >> (signal - 1) & 1 != 0 && actions[signal][0] > 1 && actions[signal][1] & SA_RESTART != 0)
+    let handled: Vec<usize> = (1..=64).filter(|&signal| pending >> (signal - 1) & 1 != 0 && actions[signal][0] > 1).collect();
+    if handled.is_empty() {
+        return super::trace::traced() || super::trace::is_asked();
+    }
+    handled.iter().any(|&signal| actions[signal][1] & SA_RESTART != 0)
+}
+
+/// The same for a call that is started again only if no handler is to be entered.
+pub fn restarts_unhandled(s: &Sys) -> bool {
+    let pending = WAITING.with(|w| w.pending.load(Ordering::Acquire));
+    let actions = s.proc().actions;
+    (1..=64).all(|signal| pending >> (signal - 1) & 1 == 0 || actions[signal][0] <= 1) && (super::trace::traced() || super::trace::is_asked())
 }
 
 /// The signals noted for this thread and not yet delivered.
@@ -219,6 +259,8 @@ pub fn deliver_after_wait(c: &mut Cpu, m: &mut Mem, s: &mut Sys, during: u64) ->
 
 fn deliver_with(c: &mut Cpu, m: &mut Mem, s: &mut Sys, during: Option<u64>) -> bool {
     unsafe { (&mut c.kick as *mut u32).write_volatile(0) };
+    // What a tracer asked of the thread first (R187).
+    super::trace::asked(c, m, s);
     let waiting = WAITING.with(|w| w.pending.swap(0, Ordering::AcqRel));
     // The set to put back after the first handler; then each saves what it finds.
     let mut before = during.map(|set| std::mem::replace(&mut s.blocked, set));
@@ -232,7 +274,8 @@ fn deliver_with(c: &mut Cpu, m: &mut Mem, s: &mut Sys, during: Option<u64>) -> b
             continue;
         }
         let action = s.proc().actions[signal];
-        if action[0] <= 1 {
+        // (A traced thread's tracer sees every signal, whatever its action, R186.)
+        if action[0] <= 1 && !super::trace::traced() {
             // SIGBUS and SIGSEGV sent, not faults (R176): the host's are r64m's
             // own, so their default, the end of the process, is r64m's to make.
             if action[0] == 0 && matches!(signal, 7 | 11) {
@@ -252,14 +295,21 @@ fn deliver_with(c: &mut Cpu, m: &mut Mem, s: &mut Sys, during: Option<u64>) -> b
         }
         if action[0] <= 1 {
             // Made one whose action is the default: the end of the process, for
-            // those whose default that is.
+            // those whose default that is; and for a traced thread a stop (R186),
+            // the host's kernel's.
             if action[0] == 0 && !matches!(signal, 17..=23 | 28) {
                 super::process_ends(m, s);
                 die_of(signal as i32);
             }
+            #[cfg(target_os = "linux")]
+            if action[0] == 0 && matches!(signal, 19..=22) && super::trace::traced() {
+                super::trace::as_the_kernel(signal as i32);
+            }
             continue;
         }
         let saved = before.take().unwrap_or(s.blocked);
+        // A handler is entered: the thread is no longer in the call it cut short.
+        super::trace::gone_on();
         if !enter(c, m, s, signal as u64, &info, action, [0; 3], saved) {
             return false;
         }
@@ -509,6 +559,11 @@ pub fn die_of(signal: i32) -> ! {
     unsafe {
         host_action(signal as u64, libc::SIG_DFL, 0, 0);
         host_mask(libc::SIG_UNBLOCK, 1 << (signal - 1));
+        // A traced thread's, marked so that its tracer lets it through (R186).
+        #[cfg(target_os = "linux")]
+        if super::trace::traced() {
+            super::trace::as_the_kernel(signal);
+        }
         libc::syscall(libc::SYS_tgkill, libc::getpid(), libc::syscall(libc::SYS_gettid), signal);
     }
     std::process::exit(128 + signal)

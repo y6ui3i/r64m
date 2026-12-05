@@ -209,3 +209,5 @@ number passes the file's last, a new file is begun.
 - R183: a cache in memory shared through the process tree (2026-12-04)
 - R184: the shared cache's descriptor, not the guest's (2026-12-04)
 - R185: r64m beside Rosetta, on the Mac (2026-12-04)
+- R186: a real gdb and strace, held to hal (2026-12-05)
+- R187: a tracer that takes a process that did not ask (2026-12-05)

@@ -54,7 +54,7 @@ jobs:
       - id: said
         run: cargo xtask changed
 
-  # The three images that are built, not pulled: built on x86-64, where their own
+  # The four images that are built, not pulled: built on x86-64, where their own
   # programs run, and kept until a Dockerfile changes.
   images:
     needs: changed
