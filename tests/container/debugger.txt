@@ -5,7 +5,12 @@
 # numbers of threads are put out of the way: the real machine's are its own.
 # gdb: a breakpoint, the stack, `finish` and `next`, a watchpoint by the debug
 # registers, a breakpoint met in a second thread and the watchpoint met there.
-$$ cd /tmp && printf '%s\n' '#include <pthread.h>' 'int counter;' 'static int square(int x) { int y = x * x; return y; }' 'static void *worker(void *arg) {' '    int n = *(int *)arg;' '    counter += n;' '    return 0;' '}' 'int main(void) {' '    int total = 0;' '    for (int i = 1; i <= 3; i++)' '        total += square(i);' '    counter = total;' '    pthread_t t;' '    int n = 5;' '    pthread_create(&t, 0, worker, &n);' '    pthread_join(t, 0);' '    return counter - 19;' '}' > r64m-dbg.c && gcc -g -O0 -pthread r64m-dbg.c -o r64m-dbg && gdb -q -batch -ex 'set pagination off' -ex 'break square' -ex 'run' -ex 'bt' -ex 'info args' -ex 'finish' -ex 'next' -ex 'print total' -ex 'delete 1' -ex 'watch counter' -ex 'continue' -ex 'break worker' -ex 'continue' -ex 'thread' -ex 'next' -ex 'continue' -ex 'continue' ./r64m-dbg 2>/dev/null | sed -E 's/0x[0-9a-f]+/0xX/g; s/(LWP|process) [0-9]+/\1 N/g'; rm -f r64m-dbg.c r64m-dbg
+# The first thread waits a little after joining the second: a thread's end is
+# told after the word it clears wakes the thread joining it, and a process that
+# ends meanwhile is told of first, which gdb says otherwise (R187: on the CI,
+# under load; the kernel's too, where that is wide enough). Its line is the
+# same, and what the real machine printed.
+$$ cd /tmp && printf '%s\n' '#include <pthread.h>' 'int counter;' 'static int square(int x) { int y = x * x; return y; }' 'static void *worker(void *arg) {' '    int n = *(int *)arg;' '    counter += n;' '    return 0;' '}' 'int main(void) {' '    int total = 0;' '    for (int i = 1; i <= 3; i++)' '        total += square(i);' '    counter = total;' '    pthread_t t;' '    int n = 5;' '    pthread_create(&t, 0, worker, &n);' '    pthread_join(t, 0); for (volatile int k = 0; k < 200000; k++);' '    return counter - 19;' '}' > r64m-dbg.c && gcc -g -O0 -pthread r64m-dbg.c -o r64m-dbg && gdb -q -batch -ex 'set pagination off' -ex 'break square' -ex 'run' -ex 'bt' -ex 'info args' -ex 'finish' -ex 'next' -ex 'print total' -ex 'delete 1' -ex 'watch counter' -ex 'continue' -ex 'break worker' -ex 'continue' -ex 'thread' -ex 'next' -ex 'continue' -ex 'continue' ./r64m-dbg 2>/dev/null | sed -E 's/0x[0-9a-f]+/0xX/g; s/(LWP|process) [0-9]+/\1 N/g'; rm -f r64m-dbg.c r64m-dbg
 Breakpoint 1 at 0xX: file r64m-dbg.c, line 3.
 [Thread debugging using libthread_db enabled]
 Using host libthread_db library "/lib/x86_64-linux-gnu/libthread_db.so.1".

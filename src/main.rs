@@ -146,8 +146,8 @@ fn thread(mut c: cpu::Cpu, mut mem: mem::Mem, mut system: sys::Sys) {
                         std::process::exit(code)
                     }
                     // Its code is nobody's: a process ends with its first thread's.
-                    Some(sys::Exit::Thread(_)) => {
-                        sys::thread_ends(&mut mem, &system);
+                    Some(sys::Exit::Thread(code)) => {
+                        sys::thread_ends(&mut mem, &system, code);
                         return;
                     }
                     None => {}

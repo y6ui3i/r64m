@@ -1166,6 +1166,23 @@ pub fn thread_ends(m: &mut Mem, s: &Sys) {
     }
 }
 
+/// The same, for a traced thread, which then ends: the word cleared and its waiter
+/// woken by the host's kernel (`set_tid_address`) as it ends.
+pub fn thread_ends_at_once(m: &mut Mem, s: &Sys, code: i32) -> ! {
+    super::signal::host_mask(libc::SIG_SETMASK, !0);
+    let tid = unsafe { libc::gettid() };
+    let head = s.proc().robust.remove(&tid);
+    if let Some(head) = head {
+        robust_death(m, head, tid as u32);
+    }
+    let word = if s.clear_tid != 0 && m.read_u32(s.clear_tid).is_ok() { m.base() as u64 + s.clear_tid } else { 0 };
+    unsafe {
+        libc::syscall(libc::SYS_set_tid_address, word);
+        libc::syscall(libc::SYS_exit, code as libc::c_long);
+    }
+    unreachable!("a thread that has ended")
+}
+
 /// The process ends by its own doing: every thread's robust list is walked, as the
 /// kernel walks each as each thread ends (R133). The other threads still run: what
 /// they do to their lists meanwhile is not waited for, and the walk is of no more

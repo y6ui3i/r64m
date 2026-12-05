@@ -292,11 +292,21 @@ pub fn end_thread(m: &mut Mem, s: &Sys, code: i32) -> ! {
 /// held is given back: its blocks and their code, its handle on the memory, the
 /// host's stack (R051: a server whose pool of threads comes and goes kept all of
 /// it, 1.4 MB for every thread that had ended, until no piece of code was left).
-pub fn thread_ends(m: &mut Mem, s: &Sys) {
+pub fn thread_ends(m: &mut Mem, s: &Sys, code: i32) {
     #[cfg(target_os = "linux")]
-    linux::thread_ends(m, s);
+    {
+        // But a traced thread ends at once, what it held kept, the word cleared
+        // and its waiter woken by the host's kernel as the thread ends, the
+        // kernel's way (R187: under load, by the JIT, the thread that joined it
+        // ended its process before this one was gone, and gdb took the first
+        // thread, gone, for one that had ended alone).
+        if trace::traced() {
+            linux::thread_ends_at_once(m, s, code);
+        }
+        linux::thread_ends(m, s);
+    }
     #[cfg(not(target_os = "linux"))]
-    let _ = (m, s);
+    let _ = (m, s, code);
 }
 
 /// The process of a child of CLONE_VM ends (R161): by the host's `exit_group`, and

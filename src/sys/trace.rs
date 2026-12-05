@@ -856,7 +856,10 @@ pub fn classify(tid: i32, status: i32) -> Option<i32> {
     // two instructions. (The host's kernel would act on a signal whose action is
     // the default one, and on SIGSTOP, with no r64m between.)
     let fault = matches!(sig, 4 | 5 | 7 | 8 | 11) && code > 0;
-    let passes = word(4) == MAGIC && (code == PASS || code == ASKS);
+    // (A carrier itself, seen again: the host put it back while the thread had it
+    // blocked, and stops for it once more when it is delivered. R187: on the CI,
+    // by the JIT, it was carried again, the guest shown a SIGBUS.)
+    let passes = word(4) == MAGIC && (code == PASS || code == ASKS || code == FORWARD);
     let block = tracees().get(&tid).map_or(0, |t| t.block);
     if !to_itself && !fault && !passes && block != 0 && write_field(tid, block, offset_of!(Block, forwarded), &si).is_ok() {
         let mut carrier = [0u8; 128];
