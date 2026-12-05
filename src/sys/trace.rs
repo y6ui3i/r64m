@@ -123,17 +123,39 @@ thread_local! {
     /// A new thread or process traced from its start: it stops first (SIGSTOP).
     static BEGINS_STOPPED: Cell<bool> = const { Cell::new(false) };
     /// What a tracer that took this thread by ATTACH or SEIZE asked of it (R187),
-    /// set by the host's handler and done between two instructions.
+    /// set by the host's handler and done between two instructions: a bit for
+    /// each `ASKED_*`, since a tracer may ask twice before either is done (R189:
+    /// SEIZE, then INTERRUPT with no wait between).
     static ASKED: Cell<u32> = const { Cell::new(0) };
     /// A call a signal cut short, which is to be started again (R187): a stop
-    /// before it is, shows the thread in it, as the kernel's does.
-    static CUT_SHORT: Cell<Option<u64>> = const { Cell::new(None) };
+    /// before it is, shows the thread in it, as the kernel's does. The number
+    /// shown in `orig_rax`, the error shown in the A register, and the number the
+    /// A register has again when the thread goes on (R189: restart_syscall's).
+    static CUT_SHORT: Cell<Option<(u64, u64, u64)>> = const { Cell::new(None) };
 }
 
 /// The call `number` was cut short and is to be started again: the thread is back
-/// at its SYSCALL instruction (R187).
+/// at its SYSCALL instruction (R187), and a stop shows it with -ERESTARTSYS.
 pub fn cut_short(number: u64) {
-    CUT_SHORT.with(|c| c.set(Some(number)));
+    cut_short_as(number, ERESTARTSYS, number);
+}
+
+pub const ERESTARTSYS: u64 = 512;
+pub const ERESTARTNOHAND: u64 = 514;
+pub const ERESTART_RESTARTBLOCK: u64 = 516;
+
+/// The same, shown as the call `number` cut short with the error `error` (one of
+/// the kernel's -ERESTART...), the thread going on with `again` in the A
+/// register: the call itself, or restart_syscall (219) for -ERESTART_RESTARTBLOCK
+/// (R189).
+pub fn cut_short_as(number: u64, error: u64, again: u64) {
+    CUT_SHORT.with(|c| c.set(Some((number, error, again))));
+}
+
+/// Does a tracer's asking wait that stops the thread (ATTACH, INTERRUPT), not
+/// only takes it unseen (SEIZE)? (R189: SEIZE cuts no sleep short.)
+pub fn asks_a_stop() -> bool {
+    ASKED.with(|a| a.get()) & (1 << ASKED_ATTACH | 1 << ASKED_INTERRUPT) != 0
 }
 
 /// The thread has gone on from where the call was cut short.
@@ -224,7 +246,10 @@ pub fn asking(signal: i32, info: &[u8; 128]) -> bool {
     if signal != libc::SIGBUS || word(4) != MAGIC || word(8) as i32 != ASKS {
         return false;
     }
-    ASKED.with(|a| a.set(word(24)));
+    let what = word(24);
+    if what < 32 {
+        ASKED.with(|a| a.set(a.get() | 1 << what));
+    }
     true
 }
 
@@ -236,24 +261,22 @@ pub fn asked(c: &mut Cpu, m: &mut Mem, s: &mut Sys) {
     if asked == 0 {
         return;
     }
-    if matches!(asked, ASKED_ATTACH | ASKED_SEIZE) {
+    if asked & (1 << ASKED_ATTACH | 1 << ASKED_SEIZE) != 0 {
         TRACED.with(|t| t.set(true));
         MODE.with(|m| m.set(CONT));
         stop(c, m, s, ANNOUNCE, 0, &[0; 128], u64::MAX);
     }
-    match asked {
-        ASKED_ATTACH => {
-            let mut info = [0u8; 128];
-            info[0..4].copy_from_slice(&19u32.to_le_bytes());
-            info[16..20].copy_from_slice(&(tracer() as u32).to_le_bytes());
-            let (to, said, _) = stop(c, m, s, SIGNAL, 19, &info, u64::MAX);
-            let _ = said;
-            if to == 19 {
-                as_the_kernel(19);
-            }
+    if asked & 1 << ASKED_ATTACH != 0 {
+        let mut info = [0u8; 128];
+        info[0..4].copy_from_slice(&19u32.to_le_bytes());
+        info[16..20].copy_from_slice(&(tracer() as u32).to_le_bytes());
+        let (to, said, _) = stop(c, m, s, SIGNAL, 19, &info, u64::MAX);
+        let _ = said;
+        if to == 19 {
+            as_the_kernel(19);
         }
-        ASKED_INTERRUPT => made(c, m, s, EVENT_STOP, 0, u64::MAX),
-        _ => {}
+    } else if asked & 1 << ASKED_INTERRUPT != 0 {
+        made(c, m, s, EVENT_STOP, 0, u64::MAX);
     }
 }
 
@@ -509,10 +532,10 @@ pub fn stop(c: &mut Cpu, m: &mut Mem, s: &mut Sys, kind: u32, signo: u32, info: 
     // In a call cut short, as the kernel shows it: past the SYSCALL instruction,
     // the A register -ERESTARTSYS, the call's number in `orig_rax` (R187).
     let cut = CUT_SHORT.with(|x| x.get()).filter(|_| orig_rax == u64::MAX);
-    b.regs = regs_of(c, cut.unwrap_or(orig_rax));
-    if cut.is_some() {
+    b.regs = regs_of(c, cut.map_or(orig_rax, |(number, ..)| number));
+    if let Some((_, error, _)) = cut {
         b.regs[16] = c.rip.wrapping_add(2);
-        b.regs[10] = 512u64.wrapping_neg();
+        b.regs[10] = error.wrapping_neg();
     }
     b.fp = [0; 512];
     b.fp[..416].copy_from_slice(&cpu::fx_image(c));
@@ -544,11 +567,10 @@ pub fn stop(c: &mut Cpu, m: &mut Mem, s: &mut Sys, kind: u32, signo: u32, info: 
     if b.dirty & REGS != 0 {
         set_regs(c, &b.regs);
         // Still in the call cut short, as it was shown: it is started again.
-        if let Some(number) = cut {
-            if b.regs[16] == c.rip && b.regs[10] == 512u64.wrapping_neg() {
+        if let Some((number, error, again)) = cut {
+            if b.regs[16] == c.rip && b.regs[10] == error.wrapping_neg() {
                 c.rip = c.rip.wrapping_sub(2);
-                c.reg[0] = b.regs[15];
-                let _ = number;
+                c.reg[0] = if b.regs[15] == number { again } else { b.regs[15] };
             } else {
                 CUT_SHORT.with(|x| x.set(None));
             }

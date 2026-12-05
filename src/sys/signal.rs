@@ -228,6 +228,33 @@ pub fn restarts_unhandled(s: &Sys) -> bool {
     (1..=64).all(|signal| pending >> (signal - 1) & 1 == 0 || actions[signal][0] <= 1) && (super::trace::traced() || super::trace::is_asked())
 }
 
+/// What a sleep cut short is to the guest (R189).
+pub enum Cut {
+    /// A handler is to be entered: the sleep ends, EINTR.
+    Handler,
+    /// The thread is to stop for its tracer (seen), or its tracer takes it
+    /// unseen (SEIZE): the sleep is started again after.
+    Stop(bool),
+    /// None of the guest's: a signal of r64m's own.
+    Nothing,
+}
+
+/// What a sleep a signal cut short is to the guest (R189).
+pub fn after_cut(s: &Sys) -> Cut {
+    let pending = WAITING.with(|w| w.pending.load(Ordering::Acquire));
+    let actions = s.proc().actions;
+    if (1..=64).any(|signal| pending >> (signal - 1) & 1 != 0 && actions[signal][0] > 1) {
+        return Cut::Handler;
+    }
+    if super::trace::traced() && pending & !s.blocked != 0 || super::trace::asks_a_stop() {
+        return Cut::Stop(true);
+    }
+    if super::trace::is_asked() {
+        return Cut::Stop(false);
+    }
+    Cut::Nothing
+}
+
 /// The signals noted for this thread and not yet delivered.
 pub fn noted() -> u64 {
     WAITING.with(|w| w.pending.load(Ordering::Acquire))

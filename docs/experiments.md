@@ -212,3 +212,4 @@ number passes the file's last, a new file is begun.
 - R186: a real gdb and strace, held to hal (2026-12-05)
 - R187: a tracer that takes a process that did not ask (2026-12-05)
 - R188: a seized tracee let go on by SIGCONT before it is waited for (2026-12-05)
+- R189: nanosleep and clock_nanosleep cut short, as the kernel starts them again (2026-12-05)
