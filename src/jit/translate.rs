@@ -174,6 +174,19 @@ fn jumps_within(w: u32, here: usize, start: usize, end: usize) -> bool {
     distance != 0 && to >= start as i64 && to <= end as i64
 }
 
+/// Whether an instruction proves RSP by its own access (R208): PUSH and CALL store
+/// at RSP less 8 before they move it there, POP and RET load at RSP before they add
+/// 8 (the memory's last page is never mapped), LEAVE loads at RBP. Where the access
+/// did not fault, RSP after it is within the guest's memory. (Not POP into RSP.)
+fn proves_rsp(ins: &Ins) -> bool {
+    match ins.op {
+        0x50..=0x57 | 0x68 | 0x6a | 0xe8 | 0xc3 | 0xc9 => true,
+        0x58..=0x5f => ins.reg != RSP,
+        0xff => matches!(ins.reg & 7, 2 | 6),
+        _ => false,
+    }
+}
+
 /// The instruction of a lookup that takes an address's low `bits` for its place.
 pub fn lookup_word(bits: u32) -> u32 {
     a64::ubfx(T1, T0, 0, bits)
@@ -1111,6 +1124,13 @@ struct Emit<'a> {
     /// For each of the guest's general registers, where in `w` a check of an
     /// address that was it and a displacement within `NEAR` ended (R146).
     checked: [Option<usize>; 16],
+    /// RSP may have been written since it was last known to be within the guest's
+    /// memory (R208): it is checked before the block can go on to another.
+    due: bool,
+    /// The stretches of `w` that each as a whole add a constant to RSP (ADD and SUB
+    /// of RSP and a constant, whose host's instructions may set the flags and take
+    /// the constant from a register): where each begins and ends, and the constant.
+    moves: Vec<(usize, usize, i64)>,
     /// What the last address worked out by `address` was made of, the register it
     /// is in, and where in `w` it was done.
     addr_from: Option<(Made, u8, usize)>,
@@ -1493,11 +1513,37 @@ impl Emit<'_> {
         }
     }
 
+    /// RSP held to the guest's memory, if it is due (R208), before the instruction at
+    /// `at`, the block's `n`th: outside it, the block is left there for the
+    /// interpreter, as by any way out from inside.
+    fn settle(&mut self, at: u64, n: usize) {
+        if !self.due {
+            return;
+        }
+        let bits = self.m.size().trailing_zeros();
+        self.put(a64::ubfx(T5, RSP, bits, 64 - bits));
+        self.bails.push((self.w.len(), at, n));
+        self.put(a64::cbz(true, true, T5, 0));
+        self.due = false;
+        self.checked[RSP as usize] = Some(self.w.len());
+    }
+
     /// What the host's instructions written from `word` on add to register `r`, if
     /// none writes it otherwise than by adding or taking away a constant (R148).
     fn moved_since(&self, word: usize, r: u8) -> Option<i64> {
         let mut moved = 0i64;
-        for &w in &self.w[word.min(self.w.len())..] {
+        let mut i = word.min(self.w.len());
+        while i < self.w.len() {
+            // (An instruction of the guest's known to add a constant to RSP, R208.)
+            if r == RSP
+                && let Some(&(_, end, by)) = self.moves.iter().find(|&&(start, _, _)| start == i)
+            {
+                moved += by;
+                i = end;
+                continue;
+            }
+            let w = self.w[i];
+            i += 1;
             if may_write(w) >> r & 1 == 0 {
                 continue;
             }
@@ -2629,7 +2675,7 @@ fn emptied<T>(v: &mut Vec<T>) -> Vec<T> {
 /// than one thread: every load and store of the guest's memory keeps x86's order
 /// between threads.
 pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut Spare) -> Option<Built> {
-    let mut e = Emit { w: emptied(&mut spare.words), ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), now: (0, 0), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new) };
+    let mut e = Emit { w: emptied(&mut spare.words), ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), now: (0, 0), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new) };
     let mut starts = emptied(&mut spare.starts);
     let mut taken: Vec<Taken> = Vec::new();
     let mut sse = false;
@@ -2645,6 +2691,8 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
     // the thread's word and the host's handler sets in a thread it interrupts here.
     e.bails.push((0, rip, 0));
     e.put(a64::tbnz_top(RAN, 0));
+    // A block is begun with RSP within the guest's memory (R208).
+    e.checked[RSP as usize] = Some(0);
     let entry = if e.exits.is_some() { new_counter() } else { None };
     if let Some(counter) = entry {
         e.count(counter);
@@ -2658,10 +2706,12 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
             if starts.is_empty() {
                 return None;
             }
+            e.settle(at, starts.len());
             e.leave(at, starts.len());
             break;
         };
         let before = e.w.len();
+        let due_before = e.due;
         e.seg = if ins.op == 0x8d { 0 } else { ins.seg };
         cycle |= match ins.op {
             0xc3 | 0xff => true,
@@ -2674,6 +2724,11 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
         let (bits, reg, field) = (ins.size, ins.reg, ins.reg & 7);
         let (wide, small) = (bits == 64, bits < 32);
         let mut ended = false;
+        // Before an instruction that can go on to another block, RSP is known to
+        // be within the guest's memory (R208).
+        if matches!(ins.op, 0xe9 | 0xeb | 0x70..=0x7f | 0x180..=0x18f) || ins.op == 0xff && field == 4 {
+            e.settle(at, starts.len() - 1);
+        }
         // An instruction that is read but cannot be translated where it stands (the
         // host's flags do not say what a jump asks; a rotation's flags may be read):
         // the block ends before it and it is the interpreter's.
@@ -2698,7 +2753,11 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
                 let answered = jump.is_some_and(|j| {
                     matches!(j.op, 0x70..=0x7f | 0x180..=0x18f) && condition(j.op as u8 & 15, host).is_some()
                 });
+                // Not by an instruction that may write RSP: the check of RSP before
+                // the jump leaves for the interpreter, which reads the record (R208).
+                let answered = answered && ins.reg != RSP && !matches!(ins.rm, Rm::Reg(RSP));
                 if answered {
+                    e.settle(at, starts.len() - 1);
                     e.skip = true;
                     e.host = true;
                     e.later = Some(l);
@@ -3239,12 +3298,33 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
             e.w.truncate(before);
             e.outs.retain(|&(branch, _)| branch < before);
             e.lookups.retain(|&at| (at as usize) < before);
+            e.bails.retain(|&(jump, _, _)| jump < before);
+            e.moves.retain(|&(start, _, _)| start < before);
+            e.due = due_before;
+            if e.checked[RSP as usize].is_some_and(|word| word > before) {
+                e.checked[RSP as usize] = None;
+            }
             starts.pop();
             if starts.is_empty() {
                 return None;
             }
+            e.settle(at, starts.len());
             e.leave(at, starts.len());
             break;
+        }
+        // RSP after it (R208): proved by the instruction's own access, or due.
+        if proves_rsp(&ins) {
+            e.due = false;
+            e.checked[RSP as usize] = Some(e.w.len());
+        } else if (ins.reg == RSP || matches!(ins.rm, Rm::Reg(RSP))) && e.w[before..].iter().any(|&w| may_write(w) >> RSP & 1 != 0) {
+            // (RSP is written only as an operand, in ModRM or in the opcode, by
+            // what does not prove it; `may_write` alone says it of a jump within
+            // the instruction's code or of a vector register, by their low bits.)
+            e.due = true;
+            // ADD and SUB of RSP and a constant: by how much is known.
+            if matches!(ins.op, 0x81 | 0x83) && matches!(field, 0 | 5) && wide && matches!(ins.rm, Rm::Reg(RSP)) {
+                e.moves.push((before, e.w.len(), if field == 0 { ins.imm } else { ins.imm.wrapping_neg() }));
+            }
         }
         at = next;
         if ended {
