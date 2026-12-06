@@ -597,9 +597,23 @@ impl Jit {
         let before = unsafe { (site as *const u32).read() };
         let unjoined = site.wrapping_add((((before << 6) as i32 >> 6) as i64 * 4) as u64);
         let words = (self.blocks[id].code as i64 - site as i64) / 4;
-        unsafe { self.code.rewrite(site as *const u8, a64::b(words as i32)) };
+        let branch = (site as *const u8, a64::b(words as i32));
         self.blocks[id].incoming.push((site, unjoined));
         self.stats.joined += 1;
+        // A conditional jump whose way taken is this branch alone goes to the block
+        // itself, if it reaches: one branch taken where there were two (R195). Put
+        // back to the branch with the rest of `incoming` if the block is forgotten.
+        // The two are written together, the processor told once.
+        if let Some(jump) = jump_to(site, unjoined) {
+            let words = (self.blocks[id].code as i64 - jump as i64) / 4;
+            if (-(1 << 18)..1 << 18).contains(&words) {
+                let cond = unsafe { (jump as *const u32).read() } & 15;
+                unsafe { self.code.rewrite_pair(branch, (jump as *const u8, a64::b_cond_bits(cond, words as i32))) };
+                self.blocks[id].incoming.push((jump, site));
+                return;
+            }
+        }
+        unsafe { self.code.rewrite(branch.0, branch.1) };
     }
 
     /// Goes into generated code at one block, which may go on to others joined to it.
@@ -957,7 +971,11 @@ impl Jit {
         });
         for id in dropped {
             for (site, unjoined) in std::mem::take(&mut self.blocks[id].incoming) {
-                unsafe { self.code.rewrite(site as *const u8, a64::b(((unjoined as i64 - site as i64) / 4) as i32)) };
+                let words = ((unjoined as i64 - site as i64) / 4) as i32;
+                // A conditional jump made to come here (R195) is put back as one.
+                let now = unsafe { (site as *const u32).read() };
+                let back = if now & 0xff00_0010 == 0x5400_0000 { a64::b_cond_bits(now & 15, words) } else { a64::b(words) };
+                unsafe { self.code.rewrite(site as *const u8, back) };
             }
             // Its landings are of calls that are no longer there.
             for (next, pad) in std::mem::take(&mut self.blocks[id].pads) {
@@ -1005,6 +1023,21 @@ impl Jit {
         self.clear_table();
         self.stats.emptied += 1;
     }
+}
+
+/// The conditional jump whose way taken is the branch at `site` alone, which goes,
+/// until it is joined, to the code at `unjoined` that hands its address over
+/// (R195): that code says how many words before the branch the jump is, by a MOVZ
+/// to the zero register after its ADR. Held to being a `b.cond` that goes to the
+/// branch.
+fn jump_to(site: u64, unjoined: u64) -> Option<u64> {
+    let said = unsafe { ((unjoined + 4) as *const u32).read() };
+    if said & 0xffe0_001f != 0xd280_001f {
+        return None;
+    }
+    let jump = site - 4 * (said >> 5 & 0xffff) as u64;
+    let w = unsafe { (jump as *const u32).read() };
+    (w & 0xff00_0010 == 0x5400_0000 && jump.wrapping_add((((w << 8) as i32 >> 13) as i64 * 4) as u64) == site).then_some(jump)
 }
 
 /// What an instruction is counted under for `--jit-why`: its prefixes and opcode

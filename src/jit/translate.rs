@@ -2408,10 +2408,17 @@ impl Emit<'_> {
 
     /// What an unjoined way out goes to: where it was left from (the branch, which
     /// r64m rewrites to join it), the address, and out.
-    fn hand_over(&mut self, branch: usize, rip: u64) {
+    ///
+    /// `jump`: how many words before the branch a conditional jump is whose way
+    /// taken is the branch alone (R195). It is said, for the join, by an
+    /// instruction that does nothing (a MOVZ to the zero register) after the ADR.
+    fn hand_over(&mut self, branch: usize, rip: u64, jump: Option<usize>) {
         let here = self.w.len();
         self.w[branch] = a64::b((here - branch) as i32);
         self.put(a64::adr(T1, -(((here - branch) * 4) as i32)));
+        if let Some(words) = jump.and_then(|w| u16::try_from(w).ok()) {
+            self.put(a64::movz(true, a64::ZR, words, 0));
+        }
         self.put(a64::mem_imm(Size::X, Op::Store, T1, CPU, offset_of!(Cpu, left_from) as u32));
         self.constant(T0, rip);
         self.out();
@@ -3101,6 +3108,7 @@ pub fn translate_as(m: &Mem, rip: u64, exact: bool, ordered: bool) -> Option<Bui
     }
     let mut body = e.w.len() as u32;
     // The ways taken of the jumps the block went on past.
+    let mut takens = Vec::new();
     for way in taken {
         let here = e.w.len();
         e.w[way.jump] = a64::b_cond(way.cond, (here - way.jump) as i32);
@@ -3109,6 +3117,10 @@ pub fn translate_as(m: &Mem, rip: u64, exact: bool, ordered: bool) -> Option<Bui
             e.write_later(l);
         }
         e.leave(way.target, way.n);
+        // Its way out the branch alone: the jump may go where the branch goes (R195).
+        if e.w.len() == here + 1 {
+            takens.push((way.jump, here));
+        }
     }
     // And the ways out to the interpreter. The first is the look's, which a block
     // that no cycle passes through has no use for: such a block is not made longer
@@ -3132,7 +3144,8 @@ pub fn translate_as(m: &Mem, rip: u64, exact: bool, ordered: bool) -> Option<Bui
     }
     // And what the ways out to constant addresses go to until they are joined.
     for (branch, rip) in std::mem::take(&mut e.outs) {
-        e.hand_over(branch, rip);
+        let jump = takens.iter().find(|&&(_, b)| b == branch).map(|&(j, _)| branch - j);
+        e.hand_over(branch, rip, jump);
     }
     // The look is taken out of a block no cycle passes through: the instruction at
     // its start, with everything after it one place earlier. (What jumps within the

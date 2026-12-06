@@ -310,6 +310,22 @@ impl Code {
         }
     }
 
+    /// Writes two instructions over two written before, the processor told once for
+    /// both (R195: a join and its conditional jump, a block's length apart at most).
+    ///
+    /// # Safety
+    /// As `rewrite`, for both.
+    pub unsafe fn rewrite_pair(&mut self, (a, wa): (*const u8, u32), (b, wb): (*const u8, u32)) {
+        unsafe {
+            writable(true);
+            (a as *mut u32).write(wa);
+            (b as *mut u32).write(wb);
+            writable(false);
+            let (lo, hi) = (a.min(b), a.max(b));
+            told(lo as *mut u8, hi as usize - lo as usize + 4);
+        }
+    }
+
     /// How many instructions are written.
     pub fn used(&self) -> usize {
         self.used
