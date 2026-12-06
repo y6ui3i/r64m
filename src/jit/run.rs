@@ -2,7 +2,7 @@
 //! what is done when one is left, and the check of every block against the
 //! interpreter (ADR 0014, points 2, 7, 8 and 11).
 
-use super::translate::{self, translate_as, Built};
+use super::translate::{self, Built};
 use super::{a64, enter, Code, CPU, LEFT_AT_END, LEFT_FOR_THE_INTERPRETER, REASON, TABLE_BITS, TABLE_BITS_MOST};
 use crate::cpu::{self, Cpu, Step, Stop};
 use std::mem::offset_of;
@@ -172,6 +172,8 @@ pub struct Stats {
 
 pub struct Jit {
     code: Code,
+    /// The vectors of the next translation (R201).
+    spare: translate::Spare,
     blocks: Vec<Block>,
     /// What is known of each address arrived at.
     places: HashMap<u64, Place, BuildHasherDefault<OfAddress>>,
@@ -296,6 +298,7 @@ impl Jit {
 
     fn bare(check: bool, hot: u8) -> std::io::Result<Jit> {
         Ok(Jit {
+            spare: Default::default(),
             code: Code::new(CODE_BYTES)?,
             blocks: Vec::new(),
             places: HashMap::default(),
@@ -745,7 +748,7 @@ impl Jit {
         if self.writes.get(&page).is_some_and(|&n| n >= GIVEN_UP) {
             return false;
         }
-        let Some(built) = translate_as(m, rip, self.check, self.ordered) else {
+        let Some(built) = translate::translate_with(m, rip, self.check, self.ordered, &mut self.spare) else {
             return false;
         };
         self.keep_block(rip, m, built, true)
@@ -781,7 +784,7 @@ impl Jit {
         if fresh && !guarded && super::cache::on() && !self.check {
             super::cache::keep(super::cache::key(rip, self.ordered), rip, &built, m);
         }
-        let Built { mut words, starts, end, pads, lookups, counted, body, .. } = built;
+        let Built { mut words, starts, end, pads, lookups, counted, body, read, .. } = built;
         if std::env::var_os("R64M_JIT_DUMP").is_some() {
             // For looking at what was made: each block's address, its instructions'
             // addresses, and its code as words an assembler can be given.
@@ -854,13 +857,14 @@ impl Jit {
         }
         // (With no room kept for more: there will be none.)
         own.shrink_to_fit();
-        let pads = own;
-        let starts = starts.iter().map(|&(word, at)| (word, (at - rip) as u32)).collect();
-        self.blocks.push(Block { code, starts, first: rip, pages, guest: (from, to), guarded, incoming: Vec::new(), pads });
+        let kept = starts.iter().map(|&(word, at)| (word, (at - rip) as u32)).collect();
+        self.blocks.push(Block { code, starts: kept, first: rip, pages, guest: (from, to), guarded, incoming: Vec::new(), pads: own });
         self.stats.blocks += 1;
         if fresh {
             self.stats.translated += self.blocks.last().map_or(0, |b| b.starts.len() as u64);
         }
+        // Its vectors are the next translation's (R201).
+        self.spare.back(words, starts, read, pads, lookups);
         if SAY_MEMORY.load(std::sync::atomic::Ordering::Relaxed) && self.blocks.len().is_multiple_of(2000) {
             self.say_memory();
         }
