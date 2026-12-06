@@ -1306,6 +1306,61 @@ impl Emit<'_> {
         self.put(a64::movz(true, REC_KIND, (l.kind << 8 | l.bits as u64) as u16, 0));
     }
 
+    /// The host's flags made again from the record of the flags, for a conditional
+    /// jump of condition `cc` that a block begins with (R203). `record` is the
+    /// record's first word as it was when the block was asked for: if it is an
+    /// addition's, a subtraction's or a logical operation's (with nothing said of the
+    /// carry beside), the block supposes it is the same each time: where it is not,
+    /// the jump is the interpreter's, as it was before; where it is, the operation
+    /// is done again on the record's operands, which are in their registers.
+    fn again(&mut self, record: u64, cc: u8) {
+        let (kind, bits) = (record >> 8, (record & 0xff) as u32);
+        let host = match kind {
+            REC_ADD | REC_ADD_BY_RESULT => HostFlags::Add,
+            REC_SUB | REC_SUB_BY_RESULT => HostFlags::Sub,
+            REC_LOGIC => HostFlags::Logic,
+            _ => return,
+        };
+        if !matches!(bits, 8 | 16 | 32 | 64) || condition(cc, host).is_none() {
+            return;
+        }
+        let (at, n) = self.now;
+        self.put(a64::movz(true, T0, record as u16, 0));
+        self.put(a64::arith(true, true, true, a64::ZR, REC_KIND, T0, 0));
+        self.bails.push((self.w.len(), at, n));
+        self.put(a64::b_cond(Cond::Ne, 0));
+        // Operands of 8 and 16 bits at the register's top, where the host's flags
+        // of 32 bits are theirs (R197).
+        let (wide, up) = (bits == 64, if bits < 32 { 32 - bits } else { 0 });
+        match kind {
+            // The result alone: an addition to nothing has its sign and zero, and
+            // neither carry nor overflow.
+            REC_LOGIC => self.put(a64::arith(wide, false, true, a64::ZR, a64::ZR, REC_A, up)),
+            _ => {
+                // The first operand: as it is, or had back from the result.
+                let a = match kind {
+                    REC_ADD_BY_RESULT => {
+                        self.put(a64::arith(wide, true, false, T0, REC_A, REC_B, 0));
+                        T0
+                    }
+                    REC_SUB_BY_RESULT => {
+                        self.put(a64::arith(wide, false, false, T0, REC_A, REC_B, 0));
+                        T0
+                    }
+                    _ => REC_A,
+                };
+                let a = if up == 0 {
+                    a
+                } else {
+                    self.put(a64::lsl(false, T0, a, up));
+                    T0
+                };
+                self.put(a64::arith(wide, host == HostFlags::Sub, true, a64::ZR, a, REC_B, up));
+            }
+        }
+        self.flags = Some(host);
+    }
+
     /// Must the record that was left for a conditional jump be written on its way to
     /// `rip`? Not if the flags are dead from there.
     fn way_needs(&mut self, rip: u64, later: Option<Later>) -> Option<Later> {
@@ -2513,6 +2568,10 @@ pub struct Spare {
     checks: Vec<(usize, usize)>,
     outs: Vec<(usize, u64)>,
     takens: Vec<(usize, usize)>,
+    /// The first word of the record of the flags as it is where the block is to
+    /// begin (R203), or zero: what a block that begins with a conditional jump
+    /// supposes the record to be.
+    pub record: u64,
 }
 
 impl Spare {
@@ -2608,6 +2667,11 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
                     e.later = Some(l);
                 }
             }
+        }
+        // A block that begins with a conditional jump: the flags it asks are in the
+        // record another block left (R203).
+        if starts.len() == 1 && !e.exact && matches!(ins.op, 0x70..=0x7f | 0x180..=0x18f) {
+            e.again(spare.record, ins.op as u8 & 15);
         }
         match ins.op {
             0x01 | 0x09 | 0x11 | 0x19 | 0x21 | 0x29 | 0x31 | 0x39 => {
