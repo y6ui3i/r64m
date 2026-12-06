@@ -430,7 +430,12 @@ impl Jit {
                             }
                         } else if super::cache::on() && self.timed_from_cache(c.rip, m) {
                             continue;
-                        } else if self.timed_make(c.rip, m) {
+                        } else if {
+                            // What the record of the flags is here, for a block that
+                            // begins with a conditional jump (R203).
+                            self.spare.record = c.flag_rec[0];
+                            self.timed_make(c.rip, m)
+                        } {
                             continue;
                         } else {
                             if self.places.insert(c.rip, Place::StoodIn).is_none() {
@@ -1279,6 +1284,75 @@ mod tests {
         assert_eq!(programs.len(), 7 * per_op);
         let whole = (programs.len() - parity - add_be) * pairs.len();
         assert!(jit.stats.checked as usize >= whole, "{} blocks checked, {whole} looked for", jit.stats.checked);
+    }
+
+    #[test]
+    fn a_block_that_begins_with_a_conditional_jump() {
+        // R203. The flags are set in one block and asked in the next:
+        //   op; jmp +0; jcc taken; mov edx, 1; jmp end; taken: mov edx, 2; end: syscall
+        // with ADD, OR, AND, SUB, XOR, CMP and TEST of 8, 16, 32 and 64 bits and each
+        // condition. The second block begins with the jump: its flags are made again
+        // from the record the first left.
+        let pairs: &[(u64, u64)] = &[
+            (0, 0), (1, 2), (2, 1), (5, 5), (0x7f, 1), (0x80, 1), (0xff, 1), (0x80, 0x80), (0x7fff, 1), (0x8000, 1), (0xffff, 1),
+            (0x7fff_ffff, 1), (0x8000_0000, 1), (0xffff_ffff, 1), (0x8000_0000, 0x8000_0000), (1, 0xffff_ffff),
+            (0x7fff_ffff_ffff_ffff, 1), (1 << 63, 1), (u64::MAX, 1), (u64::MAX, u64::MAX), (3, 0x1_0000_0003), (0xf0, 0x0f),
+            (0x1234_5600, 0xabcd_ef00), (0x1234_0000, 0xabcd_0000),
+        ];
+        let ops = [0x01u8, 0x09, 0x21, 0x29, 0x31, 0x39, 0x85];
+        let mut code = Vec::new();
+        let mut programs = Vec::new();
+        for op in ops {
+            for bits in [8, 16, 32, 64] {
+                for cc in 0..16u8 {
+                    programs.push(CODE + code.len() as u64);
+                    match bits {
+                        8 => code.push(op - 1),
+                        16 => code.extend([0x66, op]),
+                        32 => code.push(op),
+                        _ => code.extend([0x48, op]),
+                    }
+                    code.extend([0xd8, 0xeb, 0, 0x70 | cc, 7, 0xba, 1, 0, 0, 0, 0xeb, 5, 0xba, 2, 0, 0, 0, 0x0f, 0x05]);
+                }
+            }
+        }
+        let mut m = guest(&code, &[]);
+        let mut jit = Jit::new(false, 1).unwrap();
+        let mut taken = 0;
+        for &(a, b) in pairs {
+            for &rip in &programs {
+                let c = both(&mut jit, &mut m, rip, &|c: &mut Cpu| {
+                    c.reg[RAX] = a;
+                    c.reg[RBX] = b;
+                });
+                taken += (c.reg[RDX] == 2) as u32;
+            }
+        }
+        assert_eq!(taken * 2, (pairs.len() * programs.len()) as u32);
+        // The interpreter ran the jump only where the host's flags cannot say what
+        // it asks (parity; "below or equal" after an addition), and once in each
+        // program besides, before its second block was made.
+        let (parity, add_be) = (7 * 4 * 2, 4 * 2);
+        let most = (parity + add_be) * pairs.len() + programs.len();
+        assert!(jit.stats.left_for_interpreter as usize <= most, "left for the interpreter {} times, {most} at the most", jit.stats.left_for_interpreter);
+
+        // One jump reached from a comparison and from an addition, in turn: the
+        // block supposes the first's record, and with the other's the jump is the
+        // interpreter's. Both as the interpreter has them.
+        //   a: cmp eax, ebx; jmp x     b: add eax, ebx; jmp x
+        //   x: je taken; mov edx, 1; jmp end; taken: mov edx, 2; end: syscall
+        let code = [0x39, 0xd8, 0xeb, 0x04, 0x01, 0xd8, 0xeb, 0x00, 0x74, 7, 0xba, 1, 0, 0, 0, 0xeb, 5, 0xba, 2, 0, 0, 0, 0x0f, 0x05];
+        let mut m = guest(&code, &[]);
+        let mut jit = Jit::new(false, 1).unwrap();
+        for &(a, b) in pairs {
+            for rip in [CODE, CODE + 4, CODE, CODE + 4] {
+                both(&mut jit, &mut m, rip, &|c: &mut Cpu| {
+                    c.reg[RAX] = a;
+                    c.reg[RBX] = b;
+                });
+            }
+        }
+        assert!(jit.stats.left_for_interpreter as usize >= pairs.len());
     }
 
     #[test]
