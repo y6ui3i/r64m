@@ -271,6 +271,12 @@ pub fn b_cond(cond: Cond, words: i32) -> u32 {
     0x5400_0000 | (words as u32 & 0x7_ffff) << 5 | cond as u32
 }
 
+/// The same with the condition as its four bits, as read from a `b.cond` (R195).
+pub fn b_cond_bits(cond: u32, words: i32) -> u32 {
+    debug_assert!(cond < 16 && (-(1 << 18)..1 << 18).contains(&words));
+    0x5400_0000 | (words as u32 & 0x7_ffff) << 5 | cond
+}
+
 /// A jump if a register is zero, or (`nonzero`) if it is not.
 pub fn cbz(wide: bool, nonzero: bool, rt: u8, words: i32) -> u32 {
     debug_assert!((-(1 << 18)..1 << 18).contains(&words));
@@ -943,6 +949,7 @@ mod tests {
             (ext(9, 16, 9, 12), 0x6e096209, "ext v9.16b, v16.16b, v9.16b, #12"),
             (stp_d(8, 9, 31, 96), 0x6d0627e8, "stp d8, d9, [sp, #96]"),
             (stp_d(14, 15, 31, 144), 0x6d093fee, "stp d14, d15, [sp, #144]"),
+            (b_cond_bits(1, 5), 0x540000a1, "b.ne #20"),
             (ldp_x(25, 26, 9, 0), 0xa9406939, "ldp x25, x26, [x9]"),
             (ldp_x(1, 2, 3, 504), 0xa95f8861, "ldp x1, x2, [x3, #504]"),
             (ldp_q(0, 1, 16, 0), 0xad400600, "ldp q0, q1, [x16]"),
@@ -953,7 +960,7 @@ mod tests {
         for (ours, theirs, name) in cases {
             assert_eq!(ours, theirs, "{name}: {ours:08x}, the assembler {theirs:08x}");
         }
-        assert_eq!(cases.len(), 287);
+        assert_eq!(cases.len(), 288);
     }
 
     #[test]
