@@ -2494,14 +2494,47 @@ fn size(bits: u32) -> Size {
 /// or not anything can read them.
 #[cfg(test)]
 pub fn translate(m: &Mem, rip: u64, exact: bool) -> Option<Built> {
-    translate_as(m, rip, exact, false)
+    translate_with(m, rip, exact, false, &mut Spare::default())
 }
 
-/// The same; with `ordered`, for a process that has more than one thread: every load
-/// and store of the guest's memory keeps x86's order between threads.
-pub fn translate_as(m: &Mem, rip: u64, exact: bool, ordered: bool) -> Option<Built> {
-    let mut e = Emit { w: Vec::new(), ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: Vec::new(), later: None, host: true, bails: Vec::new(), now: (0, 0), ins_start: 0, checks: Vec::new(), checked: [None; 16], addr_from: None, vex: false, pads: Vec::new(), outs: Vec::new(), lookups: Vec::new(), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new) };
-    let mut starts = Vec::new();
+/// The vectors a translation fills, kept from one block to the next (R201): made
+/// anew for each block they were most of what making one asked the allocator for,
+/// and the largest got pages of its own from the kernel each time. A translation
+/// takes them emptied, with the room they have; whoever keeps the block gives
+/// back what `Built` held (`Spare::back`).
+#[derive(Default)]
+pub struct Spare {
+    words: Vec<u32>,
+    starts: Vec<(u32, u64)>,
+    read: Vec<(u64, u64)>,
+    pads: Vec<(u32, u64)>,
+    lookups: Vec<u32>,
+    bails: Vec<(usize, u64, usize)>,
+    checks: Vec<(usize, usize)>,
+    outs: Vec<(usize, u64)>,
+    takens: Vec<(usize, usize)>,
+}
+
+impl Spare {
+    /// The vectors of a block that has been kept, for the next translation.
+    pub fn back(&mut self, words: Vec<u32>, starts: Vec<(u32, u64)>, read: Vec<(u64, u64)>, pads: Vec<(u32, u64)>, lookups: Vec<u32>) {
+        (self.words, self.starts, self.read, self.pads, self.lookups) = (words, starts, read, pads, lookups);
+    }
+}
+
+/// A spare vector taken, emptied, with its room.
+fn emptied<T>(v: &mut Vec<T>) -> Vec<T> {
+    let mut v = std::mem::take(v);
+    v.clear();
+    v
+}
+
+/// The same, with the vectors of `spare`; with `ordered`, for a process that has more
+/// than one thread: every load and store of the guest's memory keeps x86's order
+/// between threads.
+pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut Spare) -> Option<Built> {
+    let mut e = Emit { w: emptied(&mut spare.words), ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), now: (0, 0), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new) };
+    let mut starts = emptied(&mut spare.starts);
     let mut taken: Vec<Taken> = Vec::new();
     let mut sse = false;
     let mut at = rip;
@@ -3112,7 +3145,7 @@ pub fn translate_as(m: &Mem, rip: u64, exact: bool, ordered: bool) -> Option<Bui
     }
     let mut body = e.w.len() as u32;
     // The ways taken of the jumps the block went on past.
-    let mut takens = Vec::new();
+    let mut takens = emptied(&mut spare.takens);
     for way in taken {
         let here = e.w.len();
         e.w[way.jump] = a64::b_cond(way.cond, (here - way.jump) as i32);
@@ -3131,26 +3164,33 @@ pub fn translate_as(m: &Mem, rip: u64, exact: bool, ordered: bool) -> Option<Bui
     // by it (blocks are small, and seven instructions more at each one's end showed
     // as some hundredths of the time of code that is all blocks, R037).
     let skip = if cycle { 0 } else { 1 };
-    for (jump, at, n) in std::mem::take(&mut e.bails).into_iter().skip(skip) {
+    let mut bails = std::mem::take(&mut e.bails);
+    for (jump, at, n) in bails.drain(..).skip(skip) {
         // The distance goes into bits 5 to 23 of the B.cond (5 to 18 of the look's
         // test of a bit, which is never further than that reaches).
         debug_assert!(e.w.len() - jump < 1 << 13);
         e.w[jump] |= ((e.w.len() - jump) as u32 & 0x7_ffff) << 5;
         e.bail_out(at, n);
     }
+    spare.bails = bails;
     // And the checks' ways out (R149): a load from an address no host has, which
     // names the instruction; the handler of faults keeps the address.
-    for (jump, n) in std::mem::take(&mut e.checks) {
+    let mut checks = std::mem::take(&mut e.checks);
+    for (jump, n) in checks.drain(..) {
         e.w[jump] |= ((e.w.len() - jump) as u32 & 0x7_ffff) << 5;
         e.put(a64::movz(true, T5, n as u16, 0));
         e.put(a64::movk(true, T5, (CHECKED >> 48) as u16, 48));
         e.put(a64::mem_imm(Size::X, Op::Load, a64::ZR, T5, 0));
     }
+    spare.checks = checks;
     // And what the ways out to constant addresses go to until they are joined.
-    for (branch, rip) in std::mem::take(&mut e.outs) {
+    let mut outs = std::mem::take(&mut e.outs);
+    for (branch, rip) in outs.drain(..) {
         let jump = takens.iter().find(|&&(_, b)| b == branch).map(|&(j, _)| branch - j);
         e.hand_over(branch, rip, jump);
     }
+    spare.outs = outs;
+    spare.takens = takens;
     // The look is taken out of a block no cycle passes through: the instruction at
     // its start, with everything after it one place earlier. (What jumps within the
     // block jumps by a distance, which is the same.)
@@ -3174,7 +3214,7 @@ pub fn translate_as(m: &Mem, rip: u64, exact: bool, ordered: bool) -> Option<Bui
     // comes after: its jumps to itself are to where it was to begin, past the loading
     // (a loop of one block has loaded them).
     if sse {
-        let mut first = load_xmm(rip, ordered);
+        let first = load_xmm(rip, ordered);
         for start in &mut starts {
             start.0 += first.len() as u32;
         }
@@ -3185,8 +3225,7 @@ pub fn translate_as(m: &Mem, rip: u64, exact: bool, ordered: bool) -> Option<Bui
             *at += first.len() as u32;
         }
         body += first.len() as u32;
-        first.append(&mut words);
-        words = first;
+        words.splice(0..0, first);
     }
     let counted = entry.map(|entry| (entry, e.exits.take().unwrap_or_default()));
     Some(Built { words, starts, end: at, seen: e.seen, read: e.read, pads: e_pads, lookups: e_lookups, counted, body })
