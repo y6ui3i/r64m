@@ -1356,6 +1356,100 @@ mod tests {
     }
 
     #[test]
+    fn exchanges_of_two_registers() {
+        // R204. XCHG r/m, r of two registers (87h) and XCHG rAX, r (90h to 97h), at 32
+        // and 64 bits, every pair: each a program that ends in SYSCALL, one after
+        // another in one memory.
+        let mut code = Vec::new();
+        let mut programs = Vec::new();
+        for wide in [false, true] {
+            for a in 0..16u8 {
+                for b in 0..16u8 {
+                    programs.push((CODE + code.len() as u64, 1));
+                    let rex = 0x40 | (wide as u8) << 3 | (a >> 3) << 2 | b >> 3;
+                    if rex != 0x40 {
+                        code.push(rex);
+                    }
+                    code.extend([0x87, 0xc0 | (a & 7) << 3 | b & 7, 0x0f, 0x05]);
+                }
+                // With the A register: 90h alone is NOP, and no instruction to count.
+                programs.push((CODE + code.len() as u64, 1));
+                let rex = 0x40 | (wide as u8) << 3 | a >> 3;
+                if rex != 0x40 {
+                    code.push(rex);
+                }
+                code.extend([0x90 | a & 7, 0x0f, 0x05]);
+            }
+        }
+        let mut m = guest(&code, &[]);
+        for &(rip, n) in &programs {
+            assert_eq!(translate(&m, rip, false).map(|b| b.starts.len()), Some(n), "at {:#x}", rip - CODE);
+        }
+        let mut jit = Jit::new(true, 1).unwrap();
+        for &(rip, _) in &programs {
+            both(&mut jit, &mut m, rip, &|c: &mut Cpu| {
+                for (i, r) in c.reg.iter_mut().enumerate() {
+                    *r = 0x8123_4567_89ab_cdef_u64.rotate_left(4 * i as u32) ^ i as u64;
+                }
+            });
+        }
+        assert!(jit.stats.checked as usize >= programs.len());
+        // Of 16 bits, and LOCK before two registers (no instruction), are not
+        // translated; NOP is, with 66h too.
+        for refused in [&[0x66u8, 0x87, 0xd8, 0x0f, 0x05][..], &[0xf0, 0x87, 0xd8, 0x0f, 0x05], &[0x66, 0x91, 0x0f, 0x05], &[0x66, 0x41, 0x90, 0x0f, 0x05]] {
+            assert!(translate(&guest(refused, &[]), CODE, false).is_none(), "{refused:02x?}");
+        }
+        for nop in [&[0x90u8, 0x0f, 0x05][..], &[0x66, 0x90, 0x0f, 0x05]] {
+            assert_eq!(translate(&guest(nop, &[]), CODE, false).map(|b| b.starts.len()), Some(1));
+        }
+    }
+
+    #[test]
+    fn shufpd_and_the_inserts_of_a_general_register() {
+        // R204. SHUFPD with each of its constants (and bits above the two that
+        // count), from a register, from itself and from memory; behind VEX with a
+        // first source of its own. PINSRD at each element and PINSRQ at both, from a
+        // register and from memory; behind VEX (W clear). Each a program of one
+        // instruction and SYSCALL.
+        let mut list: Vec<Vec<u8>> = Vec::new();
+        for imm in [0u8, 1, 2, 3, 0xfe, 0x55] {
+            list.push(vec![0x66, 0x0f, 0xc6, 0xca, imm]); // shufpd xmm1, xmm2
+            list.push(vec![0x66, 0x0f, 0xc6, 0xc9, imm]); // shufpd xmm1, xmm1
+            list.push(vec![0x66, 0x0f, 0xc6, 0x0e, imm]); // shufpd xmm1, [rsi]
+            list.push(vec![0x66, 0x45, 0x0f, 0xc6, 0xd3, imm]); // shufpd xmm10, xmm11
+            list.push(vec![0xc5, 0xe9, 0xc6, 0xcb, imm]); // vshufpd xmm1, xmm2, xmm3
+            list.push(vec![0xc5, 0xe9, 0xc6, 0x0e, imm]); // vshufpd xmm1, xmm2, [rsi]
+        }
+        for imm in [0u8, 1, 2, 3, 0xf6] {
+            list.push(vec![0x66, 0x0f, 0x3a, 0x22, 0xc8, imm]); // pinsrd xmm1, eax
+            list.push(vec![0x66, 0x41, 0x0f, 0x3a, 0x22, 0xc9, imm]); // pinsrd xmm1, r9d
+            list.push(vec![0x66, 0x0f, 0x3a, 0x22, 0x4e, 0x04, imm]); // pinsrd xmm1, [rsi+4]
+            list.push(vec![0x66, 0x48, 0x0f, 0x3a, 0x22, 0xc8, imm]); // pinsrq xmm1, rax
+            list.push(vec![0x66, 0x4c, 0x0f, 0x3a, 0x22, 0x56, 0x08, imm]); // pinsrq xmm10, [rsi+8]
+            list.push(vec![0xc4, 0xe3, 0x69, 0x22, 0xc8, imm]); // vpinsrd xmm1, xmm2, eax
+            list.push(vec![0xc4, 0xe3, 0x69, 0x22, 0x4e, 0x04, imm]); // vpinsrd xmm1, xmm2, [rsi+4]
+        }
+        let data: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(37) ^ 0xa5).collect();
+        for ins in &list {
+            let mut code = ins.clone();
+            code.extend([0x0f, 0x05]);
+            assert_eq!(translate(&guest(&code, &data), CODE, false).map(|b| b.starts.len()), Some(1), "{ins:02x?}");
+            checked(&code, &data, &|c| {
+                c.reg[RSI] = DATA;
+                c.reg[RAX] = 0x1122_3344_5566_7788;
+                c.reg[9] = 0x99aa_bbcc_ddee_ff00;
+                for i in 0..16 {
+                    c.xmm[2 * i] = 0x0102_0304_0506_0708u64.wrapping_mul(i as u64 + 3);
+                    c.xmm[2 * i + 1] = 0xf1e2_d3c4_b5a6_9788u64.wrapping_add(i as u64 * 0x0101_0101_0101_0101);
+                }
+                c.ymm = [0x1111_2222_3333_4444; 32];
+            });
+        }
+        // VPINSRQ (W set) is the interpreter's.
+        assert!(translate(&guest(&[0xc4, 0xe3, 0xe9, 0x22, 0xc8, 1, 0x0f, 0x05], &[]), CODE, false).is_none());
+    }
+
+    #[test]
     fn moves_that_widen_and_constants() {
         let set = |c: &mut Cpu| {
             c.reg[RAX] = 0x1111_2222_3333_4444;
@@ -3951,7 +4045,7 @@ mod tests {
         }
         // Nor the instructions of the MMX registers, which these opcodes are without
         // 66h, nor the other shuffles behind PSHUFD's opcode.
-        for code in [&[0x0fu8, 0xfe, 0xca][..], &[0x0f, 0x72, 0xd1, 1], &[0xf3, 0x0f, 0x70, 0xca, 0], &[0xf2, 0x0f, 0x70, 0xca, 0], &[0x66, 0x0f, 0xc6, 0xca, 0]] {
+        for code in [&[0x0fu8, 0xfe, 0xca][..], &[0x0f, 0x72, 0xd1, 1], &[0xf3, 0x0f, 0x70, 0xca, 0], &[0xf2, 0x0f, 0x70, 0xca, 0]] {
             assert!(translate(&guest(code, &[]), CODE, true).is_none(), "{code:02x?}");
         }
     }

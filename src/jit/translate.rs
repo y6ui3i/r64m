@@ -61,7 +61,7 @@ fn host_aes() -> bool {
 /// AESENCLAST, AESDEC, AESDECLAST, PCLMULQDQ.
 fn is_three(op: u16) -> bool {
     // (And PABSB, PABSW, PABSD, and those of `one_of_the_hosts`: R129.)
-    matches!(op, 0x200 | 0x30f | 0x21c..=0x21e) || op >= 0x200 && one_of_the_hosts(op).is_some() || matches!(op, 0x2dc..=0x2df | 0x344) && host_aes()
+    matches!(op, 0x200 | 0x30f | 0x322 | 0x21c..=0x21e) || op >= 0x200 && one_of_the_hosts(op).is_some() || matches!(op, 0x2dc..=0x2df | 0x344) && host_aes()
 }
 
 /// A block as translated: its code, and for the instruction at each place in it where
@@ -377,7 +377,8 @@ fn sse_with(op: u16, pre: u8) -> bool {
         0x12a | 0x12c | 0x151 | 0x158..=0x15a | 0x15c..=0x15f => pre == 2 || pre == 3,
         // SHUFPS has no prefix; the packed integers have 66h (without it they are the
         // MMX registers', and PSHUFD is another shuffle with F3h and with F2h).
-        0x1c6 => pre == 0,
+        // (And SHUFPD, with 66h: R204.)
+        0x1c6 => pre <= 1,
         op if is_packed(op) => pre == 1,
         _ => false,
     }
@@ -515,7 +516,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
     };
     let (modrm, mut imm) = match op {
         // The shuffles and the shifts by a constant have a byte after the operand.
-        0x170..=0x173 | 0x1c6 | 0x30f | 0x344 => (true, 1),
+        0x170..=0x173 | 0x1c6 | 0x30f | 0x322 | 0x344 => (true, 1),
         _ if sse => (true, 0),
         // SHLD and SHRD by a constant (R123, R125).
         0x1a4 | 0x1ac => (true, 1),
@@ -535,7 +536,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
         0x83 | 0xc1 | 0x6b => (true, 1),
         // The arithmetic of the A register and a constant, and TEST of them.
         0x05 | 0x0d | 0x15 | 0x1d | 0x25 | 0x2d | 0x35 | 0x3d | 0xa9 => (false, whole),
-        0x50..=0x5f | 0x90 | 0x98 | 0x99 | 0xc3 | 0xc9 => (false, 0),
+        0x50..=0x5f | 0x90..=0x97 | 0x98 | 0x99 | 0xc3 | 0xc9 => (false, 0),
         // PREFETCH and its neighbours: hints.
         0x118 => (true, 0),
         0x68 | 0xe8 | 0xe9 | 0x180..=0x18f => (false, 4),
@@ -669,15 +670,19 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
         || (small && with_carry)
         || (f3 && !f3_ok)
         || (lock && !matches!(op, 0x1b1 | 0x87))
+        || (lock && register)
         || match op {
             // MOVS and STOS with a count only (R054), addresses of 64 bits, the
             // source in no segment.
             0xa5 | 0xab => !f3 || p67 || seg != 0,
             // XCHG and CMPXCHG of memory, at 32 and 64 bits (R054): each is one act
-            // of the host's.
-            0x87 | 0x1b1 => register || small,
-            // XCHG with R8.
-            0x90 => rex & 1 != 0,
+            // of the host's. XCHG of two registers too (R204), which is three moves.
+            0x87 => small,
+            0x1b1 => register || small,
+            // XCHG of the A register and another, at 32 and 64 bits (R204); 90h is
+            // one only with R8 (else it is NOP, at any width).
+            0x90 => small && rex & 1 != 0,
+            0x91..=0x97 => small,
             // The one field of C7h that is MOV.
             0xc7 => field != 0,
             // LEA of a register is not an instruction.
@@ -1545,6 +1550,20 @@ impl Emit<'_> {
 
     /// XCHG of memory and a register (R054): the host's swap, one act, as x86's is
     /// with or without LOCK. The flags are left.
+    /// XCHG of two registers (R204): three moves. Of one register and itself,
+    /// nothing, but that 32 bits lose the upper half.
+    fn exchange(&mut self, wide: bool, a: u8, b: u8) {
+        if a == b {
+            if !wide {
+                self.put(a64::mov(false, a, a));
+            }
+            return;
+        }
+        self.put(a64::mov(wide, T0, a));
+        self.put(a64::mov(wide, a, b));
+        self.put(a64::mov(wide, b, T0));
+    }
+
     fn swap(&mut self, wide: bool, reg: u8, dst: Rm) {
         self.host_address(dst);
         self.put(a64::swpal(wide, reg, T2, T1));
@@ -2070,6 +2089,15 @@ impl Emit<'_> {
             // SHUFPS: two elements of the register named by the constant, then two
             // of the operand. The odd ones of both and the even ones of both are one
             // instruction of the host's.
+            // SHUFPD (R204): one element of 64 bits of the first source, then one of
+            // the operand, each named by a bit of the constant.
+            0x1c6 if pre == 1 => {
+                let b = self.fsrc(ins.rm, FpSize::Q);
+                let by = ins.imm as u32;
+                self.put(a64::ins_d(V0, 0, v, by & 1));
+                self.put(a64::ins_d(V0, 1, b, by >> 1 & 1));
+                self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+            }
             0x1c6 => {
                 let b = self.fsrc(ins.rm, FpSize::Q);
                 let pick = |i: u32| ins.imm as u32 >> (2 * i) & 3;
@@ -2126,6 +2154,15 @@ impl Emit<'_> {
                 self.put(a64::movi_16b(V0, 0x8f));
                 self.put(a64::vlogic(VLogic::And, V0, V0, b));
                 self.put(a64::tbl(reg, v, V0));
+            }
+            // PINSRD and PINSRQ (R204): a general register or an integer in memory
+            // into the element the constant names, the rest the first source's.
+            0x322 => {
+                let src = self.operand(ins, ins.rm);
+                if v != reg {
+                    self.put(a64::vlogic(VLogic::Orr, reg, v, v));
+                }
+                self.put(a64::ins_from(wide, reg, ins.imm as u32 & if wide { 1 } else { 3 }, src));
             }
             // PALIGNR (R123): the first source above the operand, as 32 bytes, moved
             // right by the constant's count of bytes; the lowest 16 are the result.
@@ -3033,7 +3070,9 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
                 e.put(a64::arith_imm(true, false, false, RSP, RSP, 8, false));
                 e.put(a64::mov(true, reg, T0));
             }
-            0x90 | 0x11e | 0x11f | 0x118 => {}
+            // 90h with no register above it in REX is NOP; with one, XCHG (below).
+            0x90 if reg == 0 => {}
+            0x11e | 0x11f | 0x118 => {}
             0xc9 => {
                 // LEAVE: RSP is RBP, then RBP is popped. What is popped is read
                 // first: nothing is changed if it cannot be.
@@ -3161,7 +3200,12 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
                 ended = true;
             }
             0x1b1 => e.compare_and_swap(wide, reg, ins.rm),
-            0x87 => e.swap(wide, reg, ins.rm),
+            0x87 => match ins.rm {
+                Rm::Reg(d) => e.exchange(wide, reg, d),
+                _ => e.swap(wide, reg, ins.rm),
+            },
+            // XCHG of the A register and the opcode's (R204). 90h itself is NOP.
+            0x90..=0x97 => e.exchange(wide, 0, reg),
             0xa5 | 0xab => e.repeat(ins.op == 0xa5, bits, at, starts.len() - 1),
             // SHRD by a constant (R123): the register above the one written, as 64 or
             // 128 bits, moved right; the lowest 32 or 64 are the result. Where its
@@ -3496,7 +3540,7 @@ mod tests {
         no(&[0x0f, 0xa3, 0x18]); // BT of memory
         no(&[0x8d, 0xc0]); // LEA of a register
         no(&[0xc7, 0xf8, 0, 0, 0, 0]); // C7h's other field
-        no(&[0x41, 0x90]); // XCHG R8, RAX
+        no(&[0x66, 0x41, 0x90]); // XCHG R8W, AX: of 16 bits
         no(&[0x0f, 0x05]); // SYSCALL
         no(&[0x66, 0xff, 0xc0]); // INC of 16 bits
         no(&[0x67, 0xff, 0x00]); // INC through a 32-bit address
