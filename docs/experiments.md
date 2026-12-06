@@ -232,3 +232,4 @@ number passes the file's last, a new file is begun.
 - R203: a block that begins with a conditional jump (2026-12-06)
 - R204: the rows `cc1` and AES leave to the interpreter (2026-12-06)
 - R205: where `pyloop`'s cycles go when the same code lies elsewhere (2026-12-06)
+- R206: where glibc's `cc1` spends its time, beside box64's (2026-12-06)
