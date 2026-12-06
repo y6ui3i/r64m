@@ -560,6 +560,17 @@ pub fn ins_s(rd: u8, i: u32, rn: u8, j: u32) -> u32 {
     0x6e00_0400 | (i << 3 | 4) << 16 | j << 13 | r(rn) << 5 | r(rd)
 }
 
+/// 64-bit element `j` of `rn` to element `i` of `rd`, the other kept (R204).
+pub fn ins_d(rd: u8, i: u32, rn: u8, j: u32) -> u32 {
+    0x6e00_0400 | (i << 4 | 8) << 16 | j << 14 | r(rn) << 5 | r(rd)
+}
+
+/// A general register to element `i` of `rd`, of 32 bits or of 64, the rest kept
+/// (R204).
+pub fn ins_from(wide: bool, rd: u8, i: u32, rn: u8) -> u32 {
+    0x4e00_1c00 | (if wide { i << 4 | 8 } else { i << 3 | 4 }) << 16 | r(rn) << 5 | r(rd)
+}
+
 pub fn dup_s(rd: u8, rn: u8, j: u32) -> u32 {
     0x4e00_0400 | (j << 3 | 4) << 16 | r(rn) << 5 | r(rd)
 }
@@ -888,6 +899,12 @@ mod tests {
             (ins_s(16, 0, 2, 2), 0x6e044450, "mov v16.s[0], v2.s[2]"),
             (ins_s(16, 3, 17, 1), 0x6e1c2630, "mov v16.s[3], v17.s[1]"),
             (ins_s(1, 2, 2, 0), 0x6e140441, "mov v1.s[2], v2.s[0]"),
+            (ins_d(16, 0, 2, 1), 0x6e084450, "mov v16.d[0], v2.d[1]"),
+            (ins_d(1, 1, 17, 0), 0x6e180621, "mov v1.d[1], v17.d[0]"),
+            (ins_from(false, 1, 2, 3), 0x4e141c61, "mov v1.s[2], w3"),
+            (ins_from(false, 16, 0, 9), 0x4e041d30, "mov v16.s[0], w9"),
+            (ins_from(true, 1, 1, 3), 0x4e181c61, "mov v1.d[1], x3"),
+            (ins_from(true, 2, 0, 30), 0x4e081fc2, "mov v2.d[0], x30"),
             (dup_s(1, 2, 0), 0x4e040441, "dup v1.4s, v2.s[0]"),
             (dup_s(1, 17, 3), 0x4e1c0621, "dup v1.4s, v17.s[3]"),
             (vshift(VShift::Ushr, Lane::S, 1, 1, 7), 0x6f390421, "ushr v1.4s, v1.4s, #7"),
@@ -962,7 +979,7 @@ mod tests {
         for (ours, theirs, name) in cases {
             assert_eq!(ours, theirs, "{name}: {ours:08x}, the assembler {theirs:08x}");
         }
-        assert_eq!(cases.len(), 290);
+        assert_eq!(cases.len(), 296);
     }
 
     #[test]
