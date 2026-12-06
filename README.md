@@ -10,7 +10,7 @@ port of its code; what g64m found out is used, and the design begins again
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/bench-graviton-dark.svg">
-  <img alt="r64m beside QEMU's user mode and the same work built for arm64, on Graviton3: 2.0 to 4.8 times as fast as QEMU; 2.7 to 9.0 times as long as native" src="docs/bench-graviton-light.svg">
+  <img alt="r64m beside QEMU's user mode and the same work built for arm64, on Graviton3: 1.7 to 4.4 times as fast as QEMU; 2.8 to 10.9 times as long as native" src="docs/bench-graviton-light.svg">
 </picture>
 
 **Where it stands (2026-11-29).** Official images run unchanged by `docker run` alone:
@@ -25,35 +25,36 @@ it yet, and what does not run: [docs/images.md](docs/images.md).
 
 Beside QEMU 9.2.2's user mode (as Docker installs it) and beside the same work built
 for arm64, on AWS Graviton3 (c7g.large: no Rosetta, and no x86 order of memory in the
-processor), by the clock of whoever waits (2026-11-29, R093; no cache of translations):
+processor), by the clock of whoever waits (2026-12-06, R198; no cache of translations;
+r64m as the Ivy Bridge it says it is since R120):
 
 | work | native arm64 | r64m | QEMU | r64m against QEMU | against native |
 |---|---|---|---|---|---|
-| NetHack 3.6.7 built by `make` with GCC, one job | 110 s | 380 s | 881 s | 2.3 times as fast | 3.5 times as long |
-| one compilation (`cc1 -O2`) | 2.06 s | 5.73 s | 14.40 s | 2.5 | 2.8 |
-| `gcc` compiling and linking a small program | 0.031 s | 0.236 s | 0.671 s | 2.8 | 7.6 |
-| `python3` started and ended | 0.012 s | 0.111 s | 0.348 s | 3.1 | 9.0 |
-| nginx over TLS in front of FastAPI: the container's start to its first answer | 0.61 s | 1.68 s | 8.00 s | 4.8 | 2.7 |
-| the same: a request on a new connection | 3.8 ms | 10.8 ms | 32.8 ms | 3.0 | 2.8 |
-| the same: a request on a connection kept open | 1.09 ms | 4.52 ms | 9.01 ms | 2.0 | 4.1 |
+| NetHack 3.6.7 built by `make` with GCC, one job | 106 s | 328 s | 844 s | 2.6 times as fast | 3.1 times as long |
+| one compilation (`cc1 -O2`) | 2.00 s | 5.51 s | 13.89 s | 2.5 | 2.8 |
+| `gcc` compiling and linking a small program | 0.028 s | 0.248 s | 0.656 s | 2.6 | 8.9 |
+| `python3` started and ended | 0.011 s | 0.120 s | 0.335 s | 2.8 | 10.9 |
+| SHA-256 of 64 MB by OpenSSL (from Python) | 0.081 s | 0.473 s | 0.820 s | 1.7 | 5.8 |
+| AES-256 in counter mode over 64 MB (`openssl enc`) | 0.038 s | 0.164 s | 0.272 s | 1.7 | 4.3 |
+| nginx over TLS in front of FastAPI: the container's start to its first answer | 0.58 s | 1.72 s | 7.61 s | 4.4 | 3.0 |
+| the same: a request on a new connection | 3.6 ms | 10.6 ms | 31.4 ms | 3.0 | 2.9 |
+| the same: a request on a connection kept open | 1.02 ms | 4.53 ms | 8.19 ms | 1.8 | 4.4 |
 
-The aim is twice QEMU: six are past it, and the kept connection is on the line (1.99).
-How to measure it again: `cargo xtask bench --against qemu,native`
-([docs/bench.md](docs/bench.md)).
+The aim is twice QEMU: six are past it; the two OpenSSL works and the kept connection
+are not. The line beside native is three times its time (2026-12-03): the compilation
+and the TLS start and new connection are within it, the build on it; the farthest,
+where the speed work goes next, are Python's start (10.9), `gcc` on a small program
+(8.9), SHA-256 (5.8), the kept connection (4.4) and AES (4.3). QEMU's build is one run
+(the others were lost to an update of the host that cleared QEMU's registration). How
+to measure it again: `cargo xtask bench --against qemu,native`
+([docs/bench.md](docs/bench.md)), and the TLS race by
+[tools/graviton/tls.sh](tools/graviton/tls.sh).
 
-**These were measured before r64m said it is an Ivy Bridge** (R120, 2026-11-30), and
-not again since. The instructions added for that (SSE3 to AVX) are run by the
-interpreter and not yet translated, so a program that chooses them by CPUID is slower
-now, and where they are in a loop far slower: SHA-256 by OpenSSL took 51 s where it
-had taken 0.35 s, and QEMU 1.1 s (R122, on a Mac), until its twelve instructions
-were put into blocks (R123: 0.42 s). AES, the carry-less multiplication and SHA-1's
-rows followed (R125: AES and TLS are faster now than they were before CPUID was
-raised), and the scalar floats behind VEX (R126). The five works found slower are
-none of them slower than before now (R127). The vectors of 256 bits are not in
-blocks, other work that chooses by CPUID may still be found slow, and the rows above
-over TLS were not measured again. Until those
-instructions are in blocks, `--cpu=v1` (or `R64M_CPU=v1`) gives the CPU the table was
-measured with. Compilation and Python's start are unchanged (R121).
+box64 0.4.4, beside r64m on the same host, where it runs the image's programs: Python's
+start 0.175 s (r64m 1.5 times as fast), SHA-256 0.479 s (the same), AES 0.116 s (box64
+1.4 times as fast). It runs them its own way, on the host's libc in place of the
+image's, and only glibc programs: not Alpine's compiler, so not the builds
+([tools/graviton/box64-time.py](tools/graviton/box64-time.py), R198).
 
 On a MacBook Air (Apple M1, in the Docker VM; R030 and R067, before R068 to R092):
 NetHack's build 2.9 times QEMU (590 s under QEMU, 203 s), the TLS start 3.0, a new

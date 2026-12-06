@@ -221,3 +221,4 @@ number passes the file's last, a new file is begun.
 - R195: a jump taken straight to its block (2026-12-06)
 - R196: a block that goes on at a JMP's target (2026-12-06)
 - R197: the flags of a byte's or a word's arithmetic, an instruction fewer (2026-12-06)
+- R198: r64m beside native arm64 on Graviton again, and the README's graph (2026-12-06)

@@ -24,6 +24,14 @@ CPU, and two sides that are not an r64m but the work run as it is (R093):
   `docker run --privileged --rm tonistiigi/binfmt:qemu-v9.2.2 --install amd64`), and
   Rosetta in a Mac's Docker VM that uses it. r64m itself must not be the one
   registered (`cargo xtask uninstall`): r64m's side names it and needs no entry.
+  On an Ubuntu host, stop the timers of unattended upgrades for a long run
+  (`sudo systemctl stop apt-daily.timer apt-daily-upgrade.timer unattended-upgrades`):
+  an upgrade that restarts `systemd-binfmt` clears QEMU's entry, and every run after
+  it fails (R198). box64 does not go in QEMU's place this way: a static box64 ran
+  nothing in the image, and box64 asks `lscpu` at start, which in the container is an
+  x86-64 program given back to box64, without end (`BOX64_SYSINFO_CACHED=1` stops
+  that). [tools/graviton/box64-time.py](../tools/graviton/box64-time.py) times it on
+  the host instead.
 - `native`: the same work in the image's arm64 build (`r64m-bench:arm64`, made from
   the same Dockerfile; Python's by its arm64 digest), in a container of its own.
 
