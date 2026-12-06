@@ -2261,6 +2261,9 @@ impl Emit<'_> {
         let keeps = !matches!(kind, 7 | 8);
         let arith = matches!(kind, 0 | 5 | 7);
         if arith {
+            // Both at the top, by two moves the host makes side by side (not the
+            // second moved by the ADDS or SUBS itself, whose shifted operand is
+            // slower than the move it saves: R197).
             let sub = kind != 0;
             self.put(a64::lsl(false, T4, a, up));
             self.put(a64::lsl(false, T5, src, up));
@@ -2276,8 +2279,9 @@ impl Emit<'_> {
                 _ => Logic::And,
             };
             self.put(a64::logic(false, op, T4, a, src));
-            self.put(a64::lsl(false, T5, T4, up));
-            self.put(a64::logic(false, Logic::Ands, a64::ZR, T5, T5));
+            // Its flags: nought and the result moved to the top added, N and Z the
+            // result's, C and V nought, as ANDS leaves them (R197).
+            self.put(a64::arith(false, false, true, a64::ZR, a64::ZR, T4, up));
             self.flags = Some(HostFlags::Logic);
         }
         // To memory: the store first, then the record (the old value is still in T2).

@@ -950,6 +950,8 @@ mod tests {
             (stp_d(8, 9, 31, 96), 0x6d0627e8, "stp d8, d9, [sp, #96]"),
             (stp_d(14, 15, 31, 144), 0x6d093fee, "stp d14, d15, [sp, #144]"),
             (b_cond_bits(1, 5), 0x540000a1, "b.ne #20"),
+            (arith(false, true, true, 20, 20, 21, 24), 0x6b156294, "subs w20, w20, w21, lsl #24"),
+            (arith(false, false, true, 31, 31, 20, 24), 0x2b1463ff, "cmn wzr, w20, lsl #24"),
             (ldp_x(25, 26, 9, 0), 0xa9406939, "ldp x25, x26, [x9]"),
             (ldp_x(1, 2, 3, 504), 0xa95f8861, "ldp x1, x2, [x3, #504]"),
             (ldp_q(0, 1, 16, 0), 0xad400600, "ldp q0, q1, [x16]"),
@@ -960,7 +962,7 @@ mod tests {
         for (ours, theirs, name) in cases {
             assert_eq!(ours, theirs, "{name}: {ours:08x}, the assembler {theirs:08x}");
         }
-        assert_eq!(cases.len(), 288);
+        assert_eq!(cases.len(), 290);
     }
 
     #[test]

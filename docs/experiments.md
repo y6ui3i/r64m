@@ -220,3 +220,4 @@ number passes the file's last, a new file is begun.
 - R194: the lookup's two loads as one pair (2026-12-06)
 - R195: a jump taken straight to its block (2026-12-06)
 - R196: a block that goes on at a JMP's target (2026-12-06)
+- R197: the flags of a byte's or a word's arithmetic, an instruction fewer (2026-12-06)
