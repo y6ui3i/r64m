@@ -222,3 +222,4 @@ number passes the file's last, a new file is begun.
 - R196: a block that goes on at a JMP's target (2026-12-06)
 - R197: the flags of a byte's or a word's arithmetic, an instruction fewer (2026-12-06)
 - R198: r64m beside native arm64 on Graviton again, and the README's graph (2026-12-06)
+- R199: Python's start and `gcc` on a small program slower than R093 (2026-12-06)
