@@ -2966,7 +2966,7 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
                 let src = if small { e.small(&ins, reg, T0) } else { reg };
                 e.alu(8, &ins, ins.rm, src);
             }
-            0x81 | 0x83 if native => e.move_stack(field == 5, ins.imm),
+            0x81 | 0x83 if native => e.move_stack(field == 5, ins.imm, next),
             0x81 | 0x83 => match ins.rm {
                 // ADD, SUB and CMP of a register and a constant the host's instruction
                 // can carry, where no record is written here (which would want the
@@ -3535,7 +3535,10 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
         // with what `host_flags_of` says it leaves in the host's flags: that must be
         // what it did leave, or a jump after it was reasoned about wrongly.
         if matches!(flags_of(&ins), Flags::All | Flags::Carry) && !not_here {
-            assert!(e.flags == host_flags_of(&ins), "the host's flags after {:#x} at {at:#x}", ins.op);
+            // (Where the record was written and nothing was asked, the host's flags
+            // may be said to say nothing: what asks them then leaves the block.)
+            let unmade = e.flags.is_none() && !e.skip;
+            assert!(unmade || e.flags == host_flags_of(&ins), "the host's flags after {:#x} at {at:#x}", ins.op);
         }
         if not_here {
             e.w.truncate(before);
@@ -3835,7 +3838,7 @@ impl Emit<'_> {
     /// ADD or SUB of RSP and a constant (R214). Where neither the record nor the
     /// host's flags are wanted after it, the constant to RSP's register; else the
     /// flags and the record are of RSP as the number it is.
-    fn move_stack(&mut self, sub: bool, imm: i64) {
+    fn move_stack(&mut self, sub: bool, imm: i64, next: u64) {
         if self.skip && !self.host {
             let (down, by) = if imm < 0 { (!sub, imm.unsigned_abs()) } else { (sub, imm as u64) };
             if by < 4096 {
@@ -3846,6 +3849,21 @@ impl Emit<'_> {
                 self.constant(T3, by);
                 self.put(a64::arith(true, down, false, RSP, RSP, T3, 0));
             }
+        } else if !self.skip && !self.exact && self.returns(next) {
+            // The record alone (R216): what may read the flags is past a return,
+            // and reads the record. The host's flags are said to say nothing, so
+            // whatever asks them in this block after all is the interpreter's.
+            self.stack_value(REC_A);
+            self.constant(REC_B, imm as u64);
+            self.put(a64::movz(true, REC_KIND, ((if sub { REC_SUB } else { REC_ADD }) << 8 | 64) as u16, 0));
+            let (down, by) = if imm < 0 { (!sub, imm.unsigned_abs()) } else { (sub, imm as u64) };
+            if by < 4096 {
+                self.put(a64::arith_imm(true, down, false, RSP, RSP, by as u32, false));
+            } else {
+                self.put(a64::arith(true, sub, false, RSP, RSP, REC_B, 0));
+            }
+            self.flags = None;
+            return;
         } else {
             self.stack_value(T2);
             self.constant(T3, imm as u64);
@@ -3854,6 +3872,24 @@ impl Emit<'_> {
             self.put(a64::arith(true, sub, false, RSP, RSP, T3, 0));
         }
         self.flags = Some(if sub { HostFlags::Sub } else { HostFlags::Add });
+    }
+
+    /// Is what stands at `next` POPs into registers and then a RET, or a RET alone:
+    /// nothing that asks the host's flags before the block's end. Only whether the
+    /// host's flags are worth making rests on the answer (R216).
+    fn returns(&self, mut next: u64) -> bool {
+        for _ in 0..8 {
+            let (code, have) = self.m.code_at(next);
+            let Some(ins) = read(unsafe { std::slice::from_raw_parts(code, have) }, next) else {
+                return false;
+            };
+            match ins.op {
+                0xc3 => return true,
+                0x58..=0x5f => next = next.wrapping_add(ins.len as u64),
+                _ => return false,
+            }
+        }
+        false
     }
 }
 

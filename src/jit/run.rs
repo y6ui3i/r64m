@@ -1644,6 +1644,33 @@ mod tests {
     }
 
     #[test]
+    fn add_rsp_before_a_return() {
+        // R216. An ADD or a SUB of RSP and a constant with POPs and a RET after it
+        // writes the record of the flags and not the host's flags; what reads the
+        // flags after the return reads the record.
+        //   call f; setb al; call g; setnb bl; syscall
+        //   f: pop rcx; push rcx; push rcx; sub rsp, -8; ret
+        //   g: push rbx; sub rsp, 8; add rsp, 8; pop rbx; ret
+        let code = [
+            0xe8, 13, 0, 0, 0, 0x0f, 0x92, 0xc0, 0xe8, 13, 0, 0, 0, 0x0f, 0x93, 0xc3, 0x0f, 0x05, //
+            0x59, 0x51, 0x51, 0x48, 0x83, 0xec, 0xf8, 0xc3, //
+            0x53, 0x48, 0x83, 0xec, 0x08, 0x48, 0x83, 0xc4, 0x08, 0x5b, 0xc3,
+        ];
+        let m = guest(&code, &[]);
+        // Neither block makes the host's flags of RSP and the constant
+        // (`adds xzr, x25, x26` or `subs xzr, x25, x26`).
+        for at in [CODE + 18, CODE + 26] {
+            let b = translate(&m, at, false).unwrap();
+            assert_eq!(b.starts.len(), 5);
+            assert!(!b.words.iter().any(|&w| w & 0xbfff_ffff == 0xab1a_033f), "{at:#x}: {:08x?}", b.words);
+        }
+        let (c, _) = checked(&code, &[], &|c: &mut Cpu| {
+            (c.reg[RAX], c.reg[RBX], c.reg[4]) = (0, 0x7700, DATA + 2048);
+        });
+        assert_eq!((c.reg[RAX], c.reg[RBX], c.reg[4], c.steps), (1, 0x7701, DATA + 2048, 15));
+    }
+
+    #[test]
     fn exchanges_of_two_registers() {
         // R204. XCHG r/m, r of two registers (87h) and XCHG rAX, r (90h to 97h), at 32
         // and 64 bits, every pair: each a program that ends in SYSCALL, one after
