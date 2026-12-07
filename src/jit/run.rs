@@ -1404,9 +1404,10 @@ mod tests {
         //   mov rsp, rax; jmp +0; nop; nop; jmp +0; mov rsp, rbx; jmp +0; nop; syscall
         let code = [0x48, 0x89, 0xc4, 0xeb, 0x00, 0x90, 0x90, 0xeb, 0x00, 0x48, 0x89, 0xdc, 0xeb, 0x00, 0x90, 0x0f, 0x05];
         for exact in [true, false] {
-            for rax in [0x8000_0000_0000_0000, u64::MAX, 0x0100_0000_0060_0000] {
+            for rax in [0x8000_0000_0000_0000, u64::MAX, 0] {
                 let mut m = guest(&code, &[]);
-                let rax = if rax == 0x0100_0000_0060_0000 { m.size() } else { rax };
+                // (0 here for the first address past the memory's end.)
+                let rax = if rax == 0 { m.size() } else { rax };
                 let mut jit = Jit::new(exact, 1).unwrap();
                 let c = both(&mut jit, &mut m, CODE, &|c: &mut Cpu| (c.reg[RAX], c.reg[RBX]) = (rax, DATA + 64));
                 assert_eq!((c.reg[4], c.steps), (DATA + 64, 9));
@@ -1425,15 +1426,20 @@ mod tests {
         // What is not checked faults in the guard, and is the guest's fault there:
         // a push below the memory, a pop in its last page (never mapped), a return
         // from beyond its end.
-        let m = guest(&[0x90], &[]);
-        let size = m.size();
-        let cases: [(&[u8], u64, u64, Access, u64, u64); 3] = [
-            (&[0x90, 0x50, 0x0f, 0x05], 0, 0u64.wrapping_sub(8), Access::Write, CODE + 1, 0),
-            (&[0x90, 0x58, 0x0f, 0x05], size - 8, size - 8, Access::Read, CODE + 1, size - 8),
-            (&[0x48, 0x83, 0xc4, 0x10, 0xc3], size - 8, size + 8, Access::Read, CODE + 4, size + 8),
+        // (Each from the end of its own memory: how much is reserved is what the
+        // host gives, which is not the same for every one.)
+        let cases: [(&[u8], i64, i64, Access, u64); 3] = [
+            (&[0x90, 0x50, 0x0f, 0x05], 0, -8, Access::Write, CODE + 1),
+            (&[0x90, 0x58, 0x0f, 0x05], -8, 0, Access::Read, CODE + 1),
+            (&[0x48, 0x83, 0xc4, 0x10, 0xc3], -8, 16, Access::Read, CODE + 4),
         ];
-        for (code, rsp, at, access, rip, rsp_then) in cases {
+        for (code, rsp, moved, access, rip) in cases {
             let mut m = guest(code, &[]);
+            // RSP at the memory's beginning, or 8 below its end; the access is at
+            // RSP moved by so much, where RSP is found if the instruction moved it.
+            let rsp = if rsp < 0 { m.size().wrapping_add_signed(rsp) } else { 0 };
+            let at = rsp.wrapping_add_signed(moved);
+            let rsp_then = if moved > 0 { at } else { rsp };
             let mut jit = Jit::new(false, 1).unwrap();
             let mut c = Cpu::new(CODE, DATA + 4096);
             c.reg[4] = rsp;
