@@ -776,6 +776,7 @@ fn host_flags_of(ins: &Ins) -> Option<HostFlags> {
         0x19 | 0x1b | 0x29 | 0x2b | 0x39 | 0x3b | 0x1b1 => Some(HostFlags::Sub),
         0x09 | 0x0b | 0x21 | 0x23 | 0x31 | 0x33 | 0x85 => Some(HostFlags::Logic),
         0x81 | 0x83 => Some(match field {
+            7 if ins.size < 32 && compares_wide(ins.imm) => HostFlags::SubWide,
             0 | 2 => HostFlags::Add,
             3 | 5 | 7 => HostFlags::Sub,
             _ => HostFlags::Logic,
@@ -789,6 +790,12 @@ fn host_flags_of(ins: &Ins) -> Option<HostFlags> {
         0x12e | 0x12f => Some(HostFlags::Float),
         _ => None,
     }
+}
+
+/// Whether a CMP of 8 or 16 bits with this constant is the host's CMP or CMN of the
+/// operand with its sign carried up (R210): what those carry.
+fn compares_wide(imm: i64) -> bool {
+    (-4095..4096).contains(&imm)
 }
 
 /// A record of the flags that is not written by its instruction but, if at all, by the
@@ -817,10 +824,21 @@ enum Second {
 /// on a register with a register or a constant. Not where the two operands are one
 /// register and the result has taken its place.
 fn later_of(ins: &Ins) -> Option<Later> {
-    if ins.size < 32 {
-        return None;
-    }
     let field = ins.reg & 7;
+    // Of 8 and 16 bits (R210): CMP and TEST alone, of registers whose low bits the
+    // operand is (not AH and its like).
+    if ins.size < 32 {
+        let high = |r: u8| ins.size == 8 && !ins.rex && (4..8).contains(&r);
+        let ok = match (ins.op, ins.rm) {
+            (0x39 | 0x85, Rm::Reg(d)) | (0x3b, Rm::Reg(d)) => !high(d) && !high(ins.reg),
+            (0x81 | 0x83, Rm::Reg(d)) => field == 7 && !high(d),
+            (0xf7, Rm::Reg(d)) => field == 0 && !high(d),
+            _ => false,
+        };
+        if !ok {
+            return None;
+        }
+    }
     // (the kind among the opcodes 00h to 3Fh, the register written or compared, the
     // other operand)
     let (kind, a, b) = match (ins.op, ins.rm) {
@@ -1011,6 +1029,10 @@ enum HostFlags {
     Add,
     /// Of a SUBS: the host's carry is x86's turned over.
     Sub,
+    /// Of a SUBS of operands of 8 or 16 bits with their signs carried up to 32
+    /// (R210): zero, the carry (turned over) and "less" are x86's; the sign and
+    /// the overflow by themselves are not.
+    SubWide,
     /// Of an ANDS: carry and overflow are clear, as x86's are.
     Logic,
     /// Of an ADDS or SUBS of one for INC or DEC: zero, sign and overflow are x86's;
@@ -1060,12 +1082,14 @@ fn condition(cc: u8, flags: HostFlags) -> Option<Jump> {
         (5, Float) => Jump::If(Vs),
         // After INC and DEC the host's carry is not x86's, which they keep.
         (1 | 3, IncDec) => return None,
+        // The difference of two signs carried up does not overflow.
+        (0 | 4, SubWide) => return None,
         (0, _) => Jump::If(Vs),                     // overflow
-        (1, Sub) => Jump::If(Lo),                   // below: carry
+        (1, Sub | SubWide) => Jump::If(Lo),         // below: carry
         (1, Add) => Jump::If(Hs),
         (1, Logic) => Jump::Never,
         (2, _) => Jump::If(Eq),                     // equal
-        (3, Sub) => Jump::If(Ls),                   // below or equal: carry or zero
+        (3, Sub | SubWide) => Jump::If(Ls),         // below or equal: carry or zero
         (3, Add) => return None,
         (3, Logic) => Jump::If(Eq),
         (4, _) => Jump::If(Mi),                     // sign
@@ -2447,6 +2471,33 @@ impl Emit<'_> {
         }
     }
 
+    /// CMP of an operand of 8 or 16 bits and a constant `compares_wide` allows
+    /// (R210): the operand with its sign carried up to 32 bits, and the host's CMP
+    /// of it and the constant (CMN of the constant turned over, if it is below
+    /// nothing: the same flags). The record is of the operand and the constant, as
+    /// `alu_small` writes it.
+    fn compare_small(&mut self, ins: &Ins) {
+        let bits = ins.size;
+        let (a, signed) = match ins.rm {
+            Rm::Reg(d) => {
+                let a = self.small(ins, d, T2);
+                self.put(a64::sxt(false, T4, a, bits));
+                (a, T4)
+            }
+            Rm::Mem { base, index, disp } => {
+                let at = self.address(base, index, disp);
+                self.mem(if bits == 8 { Size::B } else { Size::H }, Op::LoadSigned, T2, at);
+                (T2, T2)
+            }
+        };
+        self.put(a64::arith_imm(false, ins.imm >= 0, true, a64::ZR, signed, ins.imm.unsigned_abs() as u32, false));
+        self.flags = Some(HostFlags::SubWide);
+        if !self.skip {
+            self.constant(T3, ins.imm as u64);
+            self.record(REC_SUB, bits, a, Some(T3));
+        }
+    }
+
     /// One of ADD, OR, AND, SUB, XOR, CMP (by its number among the opcodes 00h to
     /// 3Fh) or TEST (8), of `dst` and the register `src`, with its flags.
     fn alu(&mut self, kind: u8, ins: &Ins, dst: Rm, src: u8) {
@@ -2791,6 +2842,8 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
                     e.put(a64::arith_imm(wide, field != 0, true, to, d, ins.imm as u32, false));
                     e.flags = Some(if field == 0 { HostFlags::Add } else { HostFlags::Sub });
                 }
+                // CMP of 8 or 16 bits and a constant, by the host's own (R210).
+                _ if small && field == 7 && compares_wide(ins.imm) => e.compare_small(&ins),
                 _ => {
                     // The constant in T3: an address may need T1 and T5, a value T2.
                     e.constant(T3, ins.imm as u64);

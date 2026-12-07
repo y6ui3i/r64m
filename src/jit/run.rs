@@ -1290,6 +1290,87 @@ mod tests {
     }
 
     #[test]
+    fn comparisons_of_8_and_16_bits_before_every_condition() {
+        // R210. CMP of 8 and 16 bits with a constant (the host's CMP of the operand
+        // with its sign carried up), and CMP and TEST of registers whose record is
+        // left for the jump: each before every condition, and before SETcc, CMOVcc,
+        // ADC and SBB, which ask the host's flags too. RSI is DATA, where the operand
+        // in memory is; RAX and RBX the registers.
+        let compares: &[&[u8]] = &[
+            &[0x3c, 0x00], &[0x3c, 0x01], &[0x3c, 0x7f], &[0x3c, 0x80], &[0x3c, 0xff], // cmp al, imm8
+            &[0x80, 0xfb, 0x05], &[0x80, 0xfb, 0xfb], // cmp bl, 5; cmp bl, -5
+            &[0x80, 0xfc, 0x80], &[0x80, 0xfc, 0x01], // cmp ah, imm8
+            &[0x40, 0x80, 0xfe, 0x10], // cmp sil, 16
+            &[0x80, 0x3e, 0x00], &[0x80, 0x3e, 0x7f], &[0x80, 0x3e, 0x80], &[0x80, 0x3e, 0xff], // cmp byte [rsi], imm8
+            &[0x66, 0x83, 0x3e, 0x00], &[0x66, 0x83, 0x3e, 0x7f], &[0x66, 0x83, 0x3e, 0x80], &[0x66, 0x83, 0x3e, 0xff], // cmp word [rsi], imm8
+            &[0x66, 0x83, 0xf8, 0x01], &[0x66, 0x83, 0xf8, 0xff], // cmp ax, imm8
+            &[0x66, 0x3d, 0xff, 0x0f], &[0x66, 0x3d, 0x00, 0x10], &[0x66, 0x3d, 0x01, 0xf0], &[0x66, 0x3d, 0x00, 0xf0], // cmp ax, 4095; 4096; -4095; -4096
+            &[0x66, 0x3d, 0x00, 0x80], &[0x66, 0x81, 0x3e, 0xff, 0x7f], // cmp ax, 8000h; cmp word [rsi], 7fffh
+            &[0x38, 0xd8], &[0x3a, 0xc3], &[0x66, 0x39, 0xd8], &[0x38, 0xe3], // cmp al, bl; cmp al, bl; cmp ax, bx; cmp bl, ah
+            &[0x84, 0xd8], &[0x66, 0x85, 0xd8], &[0xa8, 0x80], &[0xf6, 0xc3, 0x81], &[0x66, 0xa9, 0x00, 0x80], // test
+        ];
+        // What reads the flags after it, each leaving its answer in EDX:
+        //   jcc taken; mov edx, 1; jmp end; taken: mov edx, 2; end: syscall
+        //   mov edx, 0 (not XOR, which would set the flags); setcc dl; syscall
+        //   mov edx, 1; mov ecx, 2; cmovcc edx, ecx; syscall     adc edx, 0; sbb edx, 0
+        let mut code = Vec::new();
+        let mut programs = Vec::new();
+        for compare in compares {
+            for cc in 0..16u8 {
+                programs.push(CODE + code.len() as u64);
+                code.extend_from_slice(compare);
+                code.extend([0x70 | cc, 7, 0xba, 1, 0, 0, 0, 0xeb, 5, 0xba, 2, 0, 0, 0, 0x0f, 0x05]);
+                programs.push(CODE + code.len() as u64);
+                code.extend([0xba, 0, 0, 0, 0]);
+                code.extend_from_slice(compare);
+                code.extend([0x0f, 0x90 | cc, 0xc2, 0x0f, 0x05]);
+                programs.push(CODE + code.len() as u64);
+                code.extend([0xba, 1, 0, 0, 0, 0xb9, 2, 0, 0, 0]);
+                code.extend_from_slice(compare);
+                code.extend([0x0f, 0x40 | cc, 0xd1, 0x0f, 0x05]);
+            }
+            for with_carry in [[0x83, 0xd2, 0x00], [0x83, 0xda, 0x00]] {
+                programs.push(CODE + code.len() as u64);
+                code.extend_from_slice(compare);
+                code.extend(with_carry);
+                code.extend([0x0f, 0x05]);
+            }
+        }
+        // Operands at every edge of 8 and of 16 bits, with other bits above them.
+        let values: &[u64] = &[0, 1, 5, 0x10, 0x7f, 0x80, 0x81, 0xfb, 0xff, 0x100, 0x0fff, 0x1000, 0x7fff, 0x8000, 0x8001, 0xf000, 0xf001, 0xffff, 0xdead_beef_0001_807f];
+        let mut m = guest(&code, &[]);
+        let mut jit = Jit::new(true, 1).unwrap();
+        let mut joined_m = guest(&code, &[]);
+        let mut joined = Jit::new(false, 1).unwrap();
+        for (i, &a) in values.iter().enumerate() {
+            let b = values[(i * 7 + 3) % values.len()];
+            m.write_u64(DATA, a).unwrap();
+            joined_m.write_u64(DATA, a).unwrap();
+            for &rip in &programs {
+                let set = |c: &mut Cpu| (c.reg[RAX], c.reg[RBX], c.reg[RSI]) = (a, b, DATA);
+                let c = both(&mut jit, &mut m, rip, &set);
+                assert_eq!(both(&mut joined, &mut joined_m, rip, &set).reg[RDX], c.reg[RDX], "at {:#x} with {a:#x}", rip - CODE);
+            }
+        }
+        assert!(jit.stats.checked as usize >= programs.len() * values.len() / 2);
+
+        // The comparison with a constant is the check of the address, the load with
+        // its sign and the host's CMP, where the jump after it writes the record if
+        // one is wanted; of a register, the sign carried up and the CMP. And a jump on
+        // the sign or the overflow after it is not translated.
+        let first = |code: &[u8]| {
+            let b = translate(&guest(code, &[]), CODE, false).unwrap();
+            b.starts[1].0 - b.starts[0].0
+        };
+        assert_eq!(first(&[0x80, 0x3e, 0x05, 0x74, 0x00, 0x31, 0xc0, 0x0f, 0x05]), 4); // cmp byte [rsi], 5; je; xor eax, eax
+        assert_eq!(first(&[0x3c, 0x05, 0x74, 0x00, 0x31, 0xc0, 0x0f, 0x05]), 2); // cmp al, 5; je; xor eax, eax
+        assert_eq!(first(&[0x66, 0x83, 0xf8, 0xff, 0x7c, 0x00, 0x31, 0xc0, 0x0f, 0x05]), 2); // cmp ax, -1; jl; xor eax, eax
+        let words = |code: &[u8]| translate(&guest(code, &[]), CODE, false).map(|b| (b.starts.len(), b.body));
+        assert_eq!(words(&[0x80, 0x3e, 0x05, 0x78, 0x00, 0x0f, 0x05]).map(|b| b.0), Some(1)); // ...; js
+        assert_eq!(words(&[0x3c, 0x05, 0x70, 0x00, 0x0f, 0x05]).map(|b| b.0), Some(1)); // cmp al, 5; jo
+    }
+
+    #[test]
     fn a_block_that_begins_with_a_conditional_jump() {
         // R203. The flags are set in one block and asked in the next:
         //   op; jmp +0; jcc taken; mov edx, 1; jmp end; taken: mov edx, 2; end: syscall
