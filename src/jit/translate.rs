@@ -2879,8 +2879,10 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
     // point 2): if one does, it is left at once for the interpreter, before its
     // first instruction. A loop that jumps to its own start looks each time round.
     // Only a block that a cycle of blocks must pass through keeps the look (R037):
-    // one with a jump or a call to an address not after itself, a return, or a jump
-    // through an operand. Whatever goes round for ever goes through one of those.
+    // one with a jump or a call to an address not after itself. Whatever goes round
+    // for ever goes through one of those, or through a return or a jump through an
+    // operand, which go by the table of blocks: while a signal waits the thread's
+    // table has every place empty, and such a block is left by its lookup (R224).
     let mut cycle = false;
     // The instruction about to be translated is the second of a pair of PUSHes or
     // POPs, or the RET after a POP, and the first did its store or load (R215).
@@ -2916,7 +2918,6 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
         let due_before = e.due;
         e.seg = if ins.op == 0x8d { 0 } else { ins.seg };
         cycle |= match ins.op {
-            0xc3 | 0xff => true,
             0xe8 | 0xe9 | 0xeb | 0x70..=0x7f | 0x180..=0x18f => ins.imm as u64 <= at,
             _ => false,
         };

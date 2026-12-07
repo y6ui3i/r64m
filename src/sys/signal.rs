@@ -87,8 +87,15 @@ pub(crate) extern "C" fn arrived(signal: libc::c_int, info: *mut libc::siginfo_t
     // A thread that was running generated code, or was about to, is told by the top
     // bit of its count of instructions, which its blocks test (R039).
     let registers = unsafe { &mut (*(context as *mut libc::ucontext_t)).uc_mcontext };
+    // And by its table of blocks, which becomes the one with every place empty
+    // (R224): a block that ends in a return or a jump through an operand has no
+    // test, and goes out to r64m by its lookup's miss.
     if crate::jit::runs_blocks(registers.pc as usize) {
         registers.regs[27] |= 1 << 63;
+        let none = unsafe { ((registers.regs[19] as *const u8).add(std::mem::offset_of!(Cpu, no_table)) as *const u64).read() };
+        if none != 0 {
+            registers.regs[28] = none;
+        }
     }
     // About to make a call that waits, and not yet in it: the call is not made.
     let routine = call_unless_noted as *const () as usize;

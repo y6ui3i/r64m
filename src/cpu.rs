@@ -80,6 +80,10 @@ pub struct Cpu {
     /// at by every block as it begins and between the interpreter's instructions
     /// (ADR 0019, point 2).
     pub kick: u32,
+    /// A table of blocks as large as the thread's own with every place empty, which
+    /// is its table while a signal waits (R224): every lookup then goes out to r64m.
+    /// Written before generated code is gone into; zero where there is no table.
+    pub no_table: u64,
     /// The upper 128 bits of each YMM register, two words each, low then high (the
     /// lower 128 are the XMM register). Last in the layout: generated code knows
     /// nothing of them.
@@ -138,6 +142,7 @@ impl Cpu {
             x87: x87::X87::new(),
             rep_whole: false,
             kick: 0,
+            no_table: 0,
             ymm: [0; 32],
             in_use: 0,
         }

@@ -219,6 +219,9 @@ pub struct Jit {
     /// chosen by an address's low bits, the address and where its block's code is. A
     /// place with no block holds an address no place is chosen by and `miss`.
     table: Box<[[u64; 2]]>,
+    /// A table of the same size with every place empty: the thread's table while a
+    /// signal waits for it (R224).
+    none: Box<[[u64; 2]]>,
     /// Where generated code has the instruction of each lookup that says the table's
     /// size, to be written again when it grows (R074); and how many addresses have
     /// been put out of the table since it last grew.
@@ -266,6 +269,7 @@ impl Jit {
         // An address with every bit set chooses the last place; whatever is asked of
         // an empty place, its code is the way out.
         self.table.fill([u64::MAX, self.miss]);
+        self.none = vec![[u64::MAX, self.miss]; self.table.len()].into_boxed_slice();
     }
 
     /// The place in a table of `len` places that an address chooses.
@@ -287,6 +291,7 @@ impl Jit {
                 table[Self::place(table.len(), rip)] = [rip, to];
             }
         }
+        self.none = vec![[u64::MAX, self.miss]; table.len()].into_boxed_slice();
         self.table = table;
         let word = translate::lookup_word(bits);
         for &at in &self.lookups {
@@ -316,6 +321,7 @@ impl Jit {
             hot: hot.max(1),
             from: 0,
             table: vec![[0, 0]; 1 << TABLE_BITS].into_boxed_slice(),
+            none: Box::default(),
             lookups: Vec::new(),
             put_out: 0,
             counted: Vec::new(),
@@ -641,6 +647,7 @@ impl Jit {
         }
         let expected = if self.check && alone { self.interpreted(id, c, m) } else { None };
         let start = self.timed.then(std::time::Instant::now);
+        c.no_table = self.none.as_ptr() as u64;
         let reason = unsafe { enter(c, self.blocks[id].code, m.base(), self.table.as_ptr()) };
         if let Some(start) = start {
             self.stats.running += start.elapsed().as_nanos() as u64;
@@ -896,7 +903,7 @@ impl Jit {
         let pad_map = (self.pads.capacity() * 17) as u64;
         let holds = (self.holds.capacity() * 13) as u64 + (self.writes.capacity() * 10) as u64;
         let known = (self.known.len() * 12) as u64;
-        let table = (self.table.len() * 16 + self.lookups.capacity() * 8) as u64;
+        let table = (self.table.len() * 32 + self.lookups.capacity() * 8) as u64;
         let all = code + records + starts + incoming + pads + pieces * 16 + places + pad_map + holds + known + table;
         eprintln!(
             "r64m: memory of thread {}: {} blocks, {} guest instructions, {} places known; code {code}, block records {records}, starts {starts}, incoming {incoming}, pads {pads}, {pieces} vectors, places {places}, pad map {pad_map}, pages {holds}, known {known}, table {table}; in all {all}",
@@ -4644,12 +4651,13 @@ mod tests {
         // A straight run, and a jump forward: no look.
         assert_ne!(begins(&[0x83, 0xc2, 0x01, 0x0f, 0x05]), look);
         assert_ne!(begins(&[0x83, 0xc2, 0x01, 0xeb, 0x02, 0x90, 0x90, 0x0f, 0x05]), look);
-        // A jump back to itself, a jump back to before itself, a return, a call
-        // through a register: each looks.
+        // A jump back to itself, a jump back to before itself: each looks.
         assert_eq!(begins(&[0x83, 0xea, 0x01, 0x75, 0xfb, 0x0f, 0x05]), look);
         assert_eq!(begins(&[0x83, 0xea, 0x01, 0xeb, 0xf0]), look);
-        assert_eq!(begins(&[0x83, 0xc2, 0x01, 0xc3]), look);
-        assert_eq!(begins(&[0x83, 0xc2, 0x01, 0xff, 0xd0]), look);
+        // A return, a call through a register: no look, since each goes by the
+        // table, which has every place empty while a signal waits (R224).
+        assert_ne!(begins(&[0x83, 0xc2, 0x01, 0xc3]), look);
+        assert_ne!(begins(&[0x83, 0xc2, 0x01, 0xff, 0xd0]), look);
         // A loop is left when the word is set, at its start, with what it had done.
         let code = [0x83, 0xc2, 0x01, 0x83, 0xeb, 0x01, 0x75, 0xf8, 0x0f, 0x05];
         let mut m = guest(&code, &[]);
@@ -4662,6 +4670,30 @@ mod tests {
         c.kick = 0;
         assert!(matches!(jit.run(&mut c, &mut m), Event::Syscall));
         assert_eq!((c.reg[RDX], c.reg[RBX]), (1000, 0));
+    }
+
+    #[test]
+    fn a_waiting_signal_makes_a_return_miss_the_table() {
+        // A loop that goes round by a return alone (RAX is its own start):
+        //   sub ebx, 1; jz out; push rax; ret; out: syscall
+        // Its block has no look (R224). Once the table has its place it goes round
+        // in generated code; with the thread's word set the way in gives it the
+        // table with every place empty, and it is out after one round.
+        let code = [0x83, 0xeb, 0x01, 0x74, 0x02, 0x50, 0xc3, 0x0f, 0x05];
+        let mut m = guest(&code, &[]);
+        assert_ne!(translate(&m, CODE, false).unwrap().words[0] & !(0x3fff << 5), a64::tbnz_top(27, 0));
+        let mut jit = Jit::new(false, 1).unwrap();
+        let mut c = Cpu::new(CODE, DATA + 4096);
+        (c.reg[RAX], c.reg[RBX]) = (CODE, 1000);
+        assert!(matches!(jit.run(&mut c, &mut m), Event::Syscall));
+        assert_eq!(c.reg[RBX], 0);
+        let Some(&Place::Block(id)) = jit.places.get(&CODE) else { panic!("no block at the loop's start") };
+        (c.rip, c.reg[RBX], c.kick) = (CODE, 1000, 1);
+        jit.run_block(id, &mut c, &mut m).unwrap();
+        assert_eq!((c.rip, c.reg[RBX]), (CODE, 999));
+        c.kick = 0;
+        jit.run_block(id, &mut c, &mut m).unwrap();
+        assert_eq!(c.reg[RBX], 0);
     }
 
     #[test]
