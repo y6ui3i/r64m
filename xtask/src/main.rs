@@ -290,6 +290,10 @@ fn suite(stage: &Path, image: &str, filter: &str, ways: &str) -> (bool, String) 
     if let Ok(seconds) = std::env::var("R64M_CASE_SECONDS") {
         c.args(["-e", &format!("R64M_CASE_SECONDS={seconds}")]);
     }
+    // Every case with `--strict-memory`, where asked (ADR 0024, point 6).
+    if std::env::var_os("R64M_STRICT").is_some() {
+        c.args(["-e", "R64M_STRICT=1"]);
+    }
     c.arg("-v").arg(format!("{}:/r:ro", stage.display()));
     c.args(["--entrypoint", "/r/container", image, filter]);
     let said = format!("xtask: {c:?}\n");

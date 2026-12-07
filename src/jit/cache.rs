@@ -94,6 +94,9 @@ fn build() -> Option<u64> {
     if crate::cpu::v1() {
         fnv(&mut h, b"v1");
     }
+    if super::translate::strict() {
+        fnv(&mut h, b"strict");
+    }
     Some(h)
 }
 
@@ -127,6 +130,10 @@ pub fn open(dir: &Path, program: &Path) {
     // to translate (R123).
     if crate::cpu::v1() {
         fnv(&mut h, b"v1");
+    }
+    // And blocks made with the checks of addresses are their own (ADR 0024).
+    if super::translate::strict() {
+        fnv(&mut h, b"strict");
     }
     let file = dir.join(format!("{h:016x}"));
     let bytes = map(&file).filter(|b| b.len() >= 16 && &b[..8] == MAGIC);

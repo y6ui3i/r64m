@@ -7,7 +7,10 @@
 //! after "$c " names a C program of `tests/c`, which is compiled once by the image's GCC
 //! and run (ADR 0023). A line "! waits WAY: WHY" after a case's command says that
 //! the case is known not to pass by that way yet (or by any: `all`) and what it
-//! waits for: it is shown as ignored, with the reason in its name, and not run. A case is run three
+//! waits for: it is shown as ignored, with the reason in its name, and not run. A line
+//! "! strict: WHY" there says that the case is run with `--strict-memory`: what it
+//! holds is what generated code does with the checks of addresses (ADR 0024). With
+//! `R64M_STRICT` set every case is run so. A case is run three
 //! ways (the interpreter, the JIT, the JIT with every block checked) and must give
 //! that output and that code each time.
 //!
@@ -100,6 +103,8 @@ struct Case {
     /// The ways it is known not to pass by yet (`all` for every way), each with
     /// what it waits for.
     waits: Vec<(String, String)>,
+    /// Run with `--strict-memory` (ADR 0024).
+    strict: bool,
     command: Vec<String>,
     output: Vec<u8>,
     code: i32,
@@ -114,7 +119,7 @@ fn cases(text: &str) -> Vec<Case> {
     for line in text.lines() {
         if let Some(script) = line.strip_prefix("$$ ") {
             assert!(now.is_none(), "a case without its end before: {line}");
-            now = Some(Case { file: None, waits: Vec::new(), command: vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()], output: Vec::new(), code: 0 });
+            now = Some(Case { file: None, waits: Vec::new(), strict: false, command: vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()], output: Vec::new(), code: 0 });
         } else if let Some(name) = line.strip_prefix("$c ") {
             assert!(now.is_none(), "a case without its end before: {line}");
             let text = C.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("no C program named {name} in the list")).1;
@@ -123,13 +128,15 @@ fn cases(text: &str) -> Vec<Case> {
             // most of the suites' time, and holds GCC, which the cases of `gcc`
             // hold already).
             let script = format!("cd {C_DIR} && ./{name}");
-            now = Some(Case { file: Some((format!("{C_DIR}/{name}.c"), text)), waits: Vec::new(), command: vec!["/bin/sh".to_string(), "-c".to_string(), script], output: Vec::new(), code: 0 });
+            now = Some(Case { file: Some((format!("{C_DIR}/{name}.c"), text)), waits: Vec::new(), strict: false, command: vec!["/bin/sh".to_string(), "-c".to_string(), script], output: Vec::new(), code: 0 });
         } else if let Some(command) = line.strip_prefix("$ ") {
             assert!(now.is_none(), "a case without its end before: {line}");
-            now = Some(Case { file: None, waits: Vec::new(), command: command.split(' ').map(String::from).collect(), output: Vec::new(), code: 0 });
+            now = Some(Case { file: None, waits: Vec::new(), strict: false, command: command.split(' ').map(String::from).collect(), output: Vec::new(), code: 0 });
         } else if let (Some(waits), Some(case)) = (line.strip_prefix("! waits "), now.as_mut().filter(|c| c.output.is_empty())) {
             let (way, why) = waits.split_once(": ").expect("`! waits WAY: WHY`");
             case.waits.push((way.to_string(), why.to_string()));
+        } else if let (Some(_), Some(case)) = (line.strip_prefix("! strict: "), now.as_mut().filter(|c| c.output.is_empty())) {
+            case.strict = true;
         } else if let (Some(code), true) = (line.strip_prefix("? "), now.is_some()) {
             let mut case = now.take().unwrap();
             case.code = code.parse().expect("an exit code");
@@ -215,7 +222,8 @@ fn run(case: &Case, way: &[&str]) -> Result<(), Failed> {
         compiled(path, text)?;
     }
     // In a group of its own, so that all it started can be ended with it.
-    let mut child = Command::new(r64m()).args(way).args(&case.command).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).spawn().map_err(|e| format!("r64m: {e}"))?;
+    let strict = case.strict || std::env::var_os("R64M_STRICT").is_some();
+    let mut child = Command::new(r64m()).args(way).args(strict.then_some("--strict-memory")).args(&case.command).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).spawn().map_err(|e| format!("r64m: {e}"))?;
     let (mut out, mut err) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
     let reads_out = std::thread::spawn(move || {
         let mut all = Vec::new();

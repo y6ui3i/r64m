@@ -376,6 +376,11 @@ fn main() {
     // What the interpreter still ran, by instruction: for deciding what to translate.
     let jit_why = option("--jit-why");
     // For measuring: counters in generated code, and what ran by kind (R076).
+    // Generated code looks at an address before it uses it (ADR 0024). Handed on
+    // to the programs this one starts, as every option before the program is.
+    if option("--strict-memory") {
+        jit::translate::STRICT.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     if option("--jit-count") {
         jit::translate::COUNTING.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -434,7 +439,7 @@ fn main() {
             mem.size().trailing_zeros(),
             mem.host_page() / 1024
         );
-        println!("usage: r64m [--cpu=v1] [--count] [--interpret | --jit-check] [--jit-now] [--jit-stats] [--jit-memory] [--calls] [--faults] [--quiet] [--profile] [--trace | --trace-xmm | --trace-ymm] program [arguments]");
+        println!("usage: r64m [--cpu=v1] [--count] [--interpret | --jit-check] [--jit-now] [--strict-memory] [--jit-stats] [--jit-memory] [--calls] [--faults] [--quiet] [--profile] [--trace | --trace-xmm | --trace-ymm] program [arguments]");
         return;
     };
     // The process's name is the program's, as the kernel gives it at `execve`: r64m

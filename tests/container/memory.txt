@@ -37,6 +37,7 @@ opened by the handler 1 times; the store's first half 4 of 4, second half 4 of 4
 a page closed again in the middle of a loop that writes it: opened 2 times, last byte 1
 ? 0
 $c far_addresses
+! strict: addresses that are not canonical reach a page by Arm's ignoring their top byte unless they are looked at first
 read of 0x8000000000010000: signal 11, code 128, at 0
 write of 0x8000000000010000: signal 11, code 128, at 0
 read of 0x100000000010000: signal 11, code 128, at 0
