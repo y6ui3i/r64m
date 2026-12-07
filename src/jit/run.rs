@@ -1671,6 +1671,75 @@ mod tests {
     }
 
     #[test]
+    fn without_the_checks_of_addresses() {
+        // ADR 0024, R220. Without `--strict-memory` no address is looked at before
+        // it is used. What is left: an address a little outside the guest's memory
+        // is in the 4 MB where nothing is mapped, the host refuses it, and the
+        // instruction is the interpreter's as it is with the checks.
+        //   mov rax, [rbx+8]; mov [rbx+16], rax; push rax; pop rcx; syscall
+        let code = [0x48, 0x8b, 0x43, 0x08, 0x48, 0x89, 0x43, 0x10, 0x50, 0x59, 0x0f, 0x05];
+        let m = guest(&code, &[0x11; 4096]);
+        let strict = translate(&m, CODE, false).unwrap();
+        let loose = with_loose(|| translate(&m, CODE, false).unwrap());
+        // (A check is two words, and the first access to an address has one.)
+        assert!(loose.words.len() + 2 <= strict.words.len(), "{} and {}", loose.words.len(), strict.words.len());
+        assert_eq!(loose.starts.len(), strict.starts.len());
+        // In the memory both do the same.
+        let run = |rbx: u64, rsp: u64, loose: bool| {
+            let go = || {
+                let mut m = guest(&code, &[0x11; 4096]);
+                let mut jit = Jit::new(false, 1).unwrap();
+                let mut c = Cpu::new(CODE, DATA + 4096);
+                (c.reg[RBX], c.reg[4]) = (rbx, rsp);
+                let stop = match jit.run(&mut c, &mut m) {
+                    Event::Stop(stop) => Some(stop),
+                    _ => None,
+                };
+                (stop, c.rip, c.reg[RAX], c.reg[cpu::RCX], c.reg[4], c.steps, jit.stats.faults)
+            };
+            if loose { with_loose(go) } else { go() }
+        };
+        let (inside, outside) = (run(DATA, DATA + 2048, true), run(DATA, DATA + 2048, false));
+        assert_eq!(inside, outside);
+        assert_eq!((inside.0, inside.2, inside.5), (None, 0x1111_1111_1111_1111, 5));
+        // A little below nothing, a little past the end, and RSP likewise: the
+        // same stop at the same instruction, by the host's fault and not a check.
+        let end = m.size();
+        for (rbx, rsp) in [(0u64.wrapping_sub(16), DATA + 2048), (0u64.wrapping_sub(1 << 20), DATA + 2048), (end - 8, DATA + 2048), (end + 4096, DATA + 2048), (DATA, 0u64.wrapping_sub(64)), (DATA, end + 64)] {
+            let (with, without) = (run(rbx, rsp, false), run(rbx, rsp, true));
+            assert!(with.0.is_some(), "{rbx:#x} {rsp:#x}: went on with the checks");
+            assert_eq!((with.0, with.1, with.2, with.3, with.4, with.5), (without.0, without.1, without.2, without.3, without.4, without.5), "{rbx:#x} {rsp:#x}");
+            // (With RSP outside the memory no block is begun at all: R208.)
+            assert!(without.6 >= 1 || rbx == DATA, "{rbx:#x} {rsp:#x}: no fault of the host's");
+        }
+
+        // MOVAPS from an address that is not a multiple of sixteen: x86's fault
+        // with the checks, and read as MOVUPS would read it without.
+        //   movaps xmm0, [rbx]; syscall
+        let code = [0x0f, 0x28, 0x03, 0x0f, 0x05];
+        let run = |loose: bool| {
+            let go = || {
+                let mut m = guest(&code, &[0x22; 4096]);
+                let mut jit = Jit::new(false, 1).unwrap();
+                let mut c = Cpu::new(CODE, DATA + 4096);
+                c.reg[RBX] = DATA + 8;
+                (matches!(jit.run(&mut c, &mut m), Event::Stop(_)), c.steps)
+            };
+            if loose { with_loose(go) } else { go() }
+        };
+        assert_eq!(run(false), (true, 0));
+        assert_eq!(run(true), (false, 2));
+    }
+
+    /// What `f` does on a thread that is without the checks of addresses.
+    fn with_loose<T>(f: impl FnOnce() -> T) -> T {
+        crate::jit::translate::LOOSE.set(true);
+        let got = f();
+        crate::jit::translate::LOOSE.set(false);
+        got
+    }
+
+    #[test]
     fn exchanges_of_two_registers() {
         // R204. XCHG r/m, r of two registers (87h) and XCHG rAX, r (90h to 97h), at 32
         // and 64 bits, every pair: each a program that ends in SYSCALL, one after

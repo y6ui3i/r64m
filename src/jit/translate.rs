@@ -283,6 +283,24 @@ pub fn lookup_word(bits: u32) -> u32 {
     a64::ubfx(T1, T0, 0, bits)
 }
 
+/// Whether generated code looks at an address before it uses it (ADR 0024): the
+/// checks of R143, R208 and R119, written only with `--strict-memory`. The unit
+/// tests have them, but for a thread that says it is without (`LOOSE`).
+pub static STRICT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(cfg!(test));
+
+#[cfg(test)]
+thread_local! {
+    pub static LOOSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn strict() -> bool {
+    #[cfg(test)]
+    if LOOSE.get() {
+        return false;
+    }
+    STRICT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// For `--jit-count` (R076): whether blocks are written with counters, and the
 /// counters, each a word of memory that generated code adds one to. A block has one
 /// at its beginning and one at each way out before its last instruction.
@@ -1242,6 +1260,8 @@ struct Emit<'a> {
     /// RSP may have been written since it was last known to be within the guest's
     /// memory (R208): it is checked before the block can go on to another.
     due: bool,
+    /// Addresses are looked at before they are used (`strict`, ADR 0024).
+    strict: bool,
     /// RSP's host register holds RSP itself, not the host's address (R214): only
     /// between the two instructions that take the base off and put it on again,
     /// around an instruction of registers alone that can leave by no way out.
@@ -1610,6 +1630,9 @@ impl Emit<'_> {
     /// there the host faults, and the interpreter has the instruction as here.
     fn held(&mut self, at: u8) {
         debug_assert!(at != RSP || self.plain, "RSP's register is not the guest's address");
+        if !self.strict {
+            return;
+        }
         let made = if at < 16 {
             Some(Made::Reg(at, 0))
         } else {
@@ -1645,7 +1668,8 @@ impl Emit<'_> {
     /// `at`, the block's `n`th: outside it, the block is left there for the
     /// interpreter, as by any way out from inside.
     fn settle(&mut self, at: u64, n: usize) {
-        if !self.due {
+        if !self.due || !self.strict {
+            self.due = false;
             return;
         }
         let bits = self.m.size().trailing_zeros();
@@ -1949,6 +1973,9 @@ impl Emit<'_> {
     /// of that (R119). Nothing is changed before, and the host's flags are not
     /// touched.
     fn at_a_multiple(&mut self, a: u8) {
+        if !self.strict {
+            return;
+        }
         let (at, n) = self.now;
         self.put(a64::ubfx(T5, a, 0, 4));
         self.bails.push((self.w.len(), at, n));
@@ -2843,7 +2870,7 @@ fn emptied<T>(v: &mut Vec<T>) -> Vec<T> {
 /// than one thread: every load and store of the guest's memory keeps x86's order
 /// between threads.
 pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut Spare) -> Option<Built> {
-    let mut e = Emit { w: emptied(&mut spare.words), ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), now: (0, 0), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, plain: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new), idle: Vec::new() };
+    let mut e = Emit { w: emptied(&mut spare.words), ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), now: (0, 0), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, strict: strict(), plain: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new), idle: Vec::new() };
     let mut starts = emptied(&mut spare.starts);
     let mut taken: Vec<Taken> = Vec::new();
     let mut sse = false;
@@ -3709,6 +3736,9 @@ impl Emit<'_> {
     /// the instruction is the interpreter's if it is outside.
     fn stack_held(&mut self, disp: i64) {
         debug_assert!(disp.unsigned_abs() <= NEAR && !self.plain);
+        if !self.strict {
+            return;
+        }
         if let Some(word) = self.checked[RSP as usize].filter(|&word| word <= self.ins_start)
             && self.moved_since(word, RSP).is_some_and(|moved| (disp + moved).unsigned_abs() <= NEAR)
         {
@@ -3785,6 +3815,9 @@ impl Emit<'_> {
             At::Guest(a) => return self.at_a_multiple(a),
             At::Slot(disp) => disp,
         };
+        if !self.strict {
+            return;
+        }
         let (at, n) = self.now;
         let from = if disp & 15 == 0 {
             RSP
