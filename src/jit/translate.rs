@@ -361,7 +361,7 @@ enum Rm {
 }
 
 /// One instruction as read: enough of it to translate, or it is not read at all.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 struct Ins {
     /// The opcode; one behind 0Fh has 100h added.
     op: u16,
@@ -501,48 +501,6 @@ fn sse_spends_flags(op: u16) -> bool {
 /// `size` 8 (00h as 01h, 88h as 89h, F6h as F7h and so on), so that what follows has
 /// one opcode for each instruction.
 fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
-    // What was read is remembered (R219): the same address with the same fifteen
-    // bytes is the same instruction, since none is longer and nothing but the
-    // bytes, the address and `--cpu` is looked at. (Fifteen is what `Mem::code_at`
-    // gives where the code does not end sooner.)
-    let v1 = crate::cpu::v1();
-    let Some(first) = bytes.first_chunk::<15>() else {
-        return read_anew(bytes, rip);
-    };
-    let mut sixteen = [0u8; 16];
-    sixteen[..15].copy_from_slice(first);
-    let bytes16 = u128::from_le_bytes(sixteen);
-    READ.with(|kept| {
-        // (Nothing here asks for `read` again: the one borrow at a time is this.)
-        let kept = unsafe { &mut *kept.get() };
-        let place = &mut kept[(rip ^ rip >> 10) as usize & (PLACES - 1)];
-        if place.full && place.rip == rip && place.bytes == bytes16 && place.v1 == v1 {
-            return place.ins.clone();
-        }
-        let ins = read_anew(first, rip);
-        *place = Kept { full: true, v1, rip, bytes: bytes16, ins: ins.clone() };
-        ins
-    })
-}
-
-/// One answer of `read` that is kept: for which address and which bytes.
-struct Kept {
-    full: bool,
-    v1: bool,
-    rip: u64,
-    bytes: u128,
-    ins: Option<Ins>,
-}
-
-const PLACES: usize = 1024;
-
-thread_local! {
-    static READ: std::cell::UnsafeCell<[Kept; PLACES]> =
-        const { std::cell::UnsafeCell::new([const { Kept { full: false, v1: false, rip: 0, bytes: 0, ins: None } }; PLACES]) };
-}
-
-/// `read`, with nothing remembered.
-fn read_anew(bytes: &[u8], rip: u64) -> Option<Ins> {
     let mut at = 0;
     let mut next = |n: usize| -> Option<u64> {
         let b = bytes.get(at..at + n)?;
@@ -3955,38 +3913,6 @@ impl Emit<'_> {
 
 #[cfg(test)]
 mod tests {
-    /// R219: what was read is remembered for its address and its bytes, and other
-    /// bytes at the same address are read anew.
-    #[test]
-    fn what_was_read_is_remembered_by_its_bytes() {
-        use super::{read, read_anew};
-        let at = 0x40_1000;
-        // mov rax, [rbx+8]; add eax, 1; an opcode that is not translated (HLT).
-        let mut code = [0u8; 32];
-        code[..4].copy_from_slice(&[0x48, 0x8b, 0x43, 0x08]);
-        for _ in 0..2 {
-            assert_eq!(read(&code, at), read_anew(&code, at));
-            assert_eq!(read(&code, at).map(|i| (i.op, i.len)), Some((0x8b, 4)));
-        }
-        code[..3].copy_from_slice(&[0x83, 0xc0, 0x01]);
-        assert_eq!(read(&code, at).map(|i| (i.op, i.len, i.imm)), Some((0x83, 3, 1)));
-        code[0] = 0xf4;
-        assert_eq!(read(&code, at), None);
-        assert_eq!(read(&code, at), None);
-        // The same bytes elsewhere: a jump's constant is where it goes.
-        code[..2].copy_from_slice(&[0xeb, 0x10]);
-        assert_eq!(read(&code, at).map(|i| i.imm), Some(0x40_1012));
-        assert_eq!(read(&code, at + 1024).map(|i| i.imm), Some(0x40_1412));
-        assert_eq!(read(&code, at).map(|i| i.imm), Some(0x40_1012));
-        // Fifteen bytes, as the memory gives them: remembered.
-        assert_eq!(read(&code[..15], at).map(|i| i.imm), Some(0x40_1012));
-        let kept = super::READ.with(|kept| unsafe { (&(*kept.get()))[(at ^ at >> 10) as usize & (super::PLACES - 1)].full });
-        assert!(kept);
-        // Fewer than fifteen bytes to be had: read as before.
-        assert_eq!(read(&code[..2], at).map(|i| i.imm), Some(0x40_1012));
-        assert_eq!(read(&code[..1], at), None);
-    }
-
     /// R146: the registers a host instruction may write, as the checks of
     /// addresses are taken back by them. Never fewer than it writes.
     #[test]
