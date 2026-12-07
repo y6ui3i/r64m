@@ -249,3 +249,4 @@ number passes the file's last, a new file is begun.
 - R220: the checks of addresses only where asked for (2026-12-07)
 - R221: how often a block comes to memory by the same register (2026-12-08)
 - R222: the look a block begins with, by why it is there (2026-12-08)
+- R223: R221's and R222's counts taken again on glibc's `cc1` (2026-12-08)
