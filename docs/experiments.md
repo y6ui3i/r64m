@@ -236,3 +236,4 @@ number passes the file's last, a new file is begun.
 - R207: what calls and returns run, and what the held address costs in time (2026-12-07)
 - R208: RSP held from one block to the next (2026-12-07)
 - R209: the checks that are left, by register, and how many the way there had already made (2026-12-07)
+- R210: a comparison of 8 or 16 bits with a constant, as the host compares (2026-12-07)
