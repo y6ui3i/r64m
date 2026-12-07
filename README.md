@@ -243,12 +243,26 @@ target/release/r64m program               # run an x86-64 program, by the JIT
 target/release/r64m --interpret program   # by the interpreter alone
 target/release/r64m --jit-check program   # by the JIT, every block checked against the interpreter
 target/release/r64m --trace program       # the registers after every instruction (the interpreter)
+target/release/r64m --strict-memory program   # by the JIT, every address looked at before it is used
 ```
 
 With nothing said r64m runs a program by its JIT (since 2026-11-27; `--jit`, which
 asked for it until then, is still taken). Programs that need files of their own, a
 dynamic linker among them, are run where those files are: in the image's container,
 as the next section has it.
+
+**Addresses outside a program's memory.** Translated code does not look at an
+address before it uses it ([0024](docs/adr/0024-the-checks-of-addresses-are-asked-for.md)).
+A program that is right is run as the real machine runs it. One that is wrong
+already, by a pointer far outside its memory, is not always stopped where the real
+machine stops it: such an address is refused where the host refuses it (the 4 MB
+before and after the memory always, so a little below zero or past the end is
+SIGSEGV as it should be), but it may fall on memory r64m itself has, or, differing
+from a good address only in its top byte, reach the page the rest of it names; and
+MOVAPS and its kind do not fault at an address that is not a multiple of sixteen.
+`--strict-memory` writes the checks that make all of these the real machine's
+faults, at two host instructions for most accesses to memory: for telling a
+program's wild pointer from a fault of r64m's own.
 
 Everything here is Rust; nothing is added in another language (0012), but for
 tests that are programs for a guest, which may be files in C (`tests/c`) or Python
