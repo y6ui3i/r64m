@@ -247,3 +247,4 @@ number passes the file's last, a new file is begun.
 - R218: the instructions outside the blocks, by what runs them (2026-12-07)
 - R219: an instruction read once is remembered (2026-12-07)
 - R220: the checks of addresses only where asked for (2026-12-07)
+- R221: how often a block comes to memory by the same register (2026-12-08)
