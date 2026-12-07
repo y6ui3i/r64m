@@ -244,3 +244,4 @@ number passes the file's last, a new file is begun.
 - R215: two PUSHes or two POPs as one pair (2026-12-07)
 - R216: `ADD RSP` before a return, without the host's flags (2026-12-07)
 - R217: the count counts what runs (2026-12-07)
+- R218: the instructions outside the blocks, by what runs them (2026-12-07)
