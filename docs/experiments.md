@@ -241,3 +241,4 @@ number passes the file's last, a new file is begun.
 - R212: where making a block's time goes (2026-12-07)
 - R213: where box64's code is shorter, by kind of instruction (2026-12-07)
 - R214: RSP held as the host's address (2026-12-07)
+- R215: two PUSHes or two POPs as one pair (2026-12-07)
