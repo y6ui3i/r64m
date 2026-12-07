@@ -239,3 +239,4 @@ number passes the file's last, a new file is begun.
 - R210: a comparison of 8 or 16 bits with a constant, as the host compares (2026-12-07)
 - R211: what the interpreter runs in `cc1`, by turns (2026-12-07)
 - R212: where making a block's time goes (2026-12-07)
+- R213: where box64's code is shorter, by kind of instruction (2026-12-07)
