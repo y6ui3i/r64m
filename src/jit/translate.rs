@@ -501,14 +501,17 @@ fn sse_spends_flags(op: u16) -> bool {
 /// `size` 8 (00h as 01h, 88h as 89h, F6h as F7h and so on), so that what follows has
 /// one opcode for each instruction.
 fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
-    // What was read is remembered (R219): the same address with the same sixteen
-    // bytes is the same instruction, since none is longer than fifteen and nothing
-    // but the bytes, the address and `--cpu` is looked at.
+    // What was read is remembered (R219): the same address with the same fifteen
+    // bytes is the same instruction, since none is longer and nothing but the
+    // bytes, the address and `--cpu` is looked at. (Fifteen is what `Mem::code_at`
+    // gives where the code does not end sooner.)
     let v1 = crate::cpu::v1();
-    let Some(first) = bytes.first_chunk::<16>() else {
+    let Some(first) = bytes.first_chunk::<15>() else {
         return read_anew(bytes, rip);
     };
-    let bytes16 = u128::from_le_bytes(*first);
+    let mut sixteen = [0u8; 16];
+    sixteen[..15].copy_from_slice(first);
+    let bytes16 = u128::from_le_bytes(sixteen);
     READ.with(|kept| {
         // (Nothing here asks for `read` again: the one borrow at a time is this.)
         let kept = unsafe { &mut *kept.get() };
@@ -516,7 +519,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
         if place.full && place.rip == rip && place.bytes == bytes16 && place.v1 == v1 {
             return place.ins.clone();
         }
-        let ins = read_anew(bytes, rip);
+        let ins = read_anew(first, rip);
         *place = Kept { full: true, v1, rip, bytes: bytes16, ins: ins.clone() };
         ins
     })
@@ -3975,7 +3978,11 @@ mod tests {
         assert_eq!(read(&code, at).map(|i| i.imm), Some(0x40_1012));
         assert_eq!(read(&code, at + 1024).map(|i| i.imm), Some(0x40_1412));
         assert_eq!(read(&code, at).map(|i| i.imm), Some(0x40_1012));
-        // Fewer than sixteen bytes to be had: read as before.
+        // Fifteen bytes, as the memory gives them: remembered.
+        assert_eq!(read(&code[..15], at).map(|i| i.imm), Some(0x40_1012));
+        let kept = super::READ.with(|kept| unsafe { (&(*kept.get()))[(at ^ at >> 10) as usize & (super::PLACES - 1)].full });
+        assert!(kept);
+        // Fewer than fifteen bytes to be had: read as before.
         assert_eq!(read(&code[..2], at).map(|i| i.imm), Some(0x40_1012));
         assert_eq!(read(&code[..1], at), None);
     }
