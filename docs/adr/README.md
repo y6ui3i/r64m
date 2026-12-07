@@ -35,3 +35,4 @@ Each file has: **Status** (accepted, or replaced by which), **Context**, **Decis
 | [0020](0020-what-done-means.md) | What done means: it runs in unchanged images, it is twice QEMU by the client's clock, a list of images is compatible; the primitives are a tool |
 | [0021](0021-translations-kept-across-processes.md) | Translations kept from one process to the next: in memory shared by a process tree, or in a directory named by `R64M_CACHE` |
 | [0022](0022-every-instruction-of-ivy-bridge.md) | Every instruction an Ivy Bridge has, in the interpreter first and held to the real machine; then CPUID says Ivy Bridge (an option names another CPU), and the JIT takes what is counted as slow |
+| [0024](0024-the-checks-of-addresses-are-asked-for.md) | The checks of addresses are asked for (`--strict-memory`), not given |

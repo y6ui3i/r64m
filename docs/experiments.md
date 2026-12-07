@@ -246,3 +246,4 @@ number passes the file's last, a new file is begun.
 - R217: the count counts what runs (2026-12-07)
 - R218: the instructions outside the blocks, by what runs them (2026-12-07)
 - R219: an instruction read once is remembered (2026-12-07)
+- R220: the checks of addresses only where asked for (2026-12-07)
