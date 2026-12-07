@@ -106,6 +106,95 @@ enum Made {
     Const(u64),
 }
 
+/// Where an operand in memory is (R214): at an address in the guest that a register
+/// holds, or at RSP and a constant, reached from RSP's own register.
+#[derive(Clone, Copy)]
+enum At {
+    Guest(u8),
+    Slot(i64),
+}
+
+/// How RSP is named by an instruction as a register (R214), not as the base of an
+/// address: not at all; in a way that is translated with RSP's register as it is;
+/// by registers alone, done between taking the base off and putting it on; or in a
+/// way that is the interpreter's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stack {
+    No,
+    Native,
+    Between,
+    Refuse,
+}
+
+/// Whether RSP is the register an instruction's `reg` names, and its operand.
+/// (Without REX the fourth register of 8 bits is AH. A vector instruction's are XMM
+/// registers but for the few that take or give a general one.)
+fn names_rsp(ins: &Ins) -> (bool, bool) {
+    let op = ins.op;
+    let vector = is_sse(op) || ins.vex || op >= 0x200;
+    let reg = ins.reg == RSP
+        && if vector {
+            matches!(op, 0x12c | 0x1d7)
+        } else {
+            (ins.rex || ins.size != 8)
+                && matches!(
+                    op,
+                    0x01..=0x3b | 0x50..=0x5f | 0x63 | 0x69 | 0x6b | 0x85 | 0x87 | 0x89 | 0x8b | 0x8d | 0x91..=0x97 | 0xb8..=0xbf
+                        | 0x140..=0x14f | 0x1a3 | 0x1a4 | 0x1ab | 0x1ac | 0x1af | 0x1b1 | 0x1b3 | 0x1b6 | 0x1b7 | 0x1bb..=0x1bf | 0x1c8..=0x1cf
+                )
+        };
+    let rm = matches!(ins.rm, Rm::Reg(RSP))
+        && if vector {
+            matches!(op, 0x12a | 0x16e | 0x322) || op == 0x17e && ins.pre == 1
+        } else {
+            ins.rex || !(ins.size == 8 || matches!(op, 0x1b6 | 0x1be))
+        };
+    (reg, rm)
+}
+
+fn stack_use(ins: &Ins) -> Stack {
+    let (reg, rm) = names_rsp(ins);
+    if !reg && !rm {
+        return Stack::No;
+    }
+    let (op, field, wide) = (ins.op, ins.reg & 7, ins.size == 64);
+    let native = match op {
+        // PUSH RSP.
+        0x50..=0x57 => true,
+        // MOV to and from RSP, LEA into it, ADD and SUB of it and a constant, at 64
+        // bits; CMP with it.
+        0x89 | 0x8b => wide && !(reg && rm),
+        0x8d => wide,
+        0x81 | 0x83 => wide && matches!(field, 0 | 5),
+        0x39 | 0x3b => ins.size >= 32 && !(reg && rm),
+        _ => false,
+    };
+    if native {
+        return Stack::Native;
+    }
+    // What can leave by no way out: no operand in memory, no carry to be found, no
+    // division.
+    let between = matches!(ins.rm, Rm::Reg(_))
+        && ins.size >= 32
+        && match op {
+            0x01 | 0x03 | 0x09 | 0x0b | 0x21 | 0x23 | 0x29 | 0x2b | 0x31 | 0x33 | 0x39 | 0x3b | 0x85 | 0x89 | 0x8b | 0xb8..=0xbf | 0xc7 => true,
+            // XCHG of two registers: three moves.
+            0x87 | 0x91..=0x97 => true,
+            0x81 | 0x83 => !matches!(field, 2 | 3),
+            0xf7 => field == 0,
+            _ => false,
+        };
+    if between { Stack::Between } else { Stack::Refuse }
+}
+
+fn fp_scale(size: FpSize) -> u32 {
+    match size {
+        FpSize::S => 2,
+        FpSize::D => 3,
+        FpSize::Q => 4,
+    }
+}
+
 /// The address a check's way out loads from (R149), with the instruction's number in
 /// the block in its low bits: bits 52 to 55 are set, so no host has it.
 pub const CHECKED: u64 = 0x00f0 << 48;
@@ -1151,6 +1240,10 @@ struct Emit<'a> {
     /// RSP may have been written since it was last known to be within the guest's
     /// memory (R208): it is checked before the block can go on to another.
     due: bool,
+    /// RSP's host register holds RSP itself, not the host's address (R214): only
+    /// between the two instructions that take the base off and put it on again,
+    /// around an instruction of registers alone that can leave by no way out.
+    plain: bool,
     /// The stretches of `w` that each as a whole add a constant to RSP (ADD and SUB
     /// of RSP and a constant, whose host's instructions may set the flags and take
     /// the constant from a register): where each begins and ends, and the constant.
@@ -1296,6 +1389,11 @@ impl Emit<'_> {
 
     fn address_in_segment(&mut self, base: Option<u8>, index: Option<(u8, u32)>, disp: i64) -> u8 {
         let mut at = base;
+        // RSP's register holds the host's address (R214): the number, in T1.
+        if base == Some(RSP) && !self.plain {
+            self.stack_value(T1);
+            at = Some(T1);
+        }
         if let Some((i, scale)) = index {
             match at {
                 Some(b) => self.put(a64::arith(true, false, false, T1, b, i, scale)),
@@ -1506,6 +1604,7 @@ impl Emit<'_> {
     /// the memory if it is outside it, where nothing is ever mapped (`mem::GUARD`):
     /// there the host faults, and the interpreter has the instruction as here.
     fn held(&mut self, at: u8) {
+        debug_assert!(at != RSP || self.plain, "RSP's register is not the guest's address");
         let made = if at < 16 {
             Some(Made::Reg(at, 0))
         } else {
@@ -1545,7 +1644,8 @@ impl Emit<'_> {
             return;
         }
         let bits = self.m.size().trailing_zeros();
-        self.put(a64::ubfx(T5, RSP, bits, 64 - bits));
+        self.stack_value(T5);
+        self.put(a64::ubfx(T5, T5, bits, 64 - bits));
         self.bails.push((self.w.len(), at, n));
         self.put(a64::cbz(true, true, T5, 0));
         self.due = false;
@@ -1698,8 +1798,8 @@ impl Emit<'_> {
         let (a, to, at) = match dst {
             Rm::Reg(d) => (d, d, None),
             Rm::Mem { base, index, disp } => {
-                let at = self.address(base, index, disp);
-                self.mem(size(bits), Op::Load, T2, at);
+                let at = self.place(base, index, disp, size(bits) as u32);
+                self.mem_at(size(bits), Op::Load, T2, at);
                 (T2, T0, Some(at))
             }
         };
@@ -1708,7 +1808,7 @@ impl Emit<'_> {
             // host's flags answer reads them and they are dead after that.
             self.put(a64::arith_imm(wide, sub, true, to, a, 1, false));
             if let Some(at) = at {
-                self.mem(size(bits), Op::Store, to, at);
+                self.mem_at(size(bits), Op::Store, to, at);
             }
             self.flags = Some(HostFlags::IncDec);
             return;
@@ -1721,7 +1821,7 @@ impl Emit<'_> {
         }
         self.put(a64::arith_imm(wide, sub, true, to, a, 1, false));
         if let Some(at) = at {
-            self.mem(size(bits), Op::Store, to, at);
+            self.mem_at(size(bits), Op::Store, to, at);
             self.record(kind, bits, T2, Some(T3));
         }
         let given = REC_CARRY_GIVEN.trailing_zeros();
@@ -1804,14 +1904,14 @@ impl Emit<'_> {
         match rm {
             Rm::Reg(s) => s,
             Rm::Mem { base, index, disp } => {
-                let a = self.address(base, index, disp);
+                let a = self.fplace(base, index, disp, size);
                 // A whole register's worth from memory is a legacy instruction's
                 // aligned operand (the moves that take any address do not come
                 // this way). Behind VEX it may be anywhere (R119).
                 if size == FpSize::Q && !self.vex {
-                    self.at_a_multiple(a);
+                    self.at_a_multiple_at(a);
                 }
-                self.fmem(size, true, V1, a);
+                self.fmem_at(size, true, V1, a);
                 V1
             }
         }
@@ -1869,12 +1969,13 @@ impl Emit<'_> {
                 (Rm::Reg(s), false) => self.put(a64::vlogic(VLogic::Orr, reg, s, s)),
                 (Rm::Reg(s), true) => self.merge_low(double, reg, v, s),
                 (Rm::Mem { base, index, disp }, scalar) => {
-                    let a = self.address(base, index, disp);
+                    let size = if scalar { low } else { FpSize::Q };
+                    let a = self.fplace(base, index, disp, size);
                     // MOVAPS, MOVAPD and MOVDQA ask for a multiple of 16.
                     if ins.op == 0x128 || (ins.op == 0x16f && pre == 1) {
-                        self.at_a_multiple(a);
+                        self.at_a_multiple_at(a);
                     }
-                    self.fmem(if scalar { low } else { FpSize::Q }, true, reg, a);
+                    self.fmem_at(size, true, reg, a);
                 }
             },
             // And out of one.
@@ -1891,11 +1992,12 @@ impl Emit<'_> {
                 }
                 (Rm::Mem { base, index, disp }, scalar) => {
                     written = None;
-                    let a = self.address(base, index, disp);
+                    let size = if scalar { low } else { FpSize::Q };
+                    let a = self.fplace(base, index, disp, size);
                     if ins.op == 0x129 || (ins.op == 0x17f && pre == 1) {
-                        self.at_a_multiple(a);
+                        self.at_a_multiple_at(a);
                     }
-                    self.fmem(if scalar { low } else { FpSize::Q }, false, reg, a);
+                    self.fmem_at(size, false, reg, a);
                 }
             },
             // The stores that go round the cache (R127): all 128 bits to memory at
@@ -1925,8 +2027,9 @@ impl Emit<'_> {
             0x16e => match ins.rm {
                 Rm::Reg(s) => self.put(a64::fmov_to_fp(wide, reg, s)),
                 Rm::Mem { base, index, disp } => {
-                    let a = self.address(base, index, disp);
-                    self.fmem(if wide { FpSize::D } else { FpSize::S }, true, reg, a);
+                    let size = if wide { FpSize::D } else { FpSize::S };
+                    let a = self.fplace(base, index, disp, size);
+                    self.fmem_at(size, true, reg, a);
                 }
             },
             // MOVD and MOVQ to a general register or memory (66h).
@@ -1935,8 +2038,9 @@ impl Emit<'_> {
                 match ins.rm {
                     Rm::Reg(d) => self.put(a64::fmov_from_fp(wide, d, reg)),
                     Rm::Mem { base, index, disp } => {
-                        let a = self.address(base, index, disp);
-                        self.fmem(if wide { FpSize::D } else { FpSize::S }, false, reg, a);
+                    let size = if wide { FpSize::D } else { FpSize::S };
+                    let a = self.fplace(base, index, disp, size);
+                    self.fmem_at(size, false, reg, a);
                     }
                 }
             }
@@ -1944,8 +2048,8 @@ impl Emit<'_> {
             0x17e => match ins.rm {
                 Rm::Reg(s) => self.put(a64::fmov(true, reg, s)),
                 Rm::Mem { base, index, disp } => {
-                    let a = self.address(base, index, disp);
-                    self.fmem(FpSize::D, true, reg, a);
+                    let a = self.fplace(base, index, disp, FpSize::D);
+                    self.fmem_at(FpSize::D, true, reg, a);
                 }
             },
             // MOVQ to an XMM register (its upper half zero) or to memory.
@@ -1956,8 +2060,8 @@ impl Emit<'_> {
                 }
                 Rm::Mem { base, index, disp } => {
                     written = None;
-                    let a = self.address(base, index, disp);
-                    self.fmem(FpSize::D, false, reg, a);
+                    let a = self.fplace(base, index, disp, FpSize::D);
+                    self.fmem_at(FpSize::D, false, reg, a);
                 }
             },
             // AND, ANDN (not the register, and the operand), OR, XOR of all 128 bits.
@@ -2485,8 +2589,9 @@ impl Emit<'_> {
                 (a, T4)
             }
             Rm::Mem { base, index, disp } => {
-                let at = self.address(base, index, disp);
-                self.mem(if bits == 8 { Size::B } else { Size::H }, Op::LoadSigned, T2, at);
+                let small = if bits == 8 { Size::B } else { Size::H };
+                let at = self.place(base, index, disp, small as u32);
+                self.mem_at(small, Op::LoadSigned, T2, at);
                 (T2, T2)
             }
         };
@@ -2511,8 +2616,8 @@ impl Emit<'_> {
         let (a, to, at) = match dst {
             Rm::Reg(d) => (d, d, None),
             Rm::Mem { base, index, disp } => {
-                let at = self.address(base, index, disp);
-                self.mem(size(bits), Op::Load, T2, at);
+                let at = self.place(base, index, disp, size(bits) as u32);
+                self.mem_at(size(bits), Op::Load, T2, at);
                 (T2, T0, Some(at))
             }
         };
@@ -2558,7 +2663,7 @@ impl Emit<'_> {
         }
         if let Some(at) = at {
             if keeps {
-                self.mem(size(bits), Op::Store, to, at);
+                self.mem_at(size(bits), Op::Store, to, at);
             }
             // Memory's old value is still in T2: recorded when the store is done.
             if matches!(kind, 2 | 3) {
@@ -2726,7 +2831,7 @@ fn emptied<T>(v: &mut Vec<T>) -> Vec<T> {
 /// than one thread: every load and store of the guest's memory keeps x86's order
 /// between threads.
 pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut Spare) -> Option<Built> {
-    let mut e = Emit { w: emptied(&mut spare.words), ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), now: (0, 0), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new) };
+    let mut e = Emit { w: emptied(&mut spare.words), ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), now: (0, 0), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, plain: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new) };
     let mut starts = emptied(&mut spare.starts);
     let mut taken: Vec<Taken> = Vec::new();
     let mut sse = false;
@@ -2752,6 +2857,10 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
         let (code, have) = m.code_at(at);
         let bytes = unsafe { std::slice::from_raw_parts(code, have) };
         let ins = if starts.len() < MOST { read(bytes, at) } else { None };
+        // An instruction that names RSP as a register in a way not translated with
+        // RSP's register holding the host's address is the interpreter's (R214).
+        let stack = ins.as_ref().map_or(Stack::No, stack_use);
+        let ins = ins.filter(|_| stack != Stack::Refuse);
         // Not translated, or enough: the block ends before it.
         let Some(ins) = ins else {
             if starts.is_empty() {
@@ -2820,19 +2929,41 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
         if starts.len() == 1 && !e.exact && matches!(ins.op, 0x70..=0x7f | 0x180..=0x18f) {
             e.again(spare.record, ins.op as u8 & 15);
         }
+        let native = stack == Stack::Native;
+        let (reg_rsp, rm_rsp) = if native { names_rsp(&ins) } else { (false, false) };
+        if stack == Stack::Between {
+            e.stack_value(RSP);
+            e.plain = true;
+        }
         match ins.op {
             0x01 | 0x09 | 0x11 | 0x19 | 0x21 | 0x29 | 0x31 | 0x39 => {
-                let src = if small { e.small(&ins, reg, T0) } else { reg };
-                e.alu((ins.op >> 3) as u8, &ins, ins.rm, src);
+                let (mut dst, mut src) = (ins.rm, if small { e.small(&ins, reg, T0) } else { reg });
+                // CMP with RSP: the number it is, in a register of the block's own.
+                if native && reg_rsp {
+                    e.stack_value(T3);
+                    src = T3;
+                } else if native {
+                    e.stack_value(T2);
+                    dst = Rm::Reg(T2);
+                }
+                e.alu((ins.op >> 3) as u8, &ins, dst, src);
             }
             0x03 | 0x0b | 0x13 | 0x1b | 0x23 | 0x2b | 0x33 | 0x3b => {
-                let src = e.operand(&ins, ins.rm);
-                e.alu((ins.op >> 3) as u8, &ins, Rm::Reg(reg), src);
+                let (mut dst, mut src) = (Rm::Reg(reg), e.operand(&ins, ins.rm));
+                if native && rm_rsp {
+                    e.stack_value(T3);
+                    src = T3;
+                } else if native {
+                    e.stack_value(T2);
+                    dst = Rm::Reg(T2);
+                }
+                e.alu((ins.op >> 3) as u8, &ins, dst, src);
             }
             0x85 => {
                 let src = if small { e.small(&ins, reg, T0) } else { reg };
                 e.alu(8, &ins, ins.rm, src);
             }
+            0x81 | 0x83 if native => e.move_stack(field == 5, ins.imm),
             0x81 | 0x83 => match ins.rm {
                 // ADD, SUB and CMP of a register and a constant the host's instruction
                 // can carry, where no record is written here (which would want the
@@ -3092,14 +3223,34 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
                 }
                 e.flags = None;
             }
+            // MOV to and from RSP (R214): the base put on, or taken off.
+            0x89 if native => match ins.rm {
+                Rm::Reg(_) if rm_rsp => e.put(a64::arith(true, false, false, RSP, reg, BASE, 0)),
+                Rm::Reg(d) => e.stack_value(d),
+                Rm::Mem { base, index, disp } => {
+                    e.stack_value(T0);
+                    let a = e.place(base, index, disp, 3);
+                    e.mem_at(Size::X, Op::Store, T0, a);
+                }
+            },
+            0x8b if native => match ins.rm {
+                Rm::Reg(_) if rm_rsp => e.stack_value(reg),
+                Rm::Reg(s) => e.put(a64::arith(true, false, false, RSP, s, BASE, 0)),
+                // (Read first: nothing is changed if it cannot be.)
+                Rm::Mem { base, index, disp } => {
+                    let a = e.place(base, index, disp, 3);
+                    e.mem_at(Size::X, Op::Load, T0, a);
+                    e.put(a64::arith(true, false, false, RSP, T0, BASE, 0));
+                }
+            },
             0x89 => {
                 let src = if small { e.small(&ins, reg, T0) } else { reg };
                 match ins.rm {
                     Rm::Reg(d) if small => e.set_small(&ins, d, src),
                     Rm::Reg(d) => e.put(a64::mov(wide, d, src)),
                     Rm::Mem { base, index, disp } => {
-                        let a = e.address(base, index, disp);
-                        e.mem(size(bits), Op::Store, src, a);
+                        let a = e.place(base, index, disp, size(bits) as u32);
+                        e.mem_at(size(bits), Op::Store, src, a);
                     }
                 }
             }
@@ -3110,14 +3261,29 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
             0x8b => match ins.rm {
                 Rm::Reg(s) => e.put(a64::mov(wide, reg, s)),
                 Rm::Mem { base, index, disp } => {
-                    let a = e.address(base, index, disp);
-                    e.mem(size(bits), Op::Load, reg, a);
+                    let a = e.place(base, index, disp, size(bits) as u32);
+                    e.mem_at(size(bits), Op::Load, reg, a);
                 }
             },
             0x8d => {
                 let Rm::Mem { base, index, disp } = ins.rm else { unreachable!() };
-                let a = e.address(base, index, disp);
-                e.put(a64::mov(wide, reg, a));
+                let by_rsp = base == Some(RSP) && index.is_none() && disp.unsigned_abs() < 4096 && !e.plain;
+                if native && by_rsp {
+                    // LEA into RSP from RSP: its register moved.
+                    e.put(a64::arith_imm(true, disp < 0, false, RSP, RSP, disp.unsigned_abs() as u32, false));
+                } else if native {
+                    let a = e.address(base, index, disp);
+                    e.put(a64::arith(true, false, false, RSP, a, BASE, 0));
+                } else if by_rsp && wide {
+                    // From RSP into another: the number, and the constant.
+                    e.stack_value(reg);
+                    if disp != 0 {
+                        e.put(a64::arith_imm(true, disp < 0, false, reg, reg, disp.unsigned_abs() as u32, false));
+                    }
+                } else {
+                    let a = e.address(base, index, disp);
+                    e.put(a64::mov(wide, reg, a));
+                }
             }
             0xc7 => match ins.rm {
                 Rm::Reg(d) if small => {
@@ -3127,16 +3293,16 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
                 Rm::Reg(d) => e.constant(d, if wide { ins.imm as u64 } else { ins.imm as u32 as u64 }),
                 Rm::Mem { base, index, disp } => {
                     e.constant(T3, ins.imm as u64);
-                    let a = e.address(base, index, disp);
-                    e.mem(size(bits), Op::Store, T3, a);
+                    let a = e.place(base, index, disp, size(bits) as u32);
+                    e.mem_at(size(bits), Op::Store, T3, a);
                 }
             },
             0xb8..=0xbf => e.constant(reg, if wide { ins.imm as u64 } else { ins.imm as u32 as u64 }),
             0x63 if wide => match ins.rm {
                 Rm::Reg(s) => e.put(a64::sxt(true, reg, s, 32)),
                 Rm::Mem { base, index, disp } => {
-                    let a = e.address(base, index, disp);
-                    e.mem(Size::W, Op::LoadSigned, reg, a);
+                    let a = e.place(base, index, disp, 2);
+                    e.mem_at(Size::W, Op::LoadSigned, reg, a);
                 }
             },
             0x63 => {
@@ -3155,8 +3321,8 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
                     Rm::Reg(s) if signed => e.put(a64::sxt(wide, reg, s, from)),
                     Rm::Reg(s) => e.put(a64::uxt(reg, s, from)),
                     Rm::Mem { base, index, disp } => {
-                        let a = e.address(base, index, disp);
-                        e.mem(small, if signed { Op::LoadSigned } else { Op::Load }, reg, a);
+                        let a = e.place(base, index, disp, small as u32);
+                        e.mem_at(small, if signed { Op::LoadSigned } else { Op::Load }, reg, a);
                         // The sign went to all 64 bits; a 32-bit result has none above.
                         if signed && !wide {
                             e.put(a64::mov(false, reg, reg));
@@ -3169,7 +3335,11 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
             // CDQ and CQO: the A register's sign to all of the D register.
             0x99 => e.put(a64::asr(wide, 2, 0, bits - 1)),
             0x50..=0x57 | 0x68 | 0x6a => {
-                let src = if ins.op < 0x58 {
+                let src = if ins.op < 0x58 && reg == RSP {
+                    // PUSH RSP: the number it is.
+                    e.stack_value(T0);
+                    T0
+                } else if ins.op < 0x58 {
                     reg
                 } else {
                     e.constant(T0, ins.imm as u64);
@@ -3177,11 +3347,7 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
                 };
                 e.push(src);
             }
-            0x58..=0x5f => {
-                e.mem(Size::X, Op::Load, T0, RSP);
-                e.put(a64::arith_imm(true, false, false, RSP, RSP, 8, false));
-                e.put(a64::mov(true, reg, T0));
-            }
+            0x58..=0x5f => e.pop(reg),
             // 90h with no register above it in REX is NOP; with one, XCHG (below).
             0x90 if reg == 0 => {}
             0x11e | 0x11f | 0x118 => {}
@@ -3190,6 +3356,7 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
                 // first: nothing is changed if it cannot be.
                 e.mem(Size::X, Op::Load, T0, 5);
                 e.put(a64::arith_imm(true, false, false, RSP, 5, 8, false));
+                e.put(a64::arith(true, false, false, RSP, RSP, BASE, 0));
                 e.put(a64::mov(true, 5, T0));
             }
             0xff if field < 2 => e.inc_dec(field == 1, bits, ins.rm),
@@ -3236,8 +3403,7 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
                 ended = true;
             }
             0xc3 => {
-                e.mem(Size::X, Op::Load, T0, RSP);
-                e.put(a64::arith_imm(true, false, false, RSP, RSP, 8, false));
+                e.pop(T0);
                 e.ran(starts.len() as u32);
                 e.look_up_t0(true);
                 ended = true;
@@ -3340,6 +3506,12 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
                 e.sse(&ins, at, starts.len() - 1);
             }
             _ => unreachable!("read gave an instruction that is not translated"),
+        }
+        if e.plain {
+            e.plain = false;
+            if !not_here {
+                e.put(a64::arith(true, false, false, RSP, RSP, BASE, 0));
+            }
         }
         // What was asked about the flags before this instruction was written was asked
         // with what `host_flags_of` says it leaves in the host's flags: that must be
@@ -3479,21 +3651,160 @@ impl Emit<'_> {
         match rm {
             Rm::Reg(s) => self.small(ins, s, T0),
             Rm::Mem { base, index, disp } => {
-                let a = self.address(base, index, disp);
-                self.mem(size(ins.size), Op::Load, T0, a);
+                let a = self.place(base, index, disp, size(ins.size) as u32);
+                self.mem_at(size(ins.size), Op::Load, T0, a);
                 T0
             }
         }
     }
 
-    /// PUSH of a register's 64 bits: stored first, so that a fault finds RSP as it was.
+    /// RSP as the number it is, into `to`: its register holds the host's address
+    /// while generated code runs (R214).
+    fn stack_value(&mut self, to: u8) {
+        self.put(a64::arith(true, true, false, to, RSP, BASE, 0));
+    }
+
+    /// `held` for an access at RSP and `disp`, by RSP's own register: nothing where
+    /// RSP is known to be within the guest's memory and has moved, with `disp`, no
+    /// further than `NEAR` since (R146, R148, R208); else RSP is checked here, and
+    /// the instruction is the interpreter's if it is outside.
+    fn stack_held(&mut self, disp: i64) {
+        debug_assert!(disp.unsigned_abs() <= NEAR && !self.plain);
+        if let Some(word) = self.checked[RSP as usize].filter(|&word| word <= self.ins_start)
+            && self.moved_since(word, RSP).is_some_and(|moved| (disp + moved).unsigned_abs() <= NEAR)
+        {
+            return;
+        }
+        let bits = self.m.size().trailing_zeros();
+        self.stack_value(T5);
+        self.put(a64::ubfx(T5, T5, bits, 64 - bits));
+        self.checks.push((self.w.len(), self.now.1));
+        self.put(a64::cbz(true, true, T5, 0));
+        self.checked[RSP as usize] = Some(self.w.len());
+    }
+
+    /// Where an operand in memory is: at RSP and a constant that the host's own load
+    /// or store of `1 << scale` bytes reaches from RSP's register (R214), or at an
+    /// address in the guest, made here.
+    fn place(&mut self, base: Option<u8>, index: Option<(u8, u32)>, disp: i64, scale: u32) -> At {
+        let reached = a64::reaches_scaled(scale, disp) || (-256..256).contains(&disp);
+        if base == Some(RSP) && index.is_none() && self.seg == 0 && !self.plain && reached && (!self.ordered || disp < 4096) {
+            return At::Slot(disp);
+        }
+        At::Guest(self.address(base, index, disp))
+    }
+
+    /// The same for a vector register's load or store (not ordered: that goes by
+    /// general registers and an address).
+    fn fplace(&mut self, base: Option<u8>, index: Option<(u8, u32)>, disp: i64, size: FpSize) -> At {
+        if self.ordered {
+            return At::Guest(self.address(base, index, disp));
+        }
+        self.place(base, index, disp, fp_scale(size))
+    }
+
+    /// `mem` at a place.
+    fn mem_at(&mut self, size: Size, op: Op, rt: u8, at: At) {
+        let disp = match at {
+            At::Guest(a) => return self.mem(size, op, rt, a),
+            At::Slot(disp) => disp,
+        };
+        self.stack_held(disp);
+        if !self.ordered {
+            return self.put(if a64::reaches_scaled(size as u32, disp) {
+                a64::mem_imm(size, op, rt, RSP, disp as u32)
+            } else {
+                a64::mem_unscaled(size, op, rt, RSP, disp as i32)
+            });
+        }
+        self.put(a64::arith_imm(true, disp < 0, false, HOST, RSP, disp.unsigned_abs() as u32, false));
+        match op {
+            Op::Store => self.put(a64::stlr(size, rt, HOST)),
+            Op::Load => self.put(a64::ldapr(size, rt, HOST)),
+            Op::LoadSigned => {
+                self.put(a64::ldapr(size, rt, HOST));
+                self.put(a64::sxt(true, rt, rt, 8 << size as u32));
+            }
+        }
+    }
+
+    /// `fmem` at a place.
+    fn fmem_at(&mut self, size: FpSize, load: bool, rt: u8, at: At) {
+        match at {
+            At::Guest(a) => self.fmem(size, load, rt, a),
+            At::Slot(disp) => {
+                self.stack_held(disp);
+                let scaled = a64::reaches_scaled(fp_scale(size), disp);
+                self.put(a64::fp_mem_imm(size, load, rt, RSP, disp as i32, scaled));
+            }
+        }
+    }
+
+    /// `at_a_multiple` of a place. (The base is a multiple of a page.)
+    fn at_a_multiple_at(&mut self, at: At) {
+        let disp = match at {
+            At::Guest(a) => return self.at_a_multiple(a),
+            At::Slot(disp) => disp,
+        };
+        let (at, n) = self.now;
+        let from = if disp & 15 == 0 {
+            RSP
+        } else {
+            self.put(a64::arith_imm(true, false, false, T5, RSP, (disp & 15) as u32, false));
+            T5
+        };
+        self.put(a64::ubfx(T5, from, 0, 4));
+        self.bails.push((self.w.len(), at, n));
+        self.put(a64::cbz(true, true, T5, 0));
+    }
+
+    /// PUSH of a register's 64 bits: one store that moves RSP's register if it is
+    /// made, so that a fault finds RSP as it was.
     fn push(&mut self, src: u8) {
-        self.put(a64::arith_imm(true, true, false, T1, RSP, 8, false));
-        // The address is RSP less 8, and RSP is moved by a SUB of 8 (not given T1,
-        // which is the same): a checked RSP stays checked (R148).
-        self.addr_from = Some((Made::Reg(RSP, -8), T1, self.w.len()));
-        self.mem(Size::X, Op::Store, src, T1);
-        self.put(a64::arith_imm(true, true, false, RSP, RSP, 8, false));
+        self.stack_held(-8);
+        if self.ordered {
+            self.put(a64::arith_imm(true, true, false, HOST, RSP, 8, false));
+            self.put(a64::stlr(Size::X, src, HOST));
+            self.put(a64::mov(true, RSP, HOST));
+        } else {
+            self.put(a64::mem_pre(Size::X, Op::Store, src, RSP, -8));
+        }
+    }
+
+    /// POP into `to` (not RSP): one load, after which RSP's register is moved.
+    fn pop(&mut self, to: u8) {
+        self.stack_held(0);
+        if self.ordered {
+            self.put(a64::ldapr(Size::X, T0, RSP));
+            self.put(a64::arith_imm(true, false, false, RSP, RSP, 8, false));
+            self.put(a64::mov(true, to, T0));
+        } else {
+            self.put(a64::mem_post(Size::X, Op::Load, to, RSP, 8));
+        }
+    }
+
+    /// ADD or SUB of RSP and a constant (R214). Where neither the record nor the
+    /// host's flags are wanted after it, the constant to RSP's register; else the
+    /// flags and the record are of RSP as the number it is.
+    fn move_stack(&mut self, sub: bool, imm: i64) {
+        if self.skip && !self.host {
+            let (down, by) = if imm < 0 { (!sub, imm.unsigned_abs()) } else { (sub, imm as u64) };
+            if by < 4096 {
+                self.put(a64::arith_imm(true, down, false, RSP, RSP, by as u32, false));
+            } else if by & 0xfff == 0 && by >> 12 < 4096 {
+                self.put(a64::arith_imm(true, down, false, RSP, RSP, (by >> 12) as u32, true));
+            } else {
+                self.constant(T3, by);
+                self.put(a64::arith(true, down, false, RSP, RSP, T3, 0));
+            }
+        } else {
+            self.stack_value(T2);
+            self.constant(T3, imm as u64);
+            self.record(if sub { REC_SUB } else { REC_ADD }, 64, T2, Some(T3));
+            self.put(a64::arith(true, sub, true, a64::ZR, T2, T3, 0));
+            self.put(a64::arith(true, sub, false, RSP, RSP, T3, 0));
+        }
+        self.flags = Some(if sub { HostFlags::Sub } else { HostFlags::Add });
     }
 }
 

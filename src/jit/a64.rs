@@ -179,6 +179,29 @@ pub fn mem_imm(size: Size, op: Mem, rt: u8, rn: u8, offset: u32) -> u32 {
     (size as u32) << 30 | 0x3900_0000 | (op as u32) << 22 | scaled << 10 | r(rn) << 5 | r(rt)
 }
 
+/// Whether `mem_imm` reaches a register and this constant with this size.
+pub fn reaches_scaled(scale: u32, offset: i64) -> bool {
+    offset >= 0 && offset & ((1 << scale) - 1) == 0 && offset >> scale < 4096
+}
+
+/// A load or a store at a register and a constant from -256 to 255, a multiple of
+/// the size or not (LDUR, STUR).
+pub fn mem_unscaled(size: Size, op: Mem, rt: u8, rn: u8, offset: i32) -> u32 {
+    debug_assert!((-256..256).contains(&offset));
+    (size as u32) << 30 | 0x3800_0000 | (op as u32) << 22 | (offset as u32 & 0x1ff) << 12 | r(rn) << 5 | r(rt)
+}
+
+/// A store at a register less a constant, the register left there (the address is
+/// written back only if the store is made), and a load at a register, the constant
+/// added to it after: the constants from -256 to 255.
+pub fn mem_pre(size: Size, op: Mem, rt: u8, rn: u8, offset: i32) -> u32 {
+    mem_unscaled(size, op, rt, rn, offset) | 0xc00
+}
+
+pub fn mem_post(size: Size, op: Mem, rt: u8, rn: u8, offset: i32) -> u32 {
+    mem_unscaled(size, op, rt, rn, offset) | 0x400
+}
+
 fn bitfield(wide: bool, signed: bool, rd: u8, rn: u8, immr: u32, imms: u32) -> u32 {
     sf(wide) | if signed { 0x1300_0000 } else { 0x5300_0000 } | (wide as u32) << 22 | immr << 16 | imms << 10 | r(rn) << 5 | r(rd)
 }
@@ -490,6 +513,24 @@ pub fn fp_mem(size: FpSize, load: bool, rt: u8, rn: u8, rm: u8) -> u32 {
         FpSize::Q => 0x3ca0_6800,
     };
     form | (load as u32) << 22 | r(rm) << 16 | r(rn) << 5 | r(rt)
+}
+
+/// The same at a register and a constant: a multiple of the size and less than 4096
+/// of them (`scaled`), or from -256 to 255.
+pub fn fp_mem_imm(size: FpSize, load: bool, rt: u8, rn: u8, offset: i32, scaled: bool) -> u32 {
+    let (form, scale) = match size {
+        FpSize::S => (0xbc00_0000u32, 2),
+        FpSize::D => (0xfc00_0000, 3),
+        FpSize::Q => (0x3c80_0000, 4),
+    };
+    let at = if scaled {
+        debug_assert!(reaches_scaled(scale, offset as i64));
+        0x0100_0000 | (offset as u32 >> scale) << 10
+    } else {
+        debug_assert!((-256..256).contains(&offset));
+        (offset as u32 & 0x1ff) << 12
+    };
+    form | at | (load as u32) << 22 | r(rn) << 5 | r(rt)
 }
 
 /// The size of the elements a vector instruction works on.
