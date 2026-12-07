@@ -701,6 +701,18 @@ pub fn ldp_q(rt: u8, rt2: u8, rn: u8, offset: u32) -> u32 {
     0xad40_0000 | offset / 16 << 15 | r(rt2) << 10 | r(rn) << 5 | r(rt)
 }
 
+/// A store of two general registers' 64 bits, `rt` the lower, at a register less 16,
+/// the register left there if the store is made; and a load of two at a register,
+/// 16 added to it after.
+pub fn stp_x_pre(rt: u8, rt2: u8, rn: u8) -> u32 {
+    0xa9bf_0000 | r(rt2) << 10 | r(rn) << 5 | r(rt)
+}
+
+pub fn ldp_x_post(rt: u8, rt2: u8, rn: u8) -> u32 {
+    debug_assert!(rt != rt2);
+    0xa8c1_0000 | r(rt2) << 10 | r(rn) << 5 | r(rt)
+}
+
 /// A compare of a register with the negative of a small constant if the condition
 /// holds; else the flags are `nzcv`.
 pub fn ccmn_imm(wide: bool, rn: u8, imm: u32, nzcv: u32, cond: Cond) -> u32 {

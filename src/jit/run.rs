@@ -1592,6 +1592,58 @@ mod tests {
     }
 
     #[test]
+    fn pushes_and_pops_in_pairs() {
+        // R215. Two PUSHes in a row are one store of a pair, two POPs into two
+        // registers one load, and so is a POP and the RET after it.
+        //   push rax; push rbx; push rcx; pop rdx; pop rsi; pop rdi; push rax; push rax;
+        //   pop rbx; pop rbx; call f; syscall; f: push rbp; pop rbp; ret
+        let code = [0x50, 0x53, 0x51, 0x5a, 0x5e, 0x5f, 0x50, 0x50, 0x5b, 0x5b, 0xe8, 0x02, 0, 0, 0, 0x0f, 0x05, 0x55, 0x5d, 0xc3];
+        let m = guest(&code, &[]);
+        let pairs = |at: u64| {
+            let b = translate(&m, at, false).unwrap();
+            let count = |form: u32| b.words.iter().filter(|&&w| w & 0xffff_8000 == form).count();
+            (b.starts.len(), count(0xa9bf_0000), count(0xa8c1_0000))
+        };
+        // (Not a POP of one register twice.)
+        assert_eq!(pairs(CODE), (11, 2, 1));
+        assert_eq!(pairs(CODE + 17), (3, 0, 1));
+        let (c, _) = checked(&code, &[], &|c: &mut Cpu| {
+            (c.reg[RAX], c.reg[RBX], c.reg[cpu::RCX], c.reg[4], c.reg[5]) = (0x1111, 0x2222, 0x3333, DATA + 2048, 0x5555);
+        });
+        assert_eq!((c.reg[2], c.reg[6], c.reg[7], c.reg[RBX], c.reg[4], c.reg[5], c.steps), (0x3333, 0x2222, 0x1111, 0x1111, DATA + 2048, 0x5555, 15));
+
+        // A pair that faults is the two done again one by one: where the first can
+        // be made and the second not, the first is made and the fault is the
+        // second's; where neither can, it is the first's.
+        //   nop; push rax; push rbx; syscall / nop; pop rax; pop rbx; syscall /
+        //   nop; pop rax; ret
+        // (The data's page and three more: a whole page of any host's.)
+        const END: u64 = DATA + 16384;
+        let cases: [(&[u8], u64, u64, Access, u64, u64, u64); 5] = [
+            (&[0x90, 0x50, 0x53, 0x0f, 0x05], DATA + 8, DATA - 8, Access::Write, CODE + 2, DATA, 2),
+            (&[0x90, 0x50, 0x53, 0x0f, 0x05], DATA, DATA - 8, Access::Write, CODE + 1, DATA, 1),
+            (&[0x90, 0x58, 0x5b, 0x0f, 0x05], END - 8, END, Access::Read, CODE + 2, END, 2),
+            (&[0x90, 0x58, 0x5b, 0x0f, 0x05], END, END, Access::Read, CODE + 1, END, 1),
+            (&[0x90, 0x58, 0xc3], END - 8, END, Access::Read, CODE + 2, END, 2),
+        ];
+        for (code, rsp, at, access, rip, rsp_then, steps) in cases {
+            let mut m = guest(code, &[0x77; 4096]);
+            m.map(DATA + 4096, 12288, R | W).unwrap();
+            let mut jit = Jit::new(false, 1).unwrap();
+            let mut c = Cpu::new(CODE, DATA + 4096);
+            (c.reg[4], c.reg[RAX], c.reg[RBX]) = (rsp, 0x1111, 0x2222);
+            let Event::Stop(stop) = jit.run(&mut c, &mut m) else { panic!("{code:02x?} went on") };
+            assert_eq!(stop, Stop::Fault(crate::mem::Fault::at(at, access)), "{code:02x?}");
+            assert_eq!((c.rip, c.reg[4], c.steps, c.reg[RBX]), (rip, rsp_then, steps, 0x2222), "{code:02x?} from {rsp:#x}");
+            assert!(jit.stats.faults >= 1, "{code:02x?}");
+            // The first PUSH made, where it could be.
+            if access == Access::Write && steps == 2 {
+                assert_eq!(m.read_u64(DATA).unwrap(), 0x1111);
+            }
+        }
+    }
+
+    #[test]
     fn exchanges_of_two_registers() {
         // R204. XCHG r/m, r of two registers (87h) and XCHG rAX, r (90h to 97h), at 32
         // and 64 bits, every pair: each a program that ends in SYSCALL, one after

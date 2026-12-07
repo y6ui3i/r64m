@@ -2843,6 +2843,9 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
     // one with a jump or a call to an address not after itself, a return, or a jump
     // through an operand. Whatever goes round for ever goes through one of those.
     let mut cycle = false;
+    // The instruction about to be translated is the second of a pair of PUSHes or
+    // POPs, or the RET after a POP, and the first did its store or load (R215).
+    let mut paired = false;
     // The look is one instruction: the count's top bit, which the way in sets from
     // the thread's word and the host's handler sets in a thread it interrupts here.
     e.bails.push((0, rip, 0));
@@ -3334,6 +3337,18 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
             0x98 => e.put(a64::sxt(wide, 0, 0, bits / 2)),
             // CDQ and CQO: the A register's sign to all of the D register.
             0x99 => e.put(a64::asr(wide, 2, 0, bits - 1)),
+            // The second of a pair (R215): done by the first.
+            0x50..=0x5f if paired => paired = false,
+            0x50..=0x57 if reg != RSP && starts.len() < MOST && e.pairs_with(next, false).is_some() => {
+                let second = e.pairs_with(next, false).expect("asked");
+                e.push_two(reg, second);
+                paired = true;
+            }
+            0x58..=0x5f if starts.len() < MOST && e.pairs_with(next, true).is_some_and(|second| second != reg) => {
+                let second = e.pairs_with(next, true).expect("asked");
+                e.pop_two(reg, second);
+                paired = true;
+            }
             0x50..=0x57 | 0x68 | 0x6a => {
                 let src = if ins.op < 0x58 && reg == RSP {
                     // PUSH RSP: the number it is.
@@ -3403,7 +3418,10 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
                 ended = true;
             }
             0xc3 => {
-                e.pop(T0);
+                // (After a POP it was paired with, its address is loaded: R215.)
+                if !std::mem::take(&mut paired) {
+                    e.pop(T0);
+                }
                 e.ran(starts.len() as u32);
                 e.look_up_t0(true);
                 ended = true;
@@ -3768,6 +3786,37 @@ impl Emit<'_> {
             self.put(a64::mov(true, RSP, HOST));
         } else {
             self.put(a64::mem_pre(Size::X, Op::Store, src, RSP, -8));
+        }
+    }
+
+    /// Two PUSHes in a row, of `first` and then `second`: one store of the pair
+    /// (R215). Not ordered.
+    fn push_two(&mut self, first: u8, second: u8) {
+        self.stack_held(-16);
+        self.put(a64::stp_x_pre(second, first, RSP));
+    }
+
+    /// Two POPs in a row, into `first` and then `second` (not the same, and neither
+    /// RSP): one load of the pair. Not ordered.
+    fn pop_two(&mut self, first: u8, second: u8) {
+        self.stack_held(0);
+        self.put(a64::ldp_x_post(first, second, RSP));
+    }
+
+    /// The instruction after this one, at `next`, if it is a PUSH or a POP of a
+    /// register that is not RSP (`pop` says which), or the RET after a POP: what
+    /// this one can be paired with. Its register, or `T0` for the RET.
+    fn pairs_with(&self, next: u64, pop: bool) -> Option<u8> {
+        if self.ordered {
+            return None;
+        }
+        let (code, have) = self.m.code_at(next);
+        let ins = read(unsafe { std::slice::from_raw_parts(code, have) }, next)?;
+        match ins.op {
+            0x50..=0x57 if !pop && ins.reg != RSP => Some(ins.reg),
+            0x58..=0x5f if pop && ins.reg != RSP => Some(ins.reg),
+            0xc3 if pop => Some(T0),
+            _ => None,
         }
     }
 
