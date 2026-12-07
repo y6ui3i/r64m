@@ -234,3 +234,4 @@ number passes the file's last, a new file is begun.
 - R205: where `pyloop`'s cycles go when the same code lies elsewhere (2026-12-06)
 - R206: where glibc's `cc1` spends its time, beside box64's (2026-12-06)
 - R207: what calls and returns run, and what the held address costs in time (2026-12-07)
+- R208: RSP held from one block to the next (2026-12-07)

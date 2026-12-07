@@ -379,6 +379,9 @@ impl Jit {
                     }
                 }
                 match self.places.get(&c.rip).copied() {
+                    // A block is begun only with RSP within the guest's memory (R208);
+                    // else the instruction is the interpreter's.
+                    Some(Place::Block(_)) if c.reg[4] >= m.size() => stands_in = true,
                     Some(Place::Block(id)) => {
                         // The block before left by a jump to this address: from now on
                         // it comes here by itself. (Not when each block is to be
@@ -1356,6 +1359,97 @@ mod tests {
     }
 
     #[test]
+    fn rsp_is_held_from_one_block_to_the_next() {
+        // R208. How many checks of an address (R143) a block has.
+        let checks = |code: &[u8]| {
+            let m = guest(code, &[]);
+            let bits = m.size().trailing_zeros();
+            let b = translate(&m, CODE, false).unwrap();
+            b.words.iter().filter(|&&w| w & !(31 << 5) == a64::ubfx(30, 0, bits, 64 - bits)).count()
+        };
+        // A block begins with RSP within the memory, and what proves RSP by its own
+        // access leaves it so: nothing is checked.
+        assert_eq!(checks(&[0x50, 0x59, 0x0f, 0x05]), 0); // push rax; pop rcx
+        assert_eq!(checks(&[0x48, 0x8b, 0x44, 0x24, 0x08, 0x0f, 0x05]), 0); // mov rax, [rsp + 8]
+        assert_eq!(checks(&[0x48, 0x83, 0xec, 0x08, 0x50, 0x0f, 0x05]), 0); // sub rsp, 8; push rax
+        assert_eq!(checks(&[0x48, 0x83, 0xc4, 0x08, 0xc3]), 0); // add rsp, 8; ret
+        assert_eq!(checks(&[0x48, 0x83, 0xec, 0x08, 0xe8, 0, 0, 0, 0]), 0); // sub rsp, 8; call
+        assert_eq!(checks(&[0x48, 0x89, 0xec, 0xc9, 0xeb, 0x00]), 1); // mov rsp, rbp; leave (RBP's own); jmp
+        // Moved and not proved: checked once, before the block can go on to another.
+        assert_eq!(checks(&[0x48, 0x83, 0xec, 0x08, 0x0f, 0x05]), 1); // sub rsp, 8, and the end
+        assert_eq!(checks(&[0x48, 0x83, 0xec, 0x08, 0xeb, 0x00]), 1); // sub rsp, 8; jmp
+        assert_eq!(checks(&[0x48, 0x83, 0xec, 0x08, 0x48, 0x39, 0xd8, 0x74, 0x00, 0x0f, 0x05]), 1); // ...; cmp rax, rbx; je
+        assert_eq!(checks(&[0x48, 0x83, 0xec, 0x08, 0xff, 0xe0]), 1); // sub rsp, 8; jmp rax
+        // Written with anything: RET's own check of where it loads, and no other.
+        assert_eq!(checks(&[0x48, 0x89, 0xc4, 0xc3]), 1); // mov rsp, rax; ret
+        assert_eq!(checks(&[0x5c, 0xeb, 0x00]), 1); // pop rsp; jmp
+
+        // As the interpreter has it, joined and not: a frame made and left, with a
+        // conditional jump between that asks the host's flags.
+        //   push rax; pop rcx; sub rsp, 24; cmp rax, rbx; je +0; mov [rsp + 8], rax;
+        //   add rsp, 24; add rsp, 8; jne +0; sub rsp, 8; syscall
+        let frame = [
+            0x50, 0x59, 0x48, 0x83, 0xec, 0x18, 0x48, 0x39, 0xd8, 0x74, 0x00, 0x48, 0x89, 0x44, 0x24, 0x08, //
+            0x48, 0x83, 0xc4, 0x18, 0x48, 0x83, 0xc4, 0x08, 0x75, 0x00, 0x48, 0x83, 0xec, 0x08, 0x0f, 0x05,
+        ];
+        for (rax, rbx) in [(1, 1), (1, 2)] {
+            let (c, _) = checked(&frame, &[], &|c: &mut Cpu| {
+                (c.reg[RAX], c.reg[RBX], c.reg[4]) = (rax, rbx, DATA + 2048);
+            });
+            assert_eq!((c.reg[4], c.steps), (DATA + 2048, 11));
+        }
+
+        // RSP given something that is no address: the block is left before its jump,
+        // and nothing is run by blocks until RSP is within the memory again.
+        //   mov rsp, rax; jmp +0; nop; nop; jmp +0; mov rsp, rbx; jmp +0; nop; syscall
+        let code = [0x48, 0x89, 0xc4, 0xeb, 0x00, 0x90, 0x90, 0xeb, 0x00, 0x48, 0x89, 0xdc, 0xeb, 0x00, 0x90, 0x0f, 0x05];
+        for exact in [true, false] {
+            for rax in [0x8000_0000_0000_0000, u64::MAX, 0] {
+                let mut m = guest(&code, &[]);
+                // (0 here for the first address past the memory's end.)
+                let rax = if rax == 0 { m.size() } else { rax };
+                let mut jit = Jit::new(exact, 1).unwrap();
+                let c = both(&mut jit, &mut m, CODE, &|c: &mut Cpu| (c.reg[RAX], c.reg[RBX]) = (rax, DATA + 64));
+                assert_eq!((c.reg[4], c.steps), (DATA + 64, 9));
+                // The first block (left at its jump), and from the third jump on two
+                // (the jump's, and what follows it).
+                assert_eq!((jit.stats.entered, jit.stats.left_for_interpreter), (3, 1), "rax {rax:#x}");
+            }
+        }
+        // And a block is not begun with RSP outside the memory.
+        let mut m = guest(&[0x90, 0x90, 0x0f, 0x05], &[]);
+        let size = m.size();
+        let mut jit = Jit::new(false, 1).unwrap();
+        both(&mut jit, &mut m, CODE, &|c: &mut Cpu| c.reg[4] = size);
+        assert_eq!(jit.stats.entered, 0);
+
+        // What is not checked faults in the guard, and is the guest's fault there:
+        // a push below the memory, a pop in its last page (never mapped), a return
+        // from beyond its end.
+        // (Each from the end of its own memory: how much is reserved is what the
+        // host gives, which is not the same for every one.)
+        let cases: [(&[u8], i64, i64, Access, u64); 3] = [
+            (&[0x90, 0x50, 0x0f, 0x05], 0, -8, Access::Write, CODE + 1),
+            (&[0x90, 0x58, 0x0f, 0x05], -8, 0, Access::Read, CODE + 1),
+            (&[0x48, 0x83, 0xc4, 0x10, 0xc3], -8, 16, Access::Read, CODE + 4),
+        ];
+        for (code, rsp, moved, access, rip) in cases {
+            let mut m = guest(code, &[]);
+            // RSP at the memory's beginning, or 8 below its end; the access is at
+            // RSP moved by so much, where RSP is found if the instruction moved it.
+            let rsp = if rsp < 0 { m.size().wrapping_add_signed(rsp) } else { 0 };
+            let at = rsp.wrapping_add_signed(moved);
+            let rsp_then = if moved > 0 { at } else { rsp };
+            let mut jit = Jit::new(false, 1).unwrap();
+            let mut c = Cpu::new(CODE, DATA + 4096);
+            c.reg[4] = rsp;
+            let Event::Stop(stop) = jit.run(&mut c, &mut m) else { panic!("{code:02x?} went on") };
+            assert_eq!(stop, Stop::Fault(crate::mem::Fault::at(at, access)), "{code:02x?}");
+            assert_eq!((c.rip, c.reg[4], c.steps, jit.stats.faults), (rip, rsp_then, 1, 1), "{code:02x?}");
+        }
+    }
+
+    #[test]
     fn exchanges_of_two_registers() {
         // R204. XCHG r/m, r of two registers (87h) and XCHG rAX, r (90h to 97h), at 32
         // and 64 bits, every pair: each a program that ends in SYSCALL, one after
@@ -1388,12 +1482,18 @@ mod tests {
         let mut jit = Jit::new(true, 1).unwrap();
         for &(rip, _) in &programs {
             both(&mut jit, &mut m, rip, &|c: &mut Cpu| {
-                for (i, r) in c.reg.iter_mut().enumerate() {
+                // (RSP as it is, within the memory: a block is begun with no other,
+                // R208.)
+                for (i, r) in c.reg.iter_mut().enumerate().filter(|&(i, _)| i != 4) {
                     *r = 0x8123_4567_89ab_cdef_u64.rotate_left(4 * i as u32) ^ i as u64;
                 }
             });
         }
-        assert!(jit.stats.checked as usize >= programs.len());
+        // Those that leave RSP outside the memory are left for the interpreter at
+        // the block's end, and are held to it by the whole run alone: of 64 bits, 30
+        // pairs and one short form. (Of 32 bits, what RSP is given is within it.)
+        assert!(jit.stats.checked as usize >= programs.len() - 31);
+        assert_eq!(jit.stats.left_for_interpreter, 31);
         // Of 16 bits, and LOCK before two registers (no instruction), are not
         // translated; NOP is, with 66h too.
         for refused in [&[0x66u8, 0x87, 0xd8, 0x0f, 0x05][..], &[0xf0, 0x87, 0xd8, 0x0f, 0x05], &[0x66, 0x91, 0x0f, 0x05], &[0x66, 0x41, 0x90, 0x0f, 0x05]] {
