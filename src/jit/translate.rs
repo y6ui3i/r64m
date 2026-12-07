@@ -92,8 +92,10 @@ pub struct Built {
     pub lookups: Vec<u32>,
     /// With `--jit-count`: the counter at the block's beginning, and for each way out
     /// before its last instruction its counter and how many of the block's
-    /// instructions had run (R076).
-    pub counted: Option<(u32, Vec<(u32, u32)>)>,
+    /// instructions had run (R076); and for each instruction how many of its words
+    /// never run in an ordinary going (R217): those written for the counting
+    /// alone, and a lookup's way out for an address the table does not hold.
+    pub counted: Option<(u32, Vec<(u32, u32)>, Vec<u32>)>,
     /// Where the code of the block's own instructions ends: what comes after is
     /// ways out that are run only when taken.
     pub body: u32,
@@ -1256,6 +1258,9 @@ struct Emit<'a> {
     /// With `--jit-count`: the counters of the ways out before the block's last
     /// instruction, and how many instructions had run (R076).
     exits: Option<Vec<(u32, u32)>>,
+    /// With `--jit-count`: where the words are that an ordinary going does not run
+    /// (R217), to be taken off the lengths the count is made with.
+    idle: Vec<usize>,
     /// Where the instruction of each lookup in the table that says its size is
     /// (`Built::lookups`).
     lookups: Vec<u32>,
@@ -1852,6 +1857,9 @@ impl Emit<'_> {
     /// otherwise. An addition that leaves the host's flags alone.
     fn ran(&mut self, n: u32) {
         if crate::cpu::COUNT.load(std::sync::atomic::Ordering::Relaxed) {
+            if self.exits.is_some() {
+                self.idle.push(self.w.len());
+            }
             self.put(a64::arith_imm(true, false, false, RAN, RAN, n, false));
         }
     }
@@ -2754,8 +2762,12 @@ impl Emit<'_> {
         self.put(a64::arith(true, true, true, a64::ZR, T2, T0, 0));
         self.put(a64::b_cond(Cond::Ne, 2));
         self.put(if back { a64::ret_to(T3) } else { a64::br(T3) });
+        let cold = self.w.len();
         self.put(a64::mem_imm(Size::X, Op::Store, a64::ZR, CPU, offset_of!(Cpu, left_from) as u32));
         self.out();
+        if self.exits.is_some() {
+            self.idle.extend(cold..self.w.len());
+        }
     }
 
     fn out(&mut self) {
@@ -2831,7 +2843,7 @@ fn emptied<T>(v: &mut Vec<T>) -> Vec<T> {
 /// than one thread: every load and store of the guest's memory keeps x86's order
 /// between threads.
 pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut Spare) -> Option<Built> {
-    let mut e = Emit { w: emptied(&mut spare.words), ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), now: (0, 0), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, plain: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new) };
+    let mut e = Emit { w: emptied(&mut spare.words), ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), now: (0, 0), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, plain: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new), idle: Vec::new() };
     let mut starts = emptied(&mut spare.starts);
     let mut taken: Vec<Taken> = Vec::new();
     let mut sse = false;
@@ -3546,6 +3558,7 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
             e.lookups.retain(|&at| (at as usize) < before);
             e.bails.retain(|&(jump, _, _)| jump < before);
             e.moves.retain(|&(start, _, _)| start < before);
+            e.idle.retain(|&word| word < before);
             e.due = due_before;
             if e.checked[RSP as usize].is_some_and(|word| word > before) {
                 e.checked[RSP as usize] = None;
@@ -3578,6 +3591,11 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
         }
     }
     let mut body = e.w.len() as u32;
+    // For the count: how many words of each instruction do not run (R217).
+    let mut less = vec![0u32; starts.len()];
+    for &word in &e.idle {
+        less[starts.partition_point(|s| s.0 as usize <= word) - 1] += 1;
+    }
     // The ways taken of the jumps the block went on past.
     let mut takens = emptied(&mut spare.takens);
     for way in taken {
@@ -3661,7 +3679,7 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
         body += first.len() as u32;
         words.splice(0..0, first);
     }
-    let counted = entry.map(|entry| (entry, e.exits.take().unwrap_or_default()));
+    let counted = entry.map(|entry| (entry, e.exits.take().unwrap_or_default(), less));
     Some(Built { words, starts, end: at, seen: e.seen, read: e.read, pads: e_pads, lookups: e_lookups, counted, body })
 }
 

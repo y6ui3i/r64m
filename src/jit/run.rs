@@ -818,8 +818,8 @@ impl Jit {
         };
         self.lookups.extend(lookups.iter().map(|&at| code as u64 + 4 * at as u64));
         // With `--jit-count`: what each of its instructions is and how long its code is.
-        if let Some((entry, exits)) = counted {
-            let lens = (0..starts.len()).map(|i| starts.get(i + 1).map_or(body, |n| n.0) - starts[i].0).collect();
+        if let Some((entry, exits, less)) = counted {
+            let lens = (0..starts.len()).map(|i| starts.get(i + 1).map_or(body, |n| n.0) - starts[i].0 - less[i]).collect();
             let kinds = starts.iter().map(|&(_, at)| key_of(m, at)).collect();
             self.counted.push(Counted { entry, exits, lens, kinds });
         }
