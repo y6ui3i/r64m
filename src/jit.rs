@@ -108,6 +108,9 @@ pub unsafe extern "C" fn enter(cpu: *mut Cpu, code: *const u8, base: *mut u8, ta
         "ldp x0, x1, [x19, #{reg}]",
         "ldp x2, x3, [x19, #{reg} + 16]",
         "ldp x4, x5, [x19, #{reg} + 32]",
+        // RSP is the host's address while generated code runs (R214): the base
+        // added here, and taken off on the way out before it is stored.
+        "add x4, x4, x20",
         "ldp x6, x7, [x19, #{reg} + 48]",
         "ldp x8, x9, [x19, #{reg} + 64]",
         "ldp x10, x11, [x19, #{reg} + 80]",
@@ -124,6 +127,7 @@ pub unsafe extern "C" fn enter(cpu: *mut Cpu, code: *const u8, base: *mut u8, ta
         "br x17",
         // The way out.
         "2:",
+        "sub x4, x4, x20",
         "stp x0, x1, [x19, #{reg}]",
         "stp x2, x3, [x19, #{reg} + 16]",
         "stp x4, x5, [x19, #{reg} + 32]",
