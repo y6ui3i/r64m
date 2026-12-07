@@ -145,10 +145,28 @@ Measured against the same work built for arm64 on the same host (R082, R093).
   says how far r64m is from what can be had, where QEMU says only how far it is
   from the usual.
 
+## 4. The 64-bit instructions since Ivy Bridge, all of them
+
+Everything up to the newest generation (AVX2, BMI, FMA, MOVBE, LZCNT, AVX-512
+and what came after), as stage 2 was done: the interpreter first, each
+instruction held to the real machine, CPUID raised once, then the JIT for what
+is counted as slow. The real machine is rented (see "A rented machine as the
+oracle" below).
+
+Before it, a line is drawn: a beta, and the numbers in the README taken again.
+
+## 5. Code of 32 bits
+
+Code of 32 bits inside a 64-bit process, held to the Ivy Bridge. Proposed: the
+code only, and not Linux's 32-bit system calls, so a 32-bit Linux program is
+not run. This changes [0003](adr/0003-64-bit-only.md), by an ADR of its own
+when the stage begins.
+
+Instructions come first, upward and downward both, so that when a program of
+any kind fails it is not for want of an instruction.
+
 ## Later
 
-- x86-64-v3 (AVX2, BMI, FMA, MOVBE, LZCNT): it needs a real machine of Haswell's
-  generation or later to be held to. Such a machine need not be owned: see below.
 - **A rented machine as the oracle** (planned, not tried yet). Everything r64m is
   held to today was taken on one machine, an Ivy Bridge on a desk. The oracle is a
   program that steps another by `ptrace` and writes what the CPU did
@@ -175,6 +193,10 @@ Measured against the same work built for arm64 on the same host (R082, R093).
 A whole machine (a kernel booted, devices emulated), and other guests or hosts than
 x86-64 on Arm64 Linux. If a machine is ever wanted, it comes by a fork, never grown
 inside ([0018](adr/0018-one-thing-well.md)).
+
+What stands on r64m is not in it either ([0025](adr/0025-the-translator-only.md)):
+a layer that runs another system's programs, a screen, sound, a GPU. Those are
+another repository's, with r64m under them unchanged.
 
 What you would like to run, or what you wish r64m did, changes this order: tell us in
 [Discussions](https://github.com/y6ui3i/r64m/discussions).

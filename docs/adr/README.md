@@ -36,3 +36,4 @@ Each file has: **Status** (accepted, or replaced by which), **Context**, **Decis
 | [0021](0021-translations-kept-across-processes.md) | Translations kept from one process to the next: in memory shared by a process tree, or in a directory named by `R64M_CACHE` |
 | [0022](0022-every-instruction-of-ivy-bridge.md) | Every instruction an Ivy Bridge has, in the interpreter first and held to the real machine; then CPUID says Ivy Bridge (an option names another CPU), and the JIT takes what is counted as slow |
 | [0024](0024-the-checks-of-addresses-are-asked-for.md) | The checks of addresses are asked for (`--strict-memory`), not given |
+| [0025](0025-the-translator-only.md) | This repository is the translator, and only that: what stands on r64m (another system's programs, a screen, sound, a GPU) is another repository's |
