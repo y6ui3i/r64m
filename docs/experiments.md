@@ -253,3 +253,4 @@ number passes the file's last, a new file is begun.
 - R224: a waiting signal makes the thread's lookups miss (2026-12-08)
 - R225: the look only where a way back is taken (2026-12-08)
 - R226: a block made the first time its address is come to (2026-12-08)
+- R227: translations kept, beside box64 with its own kept (2026-12-08)
