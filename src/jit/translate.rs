@@ -99,6 +99,11 @@ pub struct Built {
     /// Where the code of the block's own instructions ends: what comes after is
     /// ways out that are run only when taken.
     pub body: u32,
+    /// Where what leaves for r64m begins (R228): the ways out to the interpreter
+    /// and what the unjoined ways out go to. Whoever keeps the block may write it
+    /// away from the rest; the only things that reach into it are `b` and `bl`
+    /// from before it, and nothing in it reaches back by a distance.
+    pub far: u32,
 }
 
 /// What an address was made of (R146): a register and a displacement, or a constant.
@@ -2737,6 +2742,8 @@ impl Emit<'_> {
     /// code that runs lies together (R072: the seven instructions that hand the
     /// address over stood after every branch, never run once it was joined, and
     /// the code that ran was spread over three times the memory it needed).
+    /// Whoever keeps the block writes that part away from every block's code
+    /// (R228: after each block it was half of all the code written).
     fn leave_counted(&mut self, rip: u64) {
         // Whether it goes on to an address after the instruction it leaves (R225):
         // such a way is joined past the look its block begins with.
@@ -2754,10 +2761,14 @@ impl Emit<'_> {
     ///
     /// `on`: the address is after the instruction that goes there, said by the low
     /// bit of what is left in `left_from` (R225).
+    ///
+    /// The branch is a `bl`, and where it was left from is made out of x30: this
+    /// code may be written far from the branch (R228), further than an ADR says.
+    /// x30 holds nothing at a way out.
     fn hand_over(&mut self, branch: usize, rip: u64, jump: Option<usize>, on: bool) {
         let here = self.w.len();
-        self.w[branch] = a64::b((here - branch) as i32);
-        self.put(a64::adr(T1, on as i32 - ((here - branch) * 4) as i32));
+        self.w[branch] = a64::bl((here - branch) as i32);
+        self.put(a64::arith_imm(true, true, false, T1, T5, 4 - on as u32, false));
         if let Some(words) = jump.and_then(|w| u16::try_from(w).ok()) {
             self.put(a64::movz(true, a64::ZR, words, 0));
         }
@@ -3650,16 +3661,19 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
             takens.push((way.jump, here));
         }
     }
-    // And the ways out to the interpreter. The first is the look's.
+    // And the ways out to the interpreter. The first is the look's. Each jump to
+    // one goes to a `b` here, which goes on to the way out itself: that is written
+    // with what else leaves for r64m, which may be kept far away (R228), further
+    // than a conditional jump reaches.
     let mut bails = std::mem::take(&mut e.bails);
-    for (jump, at, n) in bails.drain(..) {
+    let near = e.w.len();
+    for &(jump, _, _) in &bails {
         // The distance goes into bits 5 to 23 of the B.cond (5 to 18 of the look's
         // test of a bit, which is never further than that reaches).
         debug_assert!(e.w.len() - jump < 1 << 13);
         e.w[jump] |= ((e.w.len() - jump) as u32 & 0x7_ffff) << 5;
-        e.bail_out(at, n);
+        e.put(a64::nop());
     }
-    spare.bails = bails;
     // And the checks' ways out (R149): a load from an address no host has, which
     // names the instruction; the handler of faults keeps the address.
     let mut checks = std::mem::take(&mut e.checks);
@@ -3670,6 +3684,13 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
         e.put(a64::mem_imm(Size::X, Op::Load, a64::ZR, T5, 0));
     }
     spare.checks = checks;
+    // From here on, what leaves for r64m.
+    let mut away = e.w.len() as u32;
+    for (i, (_, at, n)) in bails.drain(..).enumerate() {
+        e.w[near + i] = a64::b((e.w.len() - near - i) as i32);
+        e.bail_out(at, n);
+    }
+    spare.bails = bails;
     // And what the ways out to constant addresses go to until they are joined.
     let mut outs = std::mem::take(&mut e.outs);
     for (branch, rip, on) in outs.drain(..) {
@@ -3710,9 +3731,10 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
             *at += over;
         }
         body += over;
+        away += over;
     }
     let counted = entry.map(|entry| (entry, e.exits.take().unwrap_or_default(), less));
-    Some(Built { words, starts, end: at, seen: e.seen, read: e.read, pads: e_pads, lookups: e_lookups, counted, body })
+    Some(Built { words, starts, end: at, seen: e.seen, read: e.read, pads: e_pads, lookups: e_lookups, counted, body, far: away })
 }
 
 impl Emit<'_> {

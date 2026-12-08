@@ -219,12 +219,17 @@ fn pieces(rip: u64, b: &Built, out: &mut Vec<(u64, u64)>) {
 }
 
 /// An entry: end, seen (two words, the first above the second if none), then body
-/// and the counts of pieces, words, starts, pads and lookups; each piece (where, how
-/// long, its bytes); the words, starts, pads and lookups.
+/// and the counts of pieces, words, starts, pads and lookups, and where the far
+/// part begins; each piece (where, how long, its bytes); the words, starts, pads
+/// and lookups.
 pub(crate) fn read(e: &[u8], m: &Mem) -> Option<Built> {
     let (end, seen_lo, seen_hi) = (u64_at(e, 0)?, u64_at(e, 8)?, u64_at(e, 16)?);
     let (body, nr, nw, ns, np, nl) = (u32_at(e, 24)?, u32_at(e, 28)? as usize, u32_at(e, 32)? as usize, u32_at(e, 36)? as usize, u32_at(e, 40)? as usize, u32_at(e, 44)? as usize);
-    let mut at = 48;
+    let far = u32_at(e, 48)?;
+    if far as usize > nw {
+        return None;
+    }
+    let mut at = 52;
     let mut now = Vec::new();
     for _ in 0..nr {
         let (from, len) = (u64_at(e, at)?, u32_at(e, at + 8)? as usize);
@@ -257,7 +262,7 @@ pub(crate) fn read(e: &[u8], m: &Mem) -> Option<Built> {
         lookups.push(u32_at(e, at + 4 * i)?);
     }
     let seen = (seen_lo <= seen_hi).then_some((seen_lo, seen_hi));
-    Some(Built { words, starts, end, seen, read: Vec::new(), pads, lookups, counted: None, body })
+    Some(Built { words, starts, end, seen, read: Vec::new(), pads, lookups, counted: None, body, far })
 }
 
 /// Keeps a block just made at `rip`, to be written out as the process ends.
@@ -307,15 +312,16 @@ fn put(e: &mut Vec<u8>, pieces: &mut Vec<(u64, u64)>, rip: u64, b: &Built, m: &M
     self::pieces(rip, b, pieces);
     let guest: usize = pieces.iter().map(|&(from, to)| 12 + (to - from) as usize).sum();
     let (nw, nsp, nl) = (b.words.len(), b.starts.len() + b.pads.len(), b.lookups.len());
-    e.reserve(48 + guest + 4 * nw + 12 * nsp + 4 * nl);
+    e.reserve(52 + guest + 4 * nw + 12 * nsp + 4 * nl);
     let (lo, hi) = b.seen.unwrap_or((1, 0));
-    let mut head = [0u8; 48];
+    let mut head = [0u8; 52];
     for (i, v) in [b.end, lo, hi].into_iter().enumerate() {
         head[8 * i..8 * i + 8].copy_from_slice(&v.to_le_bytes());
     }
     for (i, v) in [b.body, pieces.len() as u32, nw as u32, b.starts.len() as u32, b.pads.len() as u32, nl as u32].into_iter().enumerate() {
         head[24 + 4 * i..28 + 4 * i].copy_from_slice(&v.to_le_bytes());
     }
+    head[48..].copy_from_slice(&b.far.to_le_bytes());
     e.extend_from_slice(&head);
     for &(from, to) in pieces.iter() {
         let len = (to - from) as usize;
@@ -382,7 +388,7 @@ pub fn save() {
 /// How long the entry at the start of `e` is.
 fn entry_len(e: &[u8]) -> Option<usize> {
     let (nr, nw, ns, np, nl) = (u32_at(e, 28)? as usize, u32_at(e, 32)? as usize, u32_at(e, 36)? as usize, u32_at(e, 40)? as usize, u32_at(e, 44)? as usize);
-    let mut at = 48;
+    let mut at = 52;
     for _ in 0..nr {
         at += 12 + u32_at(e, at + 8)? as usize;
     }

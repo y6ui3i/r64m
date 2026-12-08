@@ -242,12 +242,17 @@ pub fn is_generated(at: usize) -> bool {
     })
 }
 
-/// One piece of memory that can be written and run, filled from its start.
+/// One piece of memory that can be written and run, filled from both ends (R228):
+/// from its start with the code of blocks, and from its end with what leaves for
+/// r64m, which is hardly ever run and would lie between the blocks otherwise, in
+/// the lines and pages of the code that runs.
 pub struct Code {
     base: *mut u32,
-    /// How many instructions it holds, and how many are written.
+    /// How many instructions it holds, how many are written from its start, and
+    /// where those written from its end begin.
     room: usize,
     used: usize,
+    end: usize,
     /// Its place in `PIECES`.
     place: usize,
 }
@@ -278,7 +283,7 @@ impl Code {
         for (place, piece) in PIECES.iter().enumerate() {
             if piece[0].load(Ordering::Acquire) == 0 && piece[1].swap(start + bytes, Ordering::AcqRel) == 0 {
                 piece[0].store(start, Ordering::Release);
-                return Ok(Code { base: p as *mut u32, room: bytes / 4, used: 0, place });
+                return Ok(Code { base: p as *mut u32, room: bytes / 4, used: 0, end: bytes / 4, place });
             }
         }
         unsafe { libc::munmap(p, bytes) };
@@ -287,23 +292,48 @@ impl Code {
 
     /// How many instructions more it has room for.
     pub fn room(&self) -> usize {
-        self.room - self.used
+        self.end - self.used
     }
 
     /// Writes instructions after those already there and tells the processor's cache of
     /// instructions; where they begin is given back. `None` if there is not the room.
     pub fn append(&mut self, words: &[u32]) -> Option<*const u8> {
+        self.append_apart(words, words.len())
+    }
+
+    /// The same, with the words from `far` on written before those at the piece's
+    /// end instead. Every `b` and `bl` of the first part that goes into the second
+    /// is made to go as much further as the second was moved; nothing else may
+    /// reach from one part to the other by a distance.
+    pub fn append_apart(&mut self, words: &[u32], far: usize) -> Option<*const u8> {
         if words.len() > self.room() {
             return None;
         }
+        let (near, away) = words.split_at(far);
+        let end = self.end - away.len();
+        let moved = (end - self.used - far) as i64;
         let at = unsafe { self.base.add(self.used) };
         unsafe {
             writable(true);
-            std::ptr::copy_nonoverlapping(words.as_ptr(), at, words.len());
+            std::ptr::copy_nonoverlapping(near.as_ptr(), at, near.len());
+            std::ptr::copy_nonoverlapping(away.as_ptr(), self.base.add(end), away.len());
+            if !away.is_empty() {
+                for (i, &w) in near.iter().enumerate() {
+                    let by = ((w << 6) as i32 >> 6) as i64;
+                    if w & 0x7c00_0000 == 0x1400_0000 && i as i64 + by >= far as i64 {
+                        debug_assert!(by + moved < 1 << 25);
+                        at.add(i).write(w & 0xfc00_0000 | (by + moved) as u32 & 0x03ff_ffff);
+                    }
+                }
+            }
             writable(false);
-            told(at as *mut u8, words.len() * 4);
+            told(at as *mut u8, near.len() * 4);
+            if !away.is_empty() {
+                told(self.base.add(end) as *mut u8, away.len() * 4);
+            }
         }
-        self.used += words.len();
+        self.used += far;
+        self.end = end;
         Some(at as *const u8)
     }
 
@@ -338,12 +368,18 @@ impl Code {
 
     /// How many instructions are written.
     pub fn used(&self) -> usize {
-        self.used
+        self.used + self.away()
+    }
+
+    /// How many of them at the piece's end.
+    pub fn away(&self) -> usize {
+        self.room - self.end
     }
 
     /// Forgets everything written: the next is written at the start again.
     pub fn empty(&mut self) {
         self.used = 0;
+        self.end = self.room;
     }
 }
 
@@ -656,5 +692,26 @@ mod tests {
         assert_eq!(code.room(), 0);
         code.empty();
         assert_eq!(code.append(&[a64::nop()]).unwrap(), first);
+    }
+
+    #[test]
+    fn a_far_part_is_written_at_the_end_and_reached() {
+        // nop; b +3 (into the far part); bl -2 (within the near); | nop; nop
+        // The far part goes to the piece's last two words, and only the `b` that
+        // went into it is changed, to go to the same word there.
+        let mut code = Code::new(1 << 14).unwrap();
+        let words = [a64::nop(), a64::b(3), a64::bl(-2), a64::nop(), a64::nop()];
+        let at = code.append_apart(&words, 3).unwrap() as *const u32;
+        let read = |i: usize| unsafe { at.add(i).read() };
+        assert_eq!((read(0), read(2)), (words[0], words[2]));
+        assert_eq!(read(1), a64::b((1 << 12) - 1 - 1));
+        assert_eq!((read((1 << 12) - 2), read((1 << 12) - 1)), (a64::nop(), a64::nop()));
+        assert_eq!((code.room(), code.used(), code.away()), ((1 << 12) - 5, 5, 2));
+        // The next block's code follows the first's near part.
+        let next = code.append_apart(&words, 3).unwrap() as *const u32;
+        assert_eq!(next as usize, at as usize + 12);
+        assert_eq!(unsafe { next.add(1).read() }, a64::b((1 << 12) - 3 - 4));
+        code.empty();
+        assert_eq!((code.room(), code.away()), (1 << 12, 0));
     }
 }

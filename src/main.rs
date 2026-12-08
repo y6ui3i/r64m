@@ -369,6 +369,9 @@ fn main() {
         sys::SAY_CALLS.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     // What each thread's blocks hold, said as they grow (src/jit/run.rs).
+    if std::env::var_os("R64M_TOGETHER").is_some() {
+        jit::run::APART.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     if option("--jit-memory") {
         jit::run::SAY_MEMORY.store(true, std::sync::atomic::Ordering::Relaxed);
     }
