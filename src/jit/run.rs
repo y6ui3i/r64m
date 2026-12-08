@@ -15,6 +15,14 @@ use std::hash::{BuildHasherDefault, Hasher};
 /// about what interpreting it twenty times does, so g64m's 16 waited too long; 1 to
 /// 4 are alike on a long compilation and 1 is worse on a short one.
 pub const HOT: u8 = 4;
+
+/// Once a thread has made this many blocks, it makes one at an address's first
+/// arrival (R226): a process that has come so far goes on, and what it comes to
+/// then it mostly comes to again. `HOT` is for the short process, most of whose
+/// code runs once or twice and is not worth a block (a small program's compiling
+/// makes some ten thousand in its largest process). Only where no number was
+/// asked for (`Jit::settling`).
+pub const LONG: u64 = 1 << 14;
 /// A host page whose blocks have been forgotten this often for a write to it is not
 /// translated from again: it holds data that changes beside its code.
 const GIVEN_UP: u8 = 8;
@@ -212,6 +220,8 @@ pub struct Jit {
     pub why_stood: Option<HashMap<Vec<u8>, u64>>,
     /// How often an address is arrived at before its block is made.
     hot: u8,
+    /// How many blocks made make every arrival hot enough (`LONG`), or never.
+    long: u64,
     /// The jump the last block was left by, if it can be rewritten to go to the block
     /// at the address it left for; zero if there is none to rewrite.
     from: u64,
@@ -301,6 +311,13 @@ impl Jit {
         self.stats.grown += 1;
     }
 
+    /// The same with `HOT`, and then with 1 once `LONG` blocks are made.
+    pub fn settling(check: bool) -> std::io::Result<Jit> {
+        let mut jit = Jit::new(check, HOT)?;
+        jit.long = LONG;
+        Ok(jit)
+    }
+
     fn bare(check: bool, hot: u8) -> std::io::Result<Jit> {
         Ok(Jit {
             spare: Default::default(),
@@ -319,6 +336,7 @@ impl Jit {
             why: None,
             why_stood: None,
             hot: hot.max(1),
+            long: u64::MAX,
             from: 0,
             table: vec![[0, 0]; 1 << TABLE_BITS].into_boxed_slice(),
             none: Box::default(),
@@ -434,7 +452,7 @@ impl Jit {
                         // A block kept by an earlier process (ADR 0021) is taken where
                         // it would have been made, not before: made at an address's
                         // first arrival, blocks fail Java's keytool (R084, R085).
-                        if heat < self.hot {
+                        if heat < self.hot && self.stats.blocks < self.long {
                             if self.places.insert(c.rip, Place::Heat(heat)).is_none() {
                                 self.know(c.rip);
                             }
@@ -4700,6 +4718,22 @@ mod tests {
         c.kick = 0;
         assert!(matches!(jit.run(&mut c, &mut m), Event::Syscall));
         assert_eq!((c.reg[RDX], c.reg[RBX]), (1000, 0));
+    }
+
+    #[test]
+    fn a_thread_that_has_made_many_blocks_makes_one_at_a_first_arrival() {
+        // add edx, 1; syscall: come to once. With `HOT` that is not enough for a
+        // block; once the thread has made `long` blocks it is (R226).
+        let code = [0x83, 0xc2, 0x01, 0x0f, 0x05];
+        for (long, blocks) in [(u64::MAX, 0), (0, 1)] {
+            let mut m = guest(&code, &[]);
+            let mut jit = Jit::new(false, HOT).unwrap();
+            jit.long = long;
+            let mut c = Cpu::new(CODE, DATA + 4096);
+            assert!(matches!(jit.run(&mut c, &mut m), Event::Syscall));
+            assert_eq!((c.reg[RDX], jit.stats.blocks), (1, blocks));
+        }
+        assert_eq!(Jit::settling(false).unwrap().long, LONG);
     }
 
     #[test]

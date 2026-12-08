@@ -27,7 +27,8 @@ fn banner() -> String {
 struct Mode {
     jit: bool,
     check: bool,
-    hot: u8,
+    /// The number asked for, or none: `Jit::settling`.
+    hot: Option<u8>,
 }
 
 static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
@@ -117,7 +118,7 @@ fn stopped(stop: cpu::Stop, c: &mut cpu::Cpu, mem: &mut mem::Mem, system: &mut s
 fn thread(mut c: cpu::Cpu, mut mem: mem::Mem, mut system: sys::Sys) {
     let mode = *MODE.get().expect("set before any thread is started");
     let mut blocks = mode.jit.then(|| {
-        jit::run::Jit::new(mode.check, mode.hot).unwrap_or_else(|e| fail(format_args!("no memory for a thread's generated code: {e}")))
+        mode.hot.map_or_else(|| jit::run::Jit::settling(mode.check), |hot| jit::run::Jit::new(mode.check, hot)).unwrap_or_else(|e| fail(format_args!("no memory for a thread's generated code: {e}")))
     });
     sys::attend(&mut c);
     sys::begun(&mut c, &mut mem, &mut system);
@@ -554,7 +555,8 @@ fn main() {
     let mut blocks = if jit {
         // With the check every repetition is a step, as the check counts them.
         c.rep_whole = !jit_check;
-        let mut made = jit::run::Jit::new(jit_check, if jit_now { 1 } else { jit_hot.unwrap_or(jit::run::HOT) })
+        let hot = if jit_now { Some(1) } else { jit_hot };
+        let mut made = hot.map_or_else(|| jit::run::Jit::settling(jit_check), |hot| jit::run::Jit::new(jit_check, hot))
             .unwrap_or_else(|e| fail(format_args!("no memory for generated code: {e}")));
         if jit_why {
             made.why = Some(Default::default());
@@ -569,7 +571,7 @@ fn main() {
     if profile {
         profile::start().unwrap_or_else(|e| fail(format_args!("--profile: {e}")));
     }
-    MODE.set(Mode { jit, check: jit_check, hot: if jit_now { 1 } else { jit_hot.unwrap_or(jit::run::HOT) } }).ok();
+    MODE.set(Mode { jit, check: jit_check, hot: if jit_now { Some(1) } else { jit_hot } }).ok();
     system.thread = Some(thread);
     sys::attend(&mut c);
     // A program started by a traced `execve` stops for its tracer before its first
