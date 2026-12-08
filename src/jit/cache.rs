@@ -94,6 +94,9 @@ fn build() -> Option<u64> {
     if crate::cpu::v1() {
         fnv(&mut h, b"v1");
     }
+    if crate::cpu::haswell() {
+        fnv(&mut h, b"haswell");
+    }
     if super::translate::strict() {
         fnv(&mut h, b"strict");
     }
@@ -130,6 +133,9 @@ pub fn open(dir: &Path, program: &Path) {
     // to translate (R123).
     if crate::cpu::v1() {
         fnv(&mut h, b"v1");
+    }
+    if crate::cpu::haswell() {
+        fnv(&mut h, b"haswell");
     }
     // And blocks made with the checks of addresses are their own (ADR 0024).
     if super::translate::strict() {

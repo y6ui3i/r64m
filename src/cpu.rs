@@ -170,6 +170,17 @@ pub fn v1() -> bool {
     V1.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The CPU r64m is asked to be is more than an Ivy Bridge (`--cpu=haswell`, R233):
+/// the table's rows that are a Haswell's are instructions, and `F3 0F BC` and
+/// `F3 0F BD` are TZCNT and LZCNT. In the making: CPUID says Ivy Bridge still.
+pub static HASWELL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Is r64m asked to be a Haswell?
+#[inline]
+pub fn haswell() -> bool {
+    HASWELL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// What Linux gives a new program as `AT_HWCAP2`: on an Ivy Bridge, that FSGSBASE's
 /// instructions may be used (bit 1), as hal's kernel says.
 pub fn hwcap2() -> u64 {
@@ -1772,7 +1783,21 @@ impl Run<'_> {
                         // without TZCNT and LZCNT.)
                         self.modrm(0)?;
                         let v = self.rm_get(osz)?;
-                        if v == 0 {
+                        if self.rep == 0xf3 && haswell() {
+                            // TZCNT and LZCNT (R233): the zeros below the lowest
+                            // set bit, or above the highest; of a zero, the
+                            // operand's size, with CF. ZF says the count is zero.
+                            // The other flags as the rented machine leaves them.
+                            let n = if v == 0 {
+                                osz as u64
+                            } else if op2 == 0xbc {
+                                v.trailing_zeros() as u64
+                            } else {
+                                (v.leading_zeros() - (64 - osz)) as u64
+                            };
+                            self.sr(self.reg, osz, n);
+                            self.c.rflags = self.c.rflags & !ARITH | if v == 0 { CF } else { 0 } | if n == 0 { ZF } else { 0 };
+                        } else if v == 0 {
                             self.c.rflags = self.c.rflags & !ARITH | ZF | PF;
                         } else {
                             let n = if op2 == 0xbc { v.trailing_zeros() } else { 63 - v.leading_zeros() };

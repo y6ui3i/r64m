@@ -259,3 +259,4 @@ number passes the file's last, a new file is begun.
 - R230: how blocks are left, and how far the next one lies (2026-12-08)
 - R231: the line drawn: the README's numbers taken again (2026-12-08)
 - R232: a rented machine steps as the Ivy Bridge does (2026-12-08)
+- R233: BMI1, BMI2, LZCNT and MOVBE in the interpreter, held to the rented machine (2026-12-09)

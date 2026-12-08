@@ -791,7 +791,8 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
     // F3h is REP RET before a return, part of ENDBR64 before the hint 0F 1Eh, and
     // nothing before BSF and BSR on a CPU without TZCNT and LZCNT.
     // And the count of MOVS and STOS.
-    let f3_ok = matches!(op, 0xc3 | 0x11e | 0x1bc | 0x1bd | 0xa5 | 0xab);
+    // (To a Haswell they are TZCNT and LZCNT, the interpreter's: R233.)
+    let f3_ok = matches!(op, 0xc3 | 0x11e | 0xa5 | 0xab) || matches!(op, 0x1bc | 0x1bd) && !crate::cpu::haswell();
     // What is in the list above by its opcode but is not translated in this form.
     let refused = (small && !small_ok)
         || (small && with_carry)

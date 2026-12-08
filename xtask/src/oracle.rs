@@ -404,11 +404,24 @@ mod generator;
 /// `tests/vectors/NAME.trace.gz`. The test `vectors` holds r64m to them.
 pub fn vectors(mut args: Vec<String>) -> bool {
     if args.is_empty() {
-        fail("vectors HOST [NAME ...]");
+        fail("vectors HOST [--cpu=haswell] [NAME ...]");
+    }
+    // `--cpu=haswell`: the rows r64m has as that CPU and not without, and the cases
+    // of that CPU that are not made from rows (R233). HOST is then to be a machine
+    // that has them.
+    let cpu = args.iter().position(|a| a.starts_with("--cpu=")).map(|at| args.remove(at)["--cpu=".len()..].to_string());
+    if args.is_empty() {
+        fail("vectors HOST [--cpu=haswell] [NAME ...]");
     }
     let host = args.remove(0);
     let listed = output(cargo().args(["run", "--release", "--quiet", "--", "--rows"]));
-    let rows = generator::rows(&String::from_utf8_lossy(&listed));
+    let mut rows = generator::rows(&String::from_utf8_lossy(&listed));
+    let mut others = generator::others(&rows);
+    if let Some(cpu) = &cpu {
+        let listed = output(cargo().args(["run", "--release", "--quiet", "--", &format!("--cpu={cpu}"), "--rows"]));
+        rows = generator::rows(&String::from_utf8_lossy(&listed)).into_iter().filter(|r| !rows.contains(r)).collect();
+        others = generator::others_of_haswell();
+    }
     let staged = root().join("target/vectors");
     let _ = std::fs::remove_dir_all(&staged);
     std::fs::create_dir_all(staged.join("t")).unwrap_or_else(|e| fail(format_args!("{}: {e}", staged.display())));
@@ -422,7 +435,7 @@ pub fn vectors(mut args: Vec<String>) -> bool {
         std::fs::write(staged.join("t").join(&name), program).unwrap_or_else(|e| fail(format_args!("{name}: {e}")));
         names.push(name);
     }
-    for other in generator::others(&rows) {
+    for other in others {
         if !args.is_empty() && !args.iter().any(|a| a == other.name) {
             continue;
         }

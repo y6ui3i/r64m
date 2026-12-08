@@ -612,6 +612,15 @@ pub(super) enum Ops {
     /// (MOVDQ2Q).
     VN,
     PU,
+    // Of general registers alone (R233):
+    /// A general register; another, named by VEX.vvvv where the row names one; a
+    /// general register or memory. 32 bits, or 64 with VEX.W.
+    GBE,
+    /// A general register named by VEX.vvvv; a general register or memory; the
+    /// opcode's kind in ModRM's middle field (BLSR, BLSMSK, BLSI).
+    BE,
+    /// A general register; memory only, of 16, 32 or 64 bits (MOVBE's load).
+    GM,
     /// Not of one form: read by the instruction's own function (group 15).
     Own,
 }
@@ -651,9 +660,19 @@ pub(super) struct Row {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) name: &'static str,
     run: Do,
+    /// Since which CPU the row is an instruction: 0 an Ivy Bridge (and what it has
+    /// of the older CPU's), 1 a Haswell (R233). To a CPU before it the row is not
+    /// there.
+    since: u8,
 }
 
 impl Row {
+    /// The same row, an instruction since a Haswell.
+    const fn haswell(mut self) -> Row {
+        self.since = 1;
+        self
+    }
+
     /// The same row with VEX forms.
     const fn vex(mut self, forms: u8) -> Row {
         self.enc |= forms;
@@ -680,15 +699,15 @@ impl Row {
 }
 
 const fn row(pp: u8, op: u8, name: &'static str, ops: Ops, run: Do) -> Row {
-    Row { pp, op, enc: LEGACY, ops, after: After::Modrm, name, run }
+    Row { pp, op, enc: LEGACY, ops, after: After::Modrm, name, run, since: 0 }
 }
 
 const fn byte(pp: u8, op: u8, name: &'static str, ops: Ops, run: Do) -> Row {
-    Row { pp, op, enc: LEGACY, ops, after: After::ModrmByte, name, run }
+    Row { pp, op, enc: LEGACY, ops, after: After::ModrmByte, name, run, since: 0 }
 }
 
 const fn own(pp: u8, op: u8, name: &'static str, run: Do) -> Row {
-    Row { pp, op, enc: LEGACY, ops: Ops::Own, after: After::Own, name, run }
+    Row { pp, op, enc: LEGACY, ops: Ops::Own, after: After::Own, name, run, since: 0 }
 }
 
 /// The map behind 0Fh.
@@ -880,11 +899,12 @@ pub(super) static MAP_0F: &[Row] = &[
 
 /// The rows, a line each, for `r64m --rows`: the map, the prefix, the opcode, the
 /// operands, whether a byte follows, the encodings (`LEGACY` and the rest, added),
-/// and the name.
+/// and the name. The rows of the CPU r64m is asked to be: `--cpu=haswell --rows`
+/// lists the later ones too.
 pub fn rows() -> String {
     let mut text = String::new();
     for (map, rows) in MAPS {
-        for row in rows {
+        for row in rows.iter().filter(|row| row.since == 0 || super::haswell()) {
             text += &format!("{map} {} {:02x} {:?} {} {} {}\n", row.pp, row.op, row.ops, (row.after == After::ModrmByte) as u8, row.enc, row.name);
         }
     }
@@ -952,6 +972,17 @@ pub(super) static MAP_0F38: &[Row] = &[
     // SSE4.2's sum of bytes (R107). (Without F2h these two opcodes are MOVBE, which
     // an Ivy Bridge has not.)
     row(3, 0xf0, "crc32 of a byte", Ops::GE, |r, f| r.crc32(f)), row(3, 0xf1, "crc32", Ops::GE, |r, f| r.crc32(f)),
+    // A Haswell's, of general registers alone (R233). MOVBE, which is not behind VEX:
+    // without a prefix and behind 66h.
+    row(0, 0xf0, "movbe to a register", Ops::GM, |r, f| r.movbe(f)).haswell(), row(1, 0xf0, "movbe to a register of 16 bits", Ops::GM, |r, f| r.movbe(f)).haswell(),
+    row(0, 0xf1, "movbe to memory", Ops::MG, |r, f| r.movbe(f)).haswell(), row(1, 0xf1, "movbe to memory of 16 bits", Ops::MG, |r, f| r.movbe(f)).haswell(),
+    // BMI1 and BMI2.
+    row(0, 0xf2, "andn", Ops::GBE, |r, f| r.bmi(f)).only(X | N).haswell(),
+    row(0, 0xf3, "blsr, blsmsk, blsi", Ops::BE, |r, f| r.bls(f)).only(X | N).haswell(),
+    row(0, 0xf5, "bzhi", Ops::GBE, |r, f| r.bmi(f)).only(X | N).haswell(), row(2, 0xf5, "pext", Ops::GBE, |r, f| r.bmi(f)).only(X | N).haswell(),
+    row(3, 0xf5, "pdep", Ops::GBE, |r, f| r.bmi(f)).only(X | N).haswell(), row(3, 0xf6, "mulx", Ops::GBE, |r, f| r.bmi(f)).only(X | N).haswell(),
+    row(0, 0xf7, "bextr", Ops::GBE, |r, f| r.bmi(f)).only(X | N).haswell(), row(1, 0xf7, "shlx", Ops::GBE, |r, f| r.bmi(f)).only(X | N).haswell(),
+    row(2, 0xf7, "sarx", Ops::GBE, |r, f| r.bmi(f)).only(X | N).haswell(), row(3, 0xf7, "shrx", Ops::GBE, |r, f| r.bmi(f)).only(X | N).haswell(),
     // AVX's own (R112).
     row(1, 0x0c, "vpermilps by a register", Ops::VW, |r, f| r.permil(f)).only(X | Y | N),
     row(1, 0x0d, "vpermilpd by a register", Ops::VW, |r, f| r.permil(f)).only(X | Y | N),
@@ -1006,6 +1037,8 @@ pub(super) static MAP_0F3A: &[Row] = &[
     // SSE4.2's comparisons of strings (R107).
     byte(1, 0x60, "pcmpestrm", Ops::Str, |r, f| r.pcmpstr(f)).vex(X).unaligned(), byte(1, 0x61, "pcmpestri", Ops::Str, |r, f| r.pcmpstr(f)).vex(X).unaligned(),
     byte(1, 0x62, "pcmpistrm", Ops::Str, |r, f| r.pcmpstr(f)).vex(X).unaligned(), byte(1, 0x63, "pcmpistri", Ops::Str, |r, f| r.pcmpstr(f)).vex(X).unaligned(),
+    // A Haswell's (R233).
+    byte(3, 0xf0, "rorx", Ops::GBE, |r, f| r.bmi(f)).only(X).haswell(),
 ];
 
 /// The maps, each with the bytes it is behind as `r64m --rows` writes them.
@@ -1026,7 +1059,8 @@ fn find(map: usize, pp: u8, op: u8) -> Option<&'static Row> {
     };
     match index[(pp as usize) << 8 | op as usize] {
         0 => None,
-        n => Some(&rows[n as usize - 1]),
+        // A row of a later CPU than r64m is asked to be is not there.
+        n => Some(&rows[n as usize - 1]).filter(|row| row.since == 0 || super::haswell()),
     }
 }
 
@@ -1187,7 +1221,8 @@ impl Run<'_> {
         }
         // W set on an instruction that has no legacy form (AVX's own, and F16C's
         // two): no instruction. (All 21 of them on hal, and no other row: R119.)
-        if w && row.enc & LEGACY == 0 {
+        // (Not the rows of general registers, where W is the operand's size.)
+        if w && row.enc & LEGACY == 0 && !matches!(row.ops, Ops::GBE | Ops::BE) {
             return Err(Stop::Undefined);
         }
         self.align = if row.enc & A != 0 { 16 * lanes as u64 - 1 } else { 0 };
@@ -1204,7 +1239,7 @@ impl Run<'_> {
     /// the machine and are taken not to.
     fn marks(row: &Row, f: &Form) -> u8 {
         match row.ops {
-            Ops::Own | Ops::GE | Ops::MG => 0,
+            Ops::Own | Ops::GE | Ops::MG | Ops::GBE | Ops::BE | Ops::GM => 0,
             // Of MMX registers: the x87's part, whose registers they are (R118); and
             // SSE's too where an XMM register is the other operand.
             Ops::PQ | Ops::QP | Ops::MP | Ops::PE | Ops::EP | Ops::PEw | Ops::GN | Ops::PN | Ops::N => 1,
@@ -2218,6 +2253,143 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// MOVBE (R233): a word of 16, 32 or 64 bits between a register and memory, its
+    /// bytes in the other order. Between two registers there is no instruction.
+    fn movbe(&mut self, f: &Form) -> R<()> {
+        if self.md == 3 {
+            return Err(Stop::Undefined);
+        }
+        let w = match f.pp {
+            _ if f.w => 64,
+            1 => 16,
+            _ => 32,
+        };
+        let turned = |v: u64| v.swap_bytes() >> (64 - w);
+        if f.op == 0xf0 {
+            let v = self.rd(self.ea, w)?;
+            self.sr(self.reg, w, turned(v));
+            Ok(())
+        } else {
+            self.wr(self.ea, w, turned(self.gr(self.reg, w)))
+        }
+    }
+
+    /// BMI1's and BMI2's instructions of three general operands (R233): the
+    /// register in ModRM's register field is written; `v` is the one VEX.vvvv
+    /// names, `e` the register or memory of r/m.
+    ///
+    /// The flags the manual leaves undefined are as the rented Granite Rapids
+    /// leaves them (R233).
+    fn bmi(&mut self, f: &Form) -> R<()> {
+        let w = Self::gw(f);
+        let e = self.rm_get(w)?;
+        let v = f.v.map_or(0, |v| self.gr(v, w));
+        let top = super::msb(w);
+        let all = super::mask(w);
+        let kept = self.c.rflags & !super::ARITH;
+        let (sign, zero) = (|r: u64| if r & top != 0 { super::SF } else { 0 }, |r: u64| if r & all == 0 { super::ZF } else { 0 });
+        match (f.op, f.pp) {
+            // ANDN: the second source and not the first.
+            (0xf2, _) => {
+                let r = !v & e;
+                self.sr(self.reg, w, r);
+                self.c.rflags = kept | sign(r) | zero(r);
+            }
+            // BZHI: the bits from the index up are zeroed; an index past the operand
+            // leaves it whole and sets CF.
+            (0xf5, 0) => {
+                let n = v & 0xff;
+                let r = if n < w as u64 { e & ((1u64 << n) - 1) } else { e };
+                self.sr(self.reg, w, r);
+                self.c.rflags = kept | sign(r) | zero(r) | if n >= w as u64 { super::CF } else { 0 };
+            }
+            // PEXT: the source's bits where the mask has ones, gathered at the bottom.
+            (0xf5, 2) => {
+                let (mut r, mut k) = (0u64, 0);
+                for i in 0..w {
+                    if e >> i & 1 != 0 {
+                        r |= (v >> i & 1) << k;
+                        k += 1;
+                    }
+                }
+                self.sr(self.reg, w, r);
+            }
+            // PDEP: the source's low bits, spread to where the mask has ones.
+            (0xf5, _) => {
+                let (mut r, mut k) = (0u64, 0);
+                for i in 0..w {
+                    if e >> i & 1 != 0 {
+                        r |= (v >> k & 1) << i;
+                        k += 1;
+                    }
+                }
+                self.sr(self.reg, w, r);
+            }
+            // MULX: RDX times the operand, the low half to the register in vvvv and
+            // then the high half to the one in ModRM, which stays if they are one.
+            (0xf6, _) => {
+                let product = (self.gr(2, w) as u128) * (e as u128);
+                if let Some(low) = f.v {
+                    self.sr(low, w, product as u64 & all);
+                }
+                self.sr(self.reg, w, (product >> w) as u64 & all);
+            }
+            // BEXTR: from the bit the control's low byte names, as many bits as its
+            // second byte says.
+            (0xf7, 0) => {
+                let (start, len) = (v & 0xff, v >> 8 & 0xff);
+                let shifted = if start < w as u64 { e >> start } else { 0 };
+                let r = if len < w as u64 { shifted & ((1u64 << len) - 1) } else { shifted };
+                self.sr(self.reg, w, r);
+                self.c.rflags = kept | zero(r);
+            }
+            // SHLX, SARX, SHRX: by the count in vvvv's register, cut to the operand's
+            // size; no flag is written.
+            (0xf7, pp) => {
+                let n = (v & (w as u64 - 1)) as u32;
+                let r = match pp {
+                    1 => e << n,
+                    2 => (super::sx(e, w) as i64 >> n) as u64,
+                    _ => e >> n,
+                };
+                self.sr(self.reg, w, r);
+            }
+            // RORX: turned right by the byte's count; no flag is written.
+            _ => {
+                let n = (self.fb()? & (w as u64 - 1)) as u32;
+                let r = if n == 0 { e } else { e >> n | e << (w - n) };
+                self.sr(self.reg, w, r);
+            }
+        }
+        Ok(())
+    }
+
+    /// BLSR, BLSMSK, BLSI (R233), chosen by ModRM's middle field: the lowest set
+    /// bit cleared; a mask up to it; that bit alone. The result goes to the
+    /// register VEX.vvvv names.
+    fn bls(&mut self, f: &Form) -> R<()> {
+        let w = Self::gw(f);
+        let kind = self.reg & 7;
+        if !(1..=3).contains(&kind) {
+            return Err(Stop::Undefined);
+        }
+        let e = self.rm_get(w)?;
+        let all = super::mask(w);
+        let r = match kind {
+            1 => e & e.wrapping_sub(1),
+            2 => e ^ e.wrapping_sub(1),
+            _ => e & e.wrapping_neg(),
+        } & all;
+        if let Some(to) = f.v {
+            self.sr(to, w, r);
+        }
+        let carry = if kind == 3 { e != 0 } else { e == 0 };
+        let mut flags = self.c.rflags & !super::ARITH;
+        flags |= if carry { super::CF } else { 0 } | if r == 0 { super::ZF } else { 0 } | if r & super::msb(w) != 0 { super::SF } else { 0 };
+        self.c.rflags = flags;
+        Ok(())
+    }
+
     /// CRC32: the sum (CRC-32C, the polynomial 11EDC6F41h) in the register's low
     /// half, gone on over the bytes of the second operand, the lowest first. The
     /// register's upper half is cleared.
@@ -2821,6 +2993,12 @@ mod tests {
             for row in *rows {
                 assert!(row.pp < 4 && !row.name.is_empty());
                 assert!(map != 0 || is(row.op), "{}: the interpreter does not hand its opcode to this file", row.name);
+                // A row of a later CPU is not there for the one r64m is in this
+                // test. (That it is found as that CPU is the test `vectors`'s.)
+                if row.since != 0 {
+                    assert!(find(map, row.pp, row.op).is_none(), "{}: found by a CPU before its own", row.name);
+                    continue;
+                }
                 let found = find(map, row.pp, row.op).expect(row.name);
                 assert!(std::ptr::eq(found, row), "{}: another row is found for it", row.name);
             }
