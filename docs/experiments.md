@@ -255,3 +255,4 @@ number passes the file's last, a new file is begun.
 - R226: a block made the first time its address is come to (2026-12-08)
 - R227: translations kept, beside box64 with its own kept (2026-12-08)
 - R228: a block's ways out to r64m in a place of their own (2026-12-08)
+- R229: the ways out still among the blocks' code (2026-12-08)
