@@ -257,3 +257,4 @@ number passes the file's last, a new file is begun.
 - R228: a block's ways out to r64m in a place of their own (2026-12-08)
 - R229: the ways out still among the blocks' code (2026-12-08)
 - R230: how blocks are left, and how far the next one lies (2026-12-08)
+- R231: the line drawn: the README's numbers taken again (2026-12-08)
