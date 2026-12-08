@@ -1,14 +1,14 @@
 {
-  "note": "AWS Graviton3 (c7g.large), 2026-12-06, R198, main at c7986a1, no cache of translations. Medians; TLS: the least of three launches; QEMU's build: one run.",
+  "note": "AWS Graviton3 (c7g.large), 2026-12-08, R231, main at 71081b7, no cache of translations. Medians; TLS: the least of three launches.",
   "rows": [
-    ["NetHack built by make", 106.329, 327.990, 843.507],
-    ["one compilation (cc1 -O2)", 2.002, 5.511, 13.886],
-    ["gcc: a small program", 0.028, 0.248, 0.656],
-    ["python3 started and ended", 0.011, 0.120, 0.335],
-    ["SHA-256 of 64 MB (OpenSSL)", 0.081, 0.473, 0.820],
-    ["AES-256-CTR of 64 MB (OpenSSL)", 0.038, 0.164, 0.272],
-    ["TLS: start to first answer", 579, 1715, 7607],
-    ["TLS: new connection", 3.62, 10.63, 31.44],
-    ["TLS: kept connection", 1.024, 4.525, 8.194]
+    ["NetHack built by make", 112.178, 262.717, 910.870],
+    ["one compilation (cc1 -O2)", 2.108, 4.215, 15.093],
+    ["gcc: a small program", 0.0317, 0.220, 0.677],
+    ["python3 started and ended", 0.0127, 0.103, 0.355],
+    ["SHA-256 of 64 MB (OpenSSL)", 0.083, 0.433, 0.842],
+    ["AES-256-CTR of 64 MB (OpenSSL)", 0.039, 0.125, 0.275],
+    ["TLS: start to first answer", 652, 1487, 8272],
+    ["TLS: new connection", 4.17, 10.94, 34.22],
+    ["TLS: kept connection", 1.091, 4.922, 9.808]
   ]
 }

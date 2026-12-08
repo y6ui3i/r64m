@@ -5,83 +5,89 @@
 <text x="24" y="54" class="s">r64m's time ÷ native's time. Shorter is better.</text>
 <line x1="300.0" y1="78" x2="300.0" y2="348" stroke="#34332f" stroke-width="1"/>
 <text x="300.0" y="364" class="s" text-anchor="middle">0×</text>
-<line x1="480.0" y1="78" x2="480.0" y2="348" stroke="#34332f" stroke-width="1"/>
-<text x="480.0" y="364" class="s" text-anchor="middle">4×</text>
-<line x1="660.0" y1="78" x2="660.0" y2="348" stroke="#34332f" stroke-width="1"/>
-<text x="660.0" y="364" class="s" text-anchor="middle">8×</text>
+<line x1="408.0" y1="78" x2="408.0" y2="348" stroke="#34332f" stroke-width="1"/>
+<text x="408.0" y="364" class="s" text-anchor="middle">2×</text>
+<line x1="516.0" y1="78" x2="516.0" y2="348" stroke="#34332f" stroke-width="1"/>
+<text x="516.0" y="364" class="s" text-anchor="middle">4×</text>
+<line x1="624.0" y1="78" x2="624.0" y2="348" stroke="#34332f" stroke-width="1"/>
+<text x="624.0" y="364" class="s" text-anchor="middle">6×</text>
+<line x1="732.0" y1="78" x2="732.0" y2="348" stroke="#34332f" stroke-width="1"/>
+<text x="732.0" y="364" class="s" text-anchor="middle">8×</text>
 <line x1="840.0" y1="78" x2="840.0" y2="348" stroke="#34332f" stroke-width="1"/>
-<text x="840.0" y="364" class="s" text-anchor="middle">12×</text>
-<line x1="435.0" y1="72" x2="435.0" y2="348" stroke="#c3c2b7" stroke-width="1.5" stroke-dasharray="4 3"/>
-<text x="440.0" y="70" class="s">the line: 3×</text>
+<text x="840.0" y="364" class="s" text-anchor="middle">10×</text>
+<line x1="462.0" y1="72" x2="462.0" y2="348" stroke="#c3c2b7" stroke-width="1.5" stroke-dasharray="4 3"/>
+<text x="467.0" y="70" class="s">the line: 3×</text>
 <text x="290" y="97" class="l" text-anchor="end">NetHack built by make</text>
-<path d="M300,85 H434.8 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>NetHack built by make: 3.08×</title></path>
-<text x="444.8" y="97" class="v">3.08×</text>
+<path d="M300,85 H422.5 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>NetHack built by make: 2.34×</title></path>
+<text x="432.5" y="97" class="v">2.34×</text>
 <text x="290" y="127" class="l" text-anchor="end">one compilation (cc1 -O2)</text>
-<path d="M300,115 H419.9 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>one compilation (cc1 -O2): 2.75×</title></path>
-<text x="429.9" y="127" class="v">2.75×</text>
+<path d="M300,115 H404.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>one compilation (cc1 -O2): 2.00×</title></path>
+<text x="414.0" y="127" class="v">2.00×</text>
 <text x="290" y="157" class="l" text-anchor="end">gcc: a small program</text>
-<path d="M300,145 H694.6 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>gcc: a small program: 8.86×</title></path>
-<text x="704.6" y="157" class="v">8.86×</text>
+<path d="M300,145 H670.8 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>gcc: a small program: 6.94×</title></path>
+<text x="680.8" y="157" class="v">6.94×</text>
 <text x="290" y="187" class="l" text-anchor="end">python3 started and ended</text>
-<path d="M300,175 H786.9 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>python3 started and ended: 10.91×</title></path>
-<text x="796.9" y="187" class="v">10.91×</text>
+<path d="M300,175 H734.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>python3 started and ended: 8.11×</title></path>
+<text x="744.0" y="187" class="v">8.11×</text>
 <text x="290" y="217" class="l" text-anchor="end">SHA-256 of 64 MB (OpenSSL)</text>
-<path d="M300,205 H558.8 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>SHA-256 of 64 MB (OpenSSL): 5.84×</title></path>
-<text x="568.8" y="217" class="v">5.84×</text>
+<path d="M300,205 H577.7 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>SHA-256 of 64 MB (OpenSSL): 5.22×</title></path>
+<text x="587.7" y="217" class="v">5.22×</text>
 <text x="290" y="247" class="l" text-anchor="end">AES-256-CTR of 64 MB (OpenSSL)</text>
-<path d="M300,235 H490.2 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>AES-256-CTR of 64 MB (OpenSSL): 4.32×</title></path>
-<text x="500.2" y="247" class="v">4.32×</text>
+<path d="M300,235 H469.1 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>AES-256-CTR of 64 MB (OpenSSL): 3.21×</title></path>
+<text x="479.1" y="247" class="v">3.21×</text>
 <text x="290" y="277" class="l" text-anchor="end">TLS: start to first answer</text>
-<path d="M300,265 H429.3 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>TLS: start to first answer: 2.96×</title></path>
-<text x="439.3" y="277" class="v">2.96×</text>
+<path d="M300,265 H419.2 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>TLS: start to first answer: 2.28×</title></path>
+<text x="429.2" y="277" class="v">2.28×</text>
 <text x="290" y="307" class="l" text-anchor="end">TLS: new connection</text>
-<path d="M300,295 H428.1 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>TLS: new connection: 2.94×</title></path>
-<text x="438.1" y="307" class="v">2.94×</text>
+<path d="M300,295 H437.7 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>TLS: new connection: 2.62×</title></path>
+<text x="447.7" y="307" class="v">2.62×</text>
 <text x="290" y="337" class="l" text-anchor="end">TLS: kept connection</text>
-<path d="M300,325 H494.9 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>TLS: kept connection: 4.42×</title></path>
-<text x="504.9" y="337" class="v">4.42×</text>
+<path d="M300,325 H539.6 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>TLS: kept connection: 4.51×</title></path>
+<text x="549.6" y="337" class="v">4.51×</text>
 <text x="24" y="406" class="t">r64m against QEMU 9.2.2 user mode: times as fast</text>
 <text x="24" y="426" class="s">QEMU's time ÷ r64m's time, the same x86-64 image. Longer is better.</text>
 <line x1="300.0" y1="450" x2="300.0" y2="720" stroke="#34332f" stroke-width="1"/>
 <text x="300.0" y="736" class="s" text-anchor="middle">0×</text>
-<line x1="408.0" y1="450" x2="408.0" y2="720" stroke="#34332f" stroke-width="1"/>
-<text x="408.0" y="736" class="s" text-anchor="middle">1×</text>
-<line x1="516.0" y1="450" x2="516.0" y2="720" stroke="#34332f" stroke-width="1"/>
-<text x="516.0" y="736" class="s" text-anchor="middle">2×</text>
-<line x1="624.0" y1="450" x2="624.0" y2="720" stroke="#34332f" stroke-width="1"/>
-<text x="624.0" y="736" class="s" text-anchor="middle">3×</text>
-<line x1="732.0" y1="450" x2="732.0" y2="720" stroke="#34332f" stroke-width="1"/>
-<text x="732.0" y="736" class="s" text-anchor="middle">4×</text>
+<line x1="390.0" y1="450" x2="390.0" y2="720" stroke="#34332f" stroke-width="1"/>
+<text x="390.0" y="736" class="s" text-anchor="middle">1×</text>
+<line x1="480.0" y1="450" x2="480.0" y2="720" stroke="#34332f" stroke-width="1"/>
+<text x="480.0" y="736" class="s" text-anchor="middle">2×</text>
+<line x1="570.0" y1="450" x2="570.0" y2="720" stroke="#34332f" stroke-width="1"/>
+<text x="570.0" y="736" class="s" text-anchor="middle">3×</text>
+<line x1="660.0" y1="450" x2="660.0" y2="720" stroke="#34332f" stroke-width="1"/>
+<text x="660.0" y="736" class="s" text-anchor="middle">4×</text>
+<line x1="750.0" y1="450" x2="750.0" y2="720" stroke="#34332f" stroke-width="1"/>
+<text x="750.0" y="736" class="s" text-anchor="middle">5×</text>
 <line x1="840.0" y1="450" x2="840.0" y2="720" stroke="#34332f" stroke-width="1"/>
-<text x="840.0" y="736" class="s" text-anchor="middle">5×</text>
-<line x1="516.0" y1="444" x2="516.0" y2="720" stroke="#c3c2b7" stroke-width="1.5" stroke-dasharray="4 3"/>
-<text x="521.0" y="442" class="s">the aim: 2×</text>
+<text x="840.0" y="736" class="s" text-anchor="middle">6×</text>
+<line x1="480.0" y1="444" x2="480.0" y2="720" stroke="#c3c2b7" stroke-width="1.5" stroke-dasharray="4 3"/>
+<text x="485.0" y="442" class="s">the aim: 2×</text>
 <text x="290" y="469" class="l" text-anchor="end">NetHack built by make</text>
-<path d="M300,457 H573.7 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>NetHack built by make: 2.57×</title></path>
-<text x="583.7" y="469" class="v">2.57×</text>
+<path d="M300,457 H608.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>NetHack built by make: 3.47×</title></path>
+<text x="618.0" y="469" class="v">3.47×</text>
 <text x="290" y="499" class="l" text-anchor="end">one compilation (cc1 -O2)</text>
-<path d="M300,487 H568.1 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>one compilation (cc1 -O2): 2.52×</title></path>
-<text x="578.1" y="499" class="v">2.52×</text>
+<path d="M300,487 H618.3 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>one compilation (cc1 -O2): 3.58×</title></path>
+<text x="628.3" y="499" class="v">3.58×</text>
 <text x="290" y="529" class="l" text-anchor="end">gcc: a small program</text>
-<path d="M300,517 H581.7 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>gcc: a small program: 2.65×</title></path>
-<text x="591.7" y="529" class="v">2.65×</text>
+<path d="M300,517 H573.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>gcc: a small program: 3.08×</title></path>
+<text x="583.0" y="529" class="v">3.08×</text>
 <text x="290" y="559" class="l" text-anchor="end">python3 started and ended</text>
-<path d="M300,547 H597.5 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>python3 started and ended: 2.79×</title></path>
-<text x="607.5" y="559" class="v">2.79×</text>
+<path d="M300,547 H606.2 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>python3 started and ended: 3.45×</title></path>
+<text x="616.2" y="559" class="v">3.45×</text>
 <text x="290" y="589" class="l" text-anchor="end">SHA-256 of 64 MB (OpenSSL)</text>
-<path d="M300,577 H483.2 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>SHA-256 of 64 MB (OpenSSL): 1.73×</title></path>
-<text x="493.2" y="589" class="v">1.73×</text>
+<path d="M300,577 H471.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>SHA-256 of 64 MB (OpenSSL): 1.94×</title></path>
+<text x="481.0" y="589" class="v">1.94×</text>
 <text x="290" y="619" class="l" text-anchor="end">AES-256-CTR of 64 MB (OpenSSL)</text>
-<path d="M300,607 H475.1 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>AES-256-CTR of 64 MB (OpenSSL): 1.66×</title></path>
-<text x="485.1" y="619" class="v">1.66×</text>
+<path d="M300,607 H494.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>AES-256-CTR of 64 MB (OpenSSL): 2.20×</title></path>
+<text x="504.0" y="619" class="v">2.20×</text>
 <text x="290" y="649" class="l" text-anchor="end">TLS: start to first answer</text>
-<path d="M300,637 H775.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>TLS: start to first answer: 4.44×</title></path>
-<text x="785.0" y="649" class="v">4.44×</text>
+<path d="M300,637 H796.7 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>TLS: start to first answer: 5.56×</title></path>
+<text x="806.7" y="649" class="v">5.56×</text>
 <text x="290" y="679" class="l" text-anchor="end">TLS: new connection</text>
-<path d="M300,667 H615.4 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>TLS: new connection: 2.96×</title></path>
-<text x="625.4" y="679" class="v">2.96×</text>
+<path d="M300,667 H577.5 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>TLS: new connection: 3.13×</title></path>
+<text x="587.5" y="679" class="v">3.13×</text>
 <text x="290" y="709" class="l" text-anchor="end">TLS: kept connection</text>
-<path d="M300,697 H491.6 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>TLS: kept connection: 1.81×</title></path>
-<text x="501.6" y="709" class="v">1.81×</text>
-<text x="24" y="756" class="s">AWS Graviton3 (c7g.large), 2026-12-06, R198, main at c7986a1, no cache of translations. Medians; TLS: the least of three launches; QEMU's build: one run.</text>
+<path d="M300,697 H475.3 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>TLS: kept connection: 1.99×</title></path>
+<text x="485.3" y="709" class="v">1.99×</text>
+<text x="24" y="756" class="s">AWS Graviton3 (c7g.large), 2026-12-08, R231, main at 71081b7, no cache of translations. Medians; TLS: the least of three launches.</text>
 </svg>
