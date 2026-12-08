@@ -1281,13 +1281,16 @@ struct Emit<'a> {
     /// With `--jit-count`: where the words are that an ordinary going does not run
     /// (R217), to be taken off the lengths the count is made with.
     idle: Vec<usize>,
+    /// The address of the instruction a way out is written for, where that is not
+    /// the one being translated (a jump's way taken, written after the block).
+    leaves: Option<u64>,
     /// Where the instruction of each lookup in the table that says its size is
     /// (`Built::lookups`).
     lookups: Vec<u32>,
     /// The ways out to a constant address written so far: where each one's branch is
     /// and the address. What hands the address to r64m is written after the block's
     /// end, out of the way of the code that runs (R072).
-    outs: Vec<(usize, u64)>,
+    outs: Vec<(usize, u64, bool)>,
 }
 
 impl Emit<'_> {
@@ -2735,7 +2738,10 @@ impl Emit<'_> {
     /// address over stood after every branch, never run once it was joined, and
     /// the code that ran was spread over three times the memory it needed).
     fn leave_counted(&mut self, rip: u64) {
-        self.outs.push((self.w.len(), rip));
+        // Whether it goes on to an address after the instruction it leaves (R225):
+        // such a way is joined past the look its block begins with.
+        let on = rip > self.leaves.unwrap_or(self.now.0);
+        self.outs.push((self.w.len(), rip, on));
         self.put(a64::nop());
     }
 
@@ -2745,10 +2751,13 @@ impl Emit<'_> {
     /// `jump`: how many words before the branch a conditional jump is whose way
     /// taken is the branch alone (R195). It is said, for the join, by an
     /// instruction that does nothing (a MOVZ to the zero register) after the ADR.
-    fn hand_over(&mut self, branch: usize, rip: u64, jump: Option<usize>) {
+    ///
+    /// `on`: the address is after the instruction that goes there, said by the low
+    /// bit of what is left in `left_from` (R225).
+    fn hand_over(&mut self, branch: usize, rip: u64, jump: Option<usize>, on: bool) {
         let here = self.w.len();
         self.w[branch] = a64::b((here - branch) as i32);
-        self.put(a64::adr(T1, -(((here - branch) * 4) as i32)));
+        self.put(a64::adr(T1, on as i32 - ((here - branch) * 4) as i32));
         if let Some(words) = jump.and_then(|w| u16::try_from(w).ok()) {
             self.put(a64::movz(true, a64::ZR, words, 0));
         }
@@ -2844,7 +2853,7 @@ pub struct Spare {
     lookups: Vec<u32>,
     bails: Vec<(usize, u64, usize)>,
     checks: Vec<(usize, usize)>,
-    outs: Vec<(usize, u64)>,
+    outs: Vec<(usize, u64, bool)>,
     takens: Vec<(usize, usize)>,
     /// The first word of the record of the flags as it is where the block is to
     /// begin (R203), or zero: what a block that begins with a conditional jump
@@ -2870,7 +2879,7 @@ fn emptied<T>(v: &mut Vec<T>) -> Vec<T> {
 /// than one thread: every load and store of the guest's memory keeps x86's order
 /// between threads.
 pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut Spare) -> Option<Built> {
-    let mut e = Emit { w: emptied(&mut spare.words), ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), now: (0, 0), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, strict: strict(), plain: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new), idle: Vec::new() };
+    let mut e = Emit { w: emptied(&mut spare.words), ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), now: (0, 0), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, strict: strict(), plain: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new), idle: Vec::new(), leaves: None };
     let mut starts = emptied(&mut spare.starts);
     let mut taken: Vec<Taken> = Vec::new();
     let mut sse = false;
@@ -2878,12 +2887,14 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
     // A block begins by looking whether a signal waits for the thread (ADR 0019,
     // point 2): if one does, it is left at once for the interpreter, before its
     // first instruction. A loop that jumps to its own start looks each time round.
-    // Only a block that a cycle of blocks must pass through keeps the look (R037):
-    // one with a jump or a call to an address not after itself. Whatever goes round
-    // for ever goes through one of those, or through a return or a jump through an
-    // operand, which go by the table of blocks: while a signal waits the thread's
-    // table has every place empty, and such a block is left by its lookup (R224).
-    let mut cycle = false;
+    // The look is the block's first word and the first of its two ways in; the
+    // second is the word after (R225). What comes to a block by a jump or a call
+    // to an address not after itself comes in by the first, and everything else
+    // by the second. Whatever goes round for ever in generated code goes back
+    // somewhere, or goes through a return or a jump through an operand, which go
+    // by the table of blocks: while a signal waits the thread's table has every
+    // place empty, and such a block is left by its lookup (R224).
+    let mut own_loop = false;
     // The instruction about to be translated is the second of a pair of PUSHes or
     // POPs, or the RET after a POP, and the first did its store or load (R215).
     let mut paired = false;
@@ -2917,10 +2928,6 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
         let before = e.w.len();
         let due_before = e.due;
         e.seg = if ins.op == 0x8d { 0 } else { ins.seg };
-        cycle |= match ins.op {
-            0xe8 | 0xe9 | 0xeb | 0x70..=0x7f | 0x180..=0x18f => ins.imm as u64 <= at,
-            _ => false,
-        };
         starts.push((e.w.len() as u32, at));
         e.begin(at, starts.len() - 1);
         let next = at.wrapping_add(ins.len as u64);
@@ -3519,6 +3526,7 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
                     // is to be checked.
                     Some(Jump::If(cond)) if target == rip && !e.exact && e.way_needs(target, later).is_none() => {
                         e.ran(n as u32);
+                        own_loop = true;
                         e.put(a64::b_cond(cond, -(e.w.len() as i32)));
                         e.leave_way(next, later);
                     }
@@ -3582,7 +3590,7 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
         }
         if not_here {
             e.w.truncate(before);
-            e.outs.retain(|&(branch, _)| branch < before);
+            e.outs.retain(|&(branch, _, _)| branch < before);
             e.lookups.retain(|&at| (at as usize) < before);
             e.bails.retain(|&(jump, _, _)| jump < before);
             e.moves.retain(|&(start, _, _)| start < before);
@@ -3633,19 +3641,18 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
         if let Some(l) = way.later {
             e.write_later(l);
         }
+        // (Left by the jump, not by the block's last instruction.)
+        e.leaves = Some(starts[way.n - 1].1);
         e.leave(way.target, way.n);
+        e.leaves = None;
         // Its way out the branch alone: the jump may go where the branch goes (R195).
         if e.w.len() == here + 1 {
             takens.push((way.jump, here));
         }
     }
-    // And the ways out to the interpreter. The first is the look's, which a block
-    // that no cycle passes through has no use for: such a block is not made longer
-    // by it (blocks are small, and seven instructions more at each one's end showed
-    // as some hundredths of the time of code that is all blocks, R037).
-    let skip = if cycle { 0 } else { 1 };
+    // And the ways out to the interpreter. The first is the look's.
     let mut bails = std::mem::take(&mut e.bails);
-    for (jump, at, n) in bails.drain(..).skip(skip) {
+    for (jump, at, n) in bails.drain(..) {
         // The distance goes into bits 5 to 23 of the B.cond (5 to 18 of the look's
         // test of a bit, which is never further than that reaches).
         debug_assert!(e.w.len() - jump < 1 << 13);
@@ -3665,47 +3672,44 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
     spare.checks = checks;
     // And what the ways out to constant addresses go to until they are joined.
     let mut outs = std::mem::take(&mut e.outs);
-    for (branch, rip) in outs.drain(..) {
+    for (branch, rip, on) in outs.drain(..) {
         let jump = takens.iter().find(|&&(_, b)| b == branch).map(|&(j, _)| branch - j);
-        e.hand_over(branch, rip, jump);
+        e.hand_over(branch, rip, jump, on);
     }
     spare.outs = outs;
     spare.takens = takens;
-    // The look is taken out of a block no cycle passes through: the instruction at
-    // its start, with everything after it one place earlier. (What jumps within the
-    // block jumps by a distance, which is the same.)
     let mut e_pads = std::mem::take(&mut e.pads);
     let mut e_lookups = std::mem::take(&mut e.lookups);
     let mut words = e.w;
-    if !cycle {
-        words.remove(0);
-        for start in &mut starts {
-            start.0 -= 1;
-        }
-        for pad in &mut e_pads {
-            pad.0 -= 1;
-        }
-        for at in &mut e_lookups {
-            *at -= 1;
-        }
-        body -= 1;
-    }
-    // A block that uses the XMM registers loads them first. What was written for it
-    // comes after: its jumps to itself are to where it was to begin, past the loading
-    // (a loop of one block has loaded them).
+    // A block that uses the XMM registers loads them after its look, so that the
+    // second way in loads them too. (What jumps within the block jumps by a
+    // distance, which is the same; the look's own jump is over the loading.) One
+    // that jumps to its own start keeps the look it was written with after the
+    // loading, for that jump (a loop of one block has loaded them), and has
+    // another before, which goes where that one goes.
     if sse {
-        let first = load_xmm(rip, ordered);
+        let mut first = load_xmm(rip, ordered);
+        let over = (first.len() + own_loop as usize) as u32;
+        let far = (words[0] >> 5 & 0x3fff) + over;
+        debug_assert!(far < 1 << 13);
+        let look = words[0] & !(0x3fff << 5) | far << 5;
+        if own_loop {
+            first.insert(0, look);
+            words.splice(0..0, first);
+        } else {
+            words[0] = look;
+            words.splice(1..1, first);
+        }
         for start in &mut starts {
-            start.0 += first.len() as u32;
+            start.0 += over;
         }
         for pad in &mut e_pads {
-            pad.0 += first.len() as u32;
+            pad.0 += over;
         }
         for at in &mut e_lookups {
-            *at += first.len() as u32;
+            *at += over;
         }
-        body += first.len() as u32;
-        words.splice(0..0, first);
+        body += over;
     }
     let counted = entry.map(|entry| (entry, e.exits.take().unwrap_or_default(), less));
     Some(Built { words, starts, end: at, seen: e.seen, read: e.read, pads: e_pads, lookups: e_lookups, counted, body })

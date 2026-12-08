@@ -398,7 +398,8 @@ impl Jit {
                         // And generated code that comes to this address by a return
                         // or through an operand finds it in the table from now on.
                         if !self.check {
-                            let to = self.pads.get(&c.rip).copied().unwrap_or(self.blocks[id].code as u64);
+                            // (The block's second way in: a lookup needs no look, R224.)
+                            let to = self.pads.get(&c.rip).copied().unwrap_or(self.blocks[id].code as u64 + 4);
                             let place = &mut self.table[Self::place(self.table.len(), c.rip)];
                             let put_out = self.from == 0 && place[0] != c.rip && place[0] != u64::MAX;
                             *place = [c.rip, to];
@@ -610,10 +611,16 @@ impl Jit {
     /// Rewrites the jump at `site` to go to a block's code. Where it went before (the
     /// code that hands its address to r64m, after its own block's end: R072) is kept,
     /// to point it back there if the block is forgotten.
+    ///
+    /// `site` as generated code left it in `left_from`: its low bit says that the
+    /// jump goes on to an address after itself, and is joined to the block's second
+    /// way in, past the look; one that goes back is joined to the look (R225).
     fn join(&mut self, site: u64, id: usize) {
+        let to = self.blocks[id].code as i64 + 4 * (site & 1) as i64;
+        let site = site & !3;
         let before = unsafe { (site as *const u32).read() };
         let unjoined = site.wrapping_add((((before << 6) as i32 >> 6) as i64 * 4) as u64);
-        let words = (self.blocks[id].code as i64 - site as i64) / 4;
+        let words = (to - site as i64) / 4;
         let branch = (site as *const u8, a64::b(words as i32));
         self.blocks[id].incoming.push((site, unjoined));
         self.stats.joined += 1;
@@ -622,7 +629,7 @@ impl Jit {
         // back to the branch with the rest of `incoming` if the block is forgotten.
         // The two are written together, the processor told once.
         if let Some(jump) = jump_to(site, unjoined) {
-            let words = (self.blocks[id].code as i64 - jump as i64) / 4;
+            let words = (to - jump as i64) / 4;
             if (-(1 << 18)..1 << 18).contains(&words) {
                 let cond = unsafe { (jump as *const u32).read() } & 15;
                 unsafe { self.code.rewrite_pair(branch, (jump as *const u8, a64::b_cond_bits(cond, words as i32))) };
@@ -4328,8 +4335,9 @@ mod tests {
             c.reg[RBX] = 1000;
         });
         assert_eq!((c.xmm[2], c.xmm[3], c.reg[RDX]), (501.0f64.to_bits(), 9, 1000));
-        // A block with no SSE in it does not begin with the loading, and one with does.
-        let begins = |code: &[u8]| translate(&guest(code, &[]), CODE, false).unwrap().words[0];
+        // A block with no SSE in it does not begin with the loading, and one with
+        // does, after its look: where its second way in is (R225).
+        let begins = |code: &[u8]| translate(&guest(code, &[]), CODE, false).unwrap().words[1];
         let loading = a64::mem_imm(a64::Size::X, a64::Mem::Load, 16, 31, crate::jit::XMM_LOADED);
         assert_ne!(begins(&[0x83, 0xc2, 0x01, 0x0f, 0x05]), loading);
         assert_eq!(begins(&[0xf2, 0x0f, 0x58, 0xca, 0x0f, 0x05]), loading);
@@ -4644,20 +4652,42 @@ mod tests {
         assert_eq!((run(&mut jit, &mut m), jit.stats.blocks), (11, 3));
     }
     #[test]
-    fn only_a_block_that_a_cycle_passes_through_looks_for_a_signal() {
-        // The look: a branch if the top bit of the count is set (wherever to).
+    fn a_block_looks_for_a_signal_where_it_is_come_back_to() {
+        // The look: a branch if the top bit of the count is set (wherever to). It is
+        // every block's first word (R225).
         let look = a64::tbnz_top(27, 0);
-        let begins = |code: &[u8]| translate(&guest(code, &[]), CODE, false).unwrap().words[0] & !(0x3fff << 5);
-        // A straight run, and a jump forward: no look.
-        assert_ne!(begins(&[0x83, 0xc2, 0x01, 0x0f, 0x05]), look);
-        assert_ne!(begins(&[0x83, 0xc2, 0x01, 0xeb, 0x02, 0x90, 0x90, 0x0f, 0x05]), look);
-        // A jump back to itself, a jump back to before itself: each looks.
-        assert_eq!(begins(&[0x83, 0xea, 0x01, 0x75, 0xfb, 0x0f, 0x05]), look);
-        assert_eq!(begins(&[0x83, 0xea, 0x01, 0xeb, 0xf0]), look);
-        // A return, a call through a register: no look, since each goes by the
-        // table, which has every place empty while a signal waits (R224).
-        assert_ne!(begins(&[0x83, 0xc2, 0x01, 0xc3]), look);
-        assert_ne!(begins(&[0x83, 0xc2, 0x01, 0xff, 0xd0]), look);
+        let made = |code: &[u8]| translate(&guest(code, &[]), CODE, false).unwrap().words;
+        for code in [&[0x83, 0xc2, 0x01, 0x0f, 0x05][..], &[0x83, 0xea, 0x01, 0x75, 0xfb, 0x0f, 0x05], &[0x83, 0xc2, 0x01, 0xc3]] {
+            assert_eq!(made(code)[0] & !(0x3fff << 5), look);
+        }
+        // A way out says whether it goes on or back, by the low bit of the address
+        // it leaves for r64m (an ADR into T1): a jump forward, and a jump back.
+        let says = |code: &[u8]| -> Vec<u32> { made(code).iter().filter(|&&w| w & 0x9f00_001f == 0x1000_0011).map(|w| w >> 29 & 1).collect() };
+        assert_eq!(says(&[0x83, 0xc2, 0x01, 0xeb, 0x02, 0x90, 0x90, 0x0f, 0x05]), [1]);
+        assert_eq!(says(&[0x83, 0xea, 0x01, 0xeb, 0xf0]), [0]);
+        // Two blocks that go round: the jump on is joined past the second's look, the
+        // jump back to the first's look.
+        //   a: add edx, 1; jmp b; b: sub ebx, 1; jne a; syscall
+        let code = [0x83, 0xc2, 0x01, 0xeb, 0x00, 0x83, 0xeb, 0x01, 0x75, 0xf6, 0x0f, 0x05];
+        let mut m = guest(&code, &[]);
+        let mut jit = Jit::new(false, 1).unwrap();
+        let mut c = Cpu::new(CODE, DATA + 4096);
+        c.reg[RBX] = 1000;
+        assert!(matches!(jit.run(&mut c, &mut m), Event::Syscall));
+        assert_eq!((c.reg[RDX], c.reg[RBX]), (1000, 0));
+        let block = |rip: u64| match jit.places.get(&rip) {
+            Some(&Place::Block(id)) => &jit.blocks[id],
+            _ => panic!("no block at {rip:#x}"),
+        };
+        let goes = |site: u64| {
+            let w = unsafe { (site as *const u32).read() };
+            let words = if w & 0xff00_0010 == 0x5400_0000 { ((w << 8) as i32 >> 13) as i64 } else { ((w << 6) as i32 >> 6) as i64 };
+            site.wrapping_add((words * 4) as u64)
+        };
+        let (a, b) = (block(CODE), block(CODE + 5));
+        assert!(!a.incoming.is_empty() && !b.incoming.is_empty());
+        assert!(a.incoming.iter().all(|&(site, _)| goes(site) == a.code as u64));
+        assert!(b.incoming.iter().all(|&(site, _)| goes(site) == b.code as u64 + 4));
         // A loop is left when the word is set, at its start, with what it had done.
         let code = [0x83, 0xc2, 0x01, 0x83, 0xeb, 0x01, 0x75, 0xf8, 0x0f, 0x05];
         let mut m = guest(&code, &[]);
@@ -4676,23 +4706,24 @@ mod tests {
     fn a_waiting_signal_makes_a_return_miss_the_table() {
         // A loop that goes round by a return alone (RAX is its own start):
         //   sub ebx, 1; jz out; push rax; ret; out: syscall
-        // Its block has no look (R224). Once the table has its place it goes round
+        // Nothing in it comes to the look (R224). Once the table has its place it goes round
         // in generated code; with the thread's word set the way in gives it the
         // table with every place empty, and it is out after one round.
         let code = [0x83, 0xeb, 0x01, 0x74, 0x02, 0x50, 0xc3, 0x0f, 0x05];
         let mut m = guest(&code, &[]);
-        assert_ne!(translate(&m, CODE, false).unwrap().words[0] & !(0x3fff << 5), a64::tbnz_top(27, 0));
         let mut jit = Jit::new(false, 1).unwrap();
         let mut c = Cpu::new(CODE, DATA + 4096);
         (c.reg[RAX], c.reg[RBX]) = (CODE, 1000);
         assert!(matches!(jit.run(&mut c, &mut m), Event::Syscall));
         assert_eq!(c.reg[RBX], 0);
         let Some(&Place::Block(id)) = jit.places.get(&CODE) else { panic!("no block at the loop's start") };
-        (c.rip, c.reg[RBX], c.kick) = (CODE, 1000, 1);
-        jit.run_block(id, &mut c, &mut m).unwrap();
+        // (By its second way in, as a lookup comes to it: past the look.)
+        let past = unsafe { jit.blocks[id].code.add(4) };
+        (c.rip, c.reg[RBX], c.kick, c.no_table) = (CODE, 1000, 1, jit.none.as_ptr() as u64);
+        unsafe { enter(&mut c, past, m.base(), jit.table.as_ptr()) };
         assert_eq!((c.rip, c.reg[RBX]), (CODE, 999));
         c.kick = 0;
-        jit.run_block(id, &mut c, &mut m).unwrap();
+        unsafe { enter(&mut c, past, m.base(), jit.table.as_ptr()) };
         assert_eq!(c.reg[RBX], 0);
     }
 
