@@ -28,6 +28,10 @@ pub const LONG: u64 = 1 << 14;
 const GIVEN_UP: u8 = 8;
 /// How much generated code there may be before all of it is forgotten.
 const CODE_BYTES: usize = 64 << 20;
+
+/// Whether what leaves for r64m is written away from the blocks' code (R228).
+/// `R64M_TOGETHER` in the environment keeps it after each block, for the measure.
+pub static APART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 /// How often an instruction is begun again because the host refused a store that
 /// the list allows (R057), before the refusal is taken for one that stays.
 const MOST_REFUSALS: u32 = 1000;
@@ -824,7 +828,7 @@ impl Jit {
         if fresh && !guarded && super::cache::on() && !self.check {
             super::cache::keep(super::cache::key(rip, self.ordered), rip, &built, m);
         }
-        let Built { mut words, starts, end, pads, lookups, counted, body, read, .. } = built;
+        let Built { mut words, starts, end, pads, lookups, counted, body, read, far, .. } = built;
         if std::env::var_os("R64M_JIT_DUMP").is_some() {
             // For looking at what was made: each block's address, its instructions'
             // addresses, and its code as words an assembler can be given.
@@ -838,11 +842,13 @@ impl Jit {
                 words[at as usize] = translate::lookup_word(bits);
             }
         }
-        let code = match self.code.append(&words) {
+        // What leaves for r64m is written away from the code that runs (R228).
+        let far = if APART.load(std::sync::atomic::Ordering::Relaxed) { far as usize } else { words.len() };
+        let code = match self.code.append_apart(&words, far) {
             Some(code) => code,
             None => {
                 self.empty(m);
-                match self.code.append(&words) {
+                match self.code.append_apart(&words, far) {
                     Some(code) => code,
                     None => return false,
                 }
@@ -917,6 +923,7 @@ impl Jit {
     fn say_memory(&self) {
         use std::mem::size_of;
         let code = (self.code.used() * 4) as u64;
+        let away = (self.code.away() * 4) as u64;
         let records = (self.blocks.capacity() * size_of::<Block>()) as u64;
         let starts: u64 = self.blocks.iter().map(|b| (b.starts.len() * size_of::<(u32, u32)>()) as u64).sum();
         let instructions: u64 = self.blocks.iter().map(|b| b.starts.len() as u64).sum();
@@ -931,7 +938,7 @@ impl Jit {
         let table = (self.table.len() * 32 + self.lookups.capacity() * 8) as u64;
         let all = code + records + starts + incoming + pads + pieces * 16 + places + pad_map + holds + known + table;
         eprintln!(
-            "r64m: memory of thread {}: {} blocks, {} guest instructions, {} places known; code {code}, block records {records}, starts {starts}, incoming {incoming}, pads {pads}, {pieces} vectors, places {places}, pad map {pad_map}, pages {holds}, known {known}, table {table}; in all {all}",
+            "r64m: memory of thread {}: {} blocks, {} guest instructions, {} places known; code {code} (of it {away} away from the blocks), block records {records}, starts {starts}, incoming {incoming}, pads {pads}, {pieces} vectors, places {places}, pad map {pad_map}, pages {holds}, known {known}, table {table}; in all {all}",
             crate::sys::thread_number(),
             self.blocks.len(),
             instructions,
@@ -1018,7 +1025,8 @@ impl Jit {
                 let words = ((unjoined as i64 - site as i64) / 4) as i32;
                 // A conditional jump made to come here (R195) is put back as one.
                 let now = unsafe { (site as *const u32).read() };
-                let back = if now & 0xff00_0010 == 0x5400_0000 { a64::b_cond_bits(now & 15, words) } else { a64::b(words) };
+                // (An unjoined way out is a `bl`: R228.)
+                let back = if now & 0xff00_0010 == 0x5400_0000 { a64::b_cond_bits(now & 15, words) } else { a64::bl(words) };
                 unsafe { self.code.rewrite(site as *const u8, back) };
             }
             // Its landings are of calls that are no longer there.
@@ -1072,7 +1080,7 @@ impl Jit {
 /// The conditional jump whose way taken is the branch at `site` alone, which goes,
 /// until it is joined, to the code at `unjoined` that hands its address over
 /// (R195): that code says how many words before the branch the jump is, by a MOVZ
-/// to the zero register after its ADR. Held to being a `b.cond` that goes to the
+/// to the zero register after its first instruction. Held to being a `b.cond` that goes to the
 /// branch.
 fn jump_to(site: u64, unjoined: u64) -> Option<u64> {
     let said = unsafe { ((unjoined + 4) as *const u32).read() };
@@ -4679,8 +4687,9 @@ mod tests {
             assert_eq!(made(code)[0] & !(0x3fff << 5), look);
         }
         // A way out says whether it goes on or back, by the low bit of the address
-        // it leaves for r64m (an ADR into T1): a jump forward, and a jump back.
-        let says = |code: &[u8]| -> Vec<u32> { made(code).iter().filter(|&&w| w & 0x9f00_001f == 0x1000_0011).map(|w| w >> 29 & 1).collect() };
+        // it leaves for r64m (T1 made from x30, which the way's `bl` wrote, less
+        // four or three: R228): a jump forward, and a jump back.
+        let says = |code: &[u8]| -> Vec<u32> { made(code).iter().filter(|&&w| w & 0xffc0_03ff == 0xd100_03d1).map(|w| 4 - (w >> 10 & 0xfff)).collect() };
         assert_eq!(says(&[0x83, 0xc2, 0x01, 0xeb, 0x02, 0x90, 0x90, 0x0f, 0x05]), [1]);
         assert_eq!(says(&[0x83, 0xea, 0x01, 0xeb, 0xf0]), [0]);
         // Two blocks that go round: the jump on is joined past the second's look, the
