@@ -12,7 +12,7 @@ The aim this roadmap is laid out against: **the first generation of x86-64 softw
 Stages, not dates. Each step is an experiment with a card in
 [experiments.md](experiments.md) before it runs, and its result after.
 
-## Where it stands (0.1, alpha)
+## Where it stands (0.2, beta)
 
 - What an Ivy Bridge runs in user mode (R101 to R120): x86-64-v2, AES-NI,
   PCLMULQDQ, AVX's first generation, F16C, MMX, each instruction held to the real
@@ -155,8 +155,8 @@ oracle" below).
 
 Before it, a line is drawn: a beta, and the numbers in the README taken again.
 The numbers are taken (R231, 2026-12-08: the build 2.3 times native's time and 3.5
-times as fast as QEMU, where R198 two days before had 3.1 and 2.6); the beta's version and tag are
-not given yet.
+times as fast as QEMU, where R198 two days before had 3.1 and 2.6); the beta is 0.2.0-beta.1,
+tagged on 2026-12-08.
 
 ## 5. Code of 32 bits
 

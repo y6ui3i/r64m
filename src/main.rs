@@ -755,6 +755,6 @@ mod tests {
 
     #[test]
     fn the_banner_names_the_version() {
-        assert!(banner().starts_with("r64m 0.1.0"));
+        assert!(banner().starts_with("r64m 0.2.0-beta.1"));
     }
 }
