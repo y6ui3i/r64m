@@ -251,3 +251,4 @@ number passes the file's last, a new file is begun.
 - R222: the look a block begins with, by why it is there (2026-12-08)
 - R223: R221's and R222's counts taken again on glibc's `cc1` (2026-12-08)
 - R224: a waiting signal makes the thread's lookups miss (2026-12-08)
+- R225: the look only where a way back is taken (2026-12-08)
