@@ -170,7 +170,9 @@ any kind fails it is not for want of an instruction.
 
 ## Later
 
-- **A rented machine as the oracle** (planned, not tried yet). Everything r64m is
+- **A rented machine as the oracle** (tried in R232, 2026-12-09: a Granite Rapids
+  under KVM steps as the Ivy Bridge does, 378 of 386 traces the same bytes and the
+  rest the generation's; its CPUID is `tests/vectors/c8i.cpuid`). Everything r64m is
   held to today was taken on one machine, an Ivy Bridge on a desk. The oracle is a
   program that steps another by `ptrace` and writes what the CPU did
   (`cargo xtask vectors HOST`), and HOST is any x86-64 Linux that SSH reaches: a
