@@ -124,6 +124,11 @@ pub unsafe extern "C" fn enter(cpu: *mut Cpu, code: *const u8, base: *mut u8, ta
         "mov x27, #0",
         "ldr w16, [x19, #{kick}]",
         "orr x27, x27, x16, lsl #63",
+        // And with one waiting, the table is the one with every place empty
+        // (R224), as the handler makes it for one that arrives from here on.
+        "cbz w16, 5f",
+        "ldr x28, [x19, #{none}]",
+        "5:",
         "br x17",
         // The way out.
         "2:",
@@ -189,6 +194,7 @@ pub unsafe extern "C" fn enter(cpu: *mut Cpu, code: *const u8, base: *mut u8, ta
         mxcsr = const offset_of!(Cpu, mxcsr),
         out = const offset_of!(Cpu, way_out),
         kick = const offset_of!(Cpu, kick),
+        none = const offset_of!(Cpu, no_table),
         loaded = const XMM_LOADED,
         kept = const KEPT_D8,
     )
@@ -533,9 +539,9 @@ mod tests {
         c.kick = 1;
         assert_eq!((run(&mut code, &block, &mut c, &m), c.ran & !(1 << 63), c.ran >> 63), (9, 0, 1));
         // The stretch of the way in that the host's handler knows is in the way in,
-        // and is the four instructions from the count's clearing to the jump.
+        // and is the six instructions from the count's clearing to the jump.
         let (begin, end) = (WINDOW[0].load(Ordering::Acquire), WINDOW[1].load(Ordering::Acquire));
-        assert_eq!(end - begin, 12);
+        assert_eq!(end - begin, 20);
         let way_in = enter as *const () as usize;
         assert!(begin > way_in && end < way_in + 400);
         assert!(runs_blocks(begin) && runs_blocks(end - 4) && !runs_blocks(end) && !runs_blocks(way_in));
