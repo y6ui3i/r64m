@@ -25,7 +25,7 @@
 //!                                      Linux host (an ssh name) by `xtask step`, which
 //!                                      is the real CPU stepped, and compared with those
 //!                                      kept (xtask/src/oracle.rs)
-//!   cargo xtask vectors HOST [NAME ...]
+//!   cargo xtask vectors HOST [--cpu=haswell] [NAME ...]
 //!                                      a case for each row of the instruction table,
 //!                                      its trace taken on HOST and kept in
 //!                                      tests/vectors (the test `vectors` holds r64m

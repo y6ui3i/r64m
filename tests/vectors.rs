@@ -33,21 +33,22 @@ fn output(cmd: &mut Command) -> Result<Vec<u8>, Failed> {
     Ok(out.stdout)
 }
 
-fn case(row: &generator::Row) -> Result<(), Failed> {
+fn case(row: &generator::Row, cpu: Option<&str>) -> Result<(), Failed> {
     let program = generator::program(row).ok_or("no program is made for this row")?;
-    held(&row.case(), &format!("{} (0F map `{}`, prefix {}, opcode {:02X})", row.name, row.map, row.pp, row.op), program)
+    held(&row.case(), &format!("{} (0F map `{}`, prefix {}, opcode {:02X})", row.name, row.map, row.pp, row.op), program, cpu)
 }
 
-/// A program's trace by r64m against the one kept from the real machine.
-fn held(name: &str, what: &str, program: Vec<u8>) -> Result<(), Failed> {
+/// A program's trace by r64m, as the CPU named if one is (`--cpu=`), against the one
+/// kept from the real machine.
+fn held(name: &str, what: &str, program: Vec<u8>, cpu: Option<&str>) -> Result<(), Failed> {
     let built = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     std::fs::write(&built, program).map_err(|e| format!("{}: {e}", built.display()))?;
     let kept = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors").join(format!("{name}.trace.gz"));
     if !kept.exists() {
-        return Err(format!("no trace from the real machine for {what} ({name}): `cargo xtask vectors HOST` takes it").into());
+        return Err(format!("no trace from the real machine for {what} ({name}): `cargo xtask vectors HOST{}` takes it", cpu.map(|c| format!(" --cpu={c}")).unwrap_or_default()).into());
     }
     let expected = output(Command::new("gzip").arg("-dc").arg(&kept))?;
-    let out = Command::new(env!("CARGO_BIN_EXE_r64m")).arg("--trace-ymm").arg(&built).output().map_err(|e| format!("r64m: {e}"))?;
+    let out = Command::new(env!("CARGO_BIN_EXE_r64m")).args(cpu.map(|c| format!("--cpu={c}"))).arg("--trace-ymm").arg(&built).output().map_err(|e| format!("r64m: {e}"))?;
     if out.stdout == expected && out.status.code() == Some(0) {
         return Ok(());
     }
@@ -95,6 +96,18 @@ fn main() {
     assert!(!rows.is_empty(), "r64m --rows listed nothing");
     let mut trials = Vec::new();
     let others = generator::others(&rows);
+    // The rows a Haswell added (R233), which r64m has as `--cpu=haswell`: their
+    // traces are from a machine that has them (R232), and r64m is held to them
+    // with the option. The Ivy Bridge's rows, and what it refuses, are held without.
+    let listed = Command::new(env!("CARGO_BIN_EXE_r64m")).args(["--cpu=haswell", "--rows"]).output().expect("r64m --cpu=haswell --rows");
+    let later: Vec<generator::Row> = generator::rows(&String::from_utf8_lossy(&listed.stdout)).into_iter().filter(|r| !rows.contains(r)).collect();
+    assert!(!later.is_empty(), "r64m --cpu=haswell --rows listed nothing more");
+    for row in later {
+        trials.push(Trial::test(format!("{} {} (a Haswell's)", row.case(), row.name), move || case(&row, Some("haswell"))));
+    }
+    for other in generator::others_of_haswell() {
+        trials.push(Trial::test(format!("{} {} (a Haswell's)", other.name, other.what), move || held(other.name, other.what, other.program, Some("haswell"))));
+    }
     for row in rows {
         let name = row.case();
         let by_hand = BY_HAND.iter().find(|(n, _)| *n == name);
@@ -104,14 +117,14 @@ fn main() {
             (_, Some((_, what))) => format!("{name} {} (waits for {what})", row.name),
             _ => format!("{name} {}", row.name),
         };
-        trials.push(Trial::test(label, move || case(&row)).with_ignored_flag(by_hand.is_some() || waits.is_some()));
+        trials.push(Trial::test(label, move || case(&row, None)).with_ignored_flag(by_hand.is_some() || waits.is_some()));
     }
     // And the cases that are not made from rows.
     for other in others {
         // The cases that end instructions in signals (R119) are for where r64m gives
         // the guest signals, which is Linux.
         let signals = other.name.starts_with("v_refused") && cfg!(not(target_os = "linux"));
-        trials.push(Trial::test(format!("{} {}", other.name, other.what), move || held(other.name, other.what, other.program)).with_ignored_flag(signals));
+        trials.push(Trial::test(format!("{} {}", other.name, other.what), move || held(other.name, other.what, other.program, None)).with_ignored_flag(signals));
     }
     // `--cpu=v1` (R120): a row the older CPU has runs as it does without the option
     // (one of MMX registers: the case of a row of XMM registers has its VEX forms
@@ -219,8 +232,24 @@ fn main() {
         }
         Ok(())
     }));
+    // Without `--cpu=haswell` a row that is a Haswell's is no instruction (R233),
+    // and F3h before BSF is nothing.
+    trials.push(Trial::test("without --cpu=haswell: ANDN is no instruction", || {
+        let listed = Command::new(env!("CARGO_BIN_EXE_r64m")).args(["--cpu=haswell", "--rows"]).output().map_err(|e| e.to_string())?;
+        let row = generator::rows(&String::from_utf8_lossy(&listed.stdout)).into_iter().find(|r| r.case() == "v_0f38_0_f2").ok_or("no row for ANDN")?;
+        let built = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ivy_andn");
+        std::fs::write(&built, generator::program(&row).ok_or("no program")?).map_err(|e| e.to_string())?;
+        for way in ["--interpret", "--jit-now"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_r64m")).arg(way).arg(&built).output().map_err(|e| e.to_string())?;
+            let said = String::from_utf8_lossy(&out.stderr);
+            if out.status.success() || !said.contains("not an instruction: C4 E2 60 F2") {
+                return Err(format!("{way}: {}: {said}", out.status).into());
+            }
+        }
+        Ok(())
+    }));
     trials.push(Trial::test("--cpu=: no other name", || {
-        let out = Command::new(env!("CARGO_BIN_EXE_r64m")).args(["--cpu=haswell", "/bin/true"]).output().map_err(|e| e.to_string())?;
+        let out = Command::new(env!("CARGO_BIN_EXE_r64m")).args(["--cpu=skylake", "/bin/true"]).output().map_err(|e| e.to_string())?;
         if out.status.success() || !String::from_utf8_lossy(&out.stderr).contains("whole") {
             return Err("another name was taken".into());
         }

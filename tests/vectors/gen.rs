@@ -342,6 +342,15 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
             data.extend(m.to_le_bytes());
         }
     }
+    // And for a row of general registers alone (R233): the six flags as they are
+    // before each trial, so that a trace shows which the instruction writes.
+    let general_row = matches!(row.ops.as_str(), "GBE" | "BE");
+    let flags_at = data.len();
+    if general_row {
+        for _ in 0..TRIALS {
+            data.extend((random.next() & 0x8d5 | 0x202).to_le_bytes());
+        }
+    }
     let mut c = Code { bytes: Vec::new(), row: row.clone(), mxcsr: raises.then_some(mxcsrs), trial: 0 };
     // mov rsp, TOP - 100h; mov esi, DATA
     c.bytes.extend([0x48, 0xc7, 0xc4]);
@@ -432,6 +441,11 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
                 c.load_general(0, g);
                 c.row(wide, &mem(0, b), byte);
                 c.load(2, b);
+            }
+            // MOVBE's load: RCX as it was is seen where 16 bits are written.
+            "GM" => {
+                c.load_general(1, g);
+                c.row(wide, &mem(1, b), byte);
             }
             "U" => {
                 // Each kind the opcode has in ModRM's middle field; a count that is
@@ -566,7 +580,48 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
     const N: u8 = 8;
     const LIG: u8 = 16;
     const NR: u8 = 32;
-    if row.enc & (X | Y) != 0 {
+    // A row of general registers alone (R233), behind VEX of three bytes: the operand
+    // of r/m is RAX and then memory, the register VEX.vvvv names is RBX, the one
+    // written is RCX (RBX for the row whose kind is in ModRM's middle field); RDX is
+    // MULX's other factor. With W and without. The flags are set before each.
+    if general_row {
+        // The rows whose vvvv is a count or two: small ones most of the time.
+        let counts = row.map == "0f38" && (row.op == 0xf7 || row.op == 0xf5 && row.pp == 0);
+        for trial in 0..TRIALS {
+            let a = trial * SLOT;
+            let byte = Some(random.next() as u8);
+            let v = (row.enc & N != 0).then_some(3);
+            let kinds: &[u8] = if row.ops == "BE" { &[1, 2, 3] } else { &[1] };
+            for wide in [false, true] {
+                for memory in [false, true] {
+                    for &field in kinds {
+                        c.load_general(0, a);
+                        c.load_general(3, a + 8);
+                        c.load_general(2, a + 16);
+                        c.load_general(1, a + 24);
+                        if counts && trial % 2 == 1 {
+                            // and ebx, 7F7Fh or 1F1Fh
+                            c.bytes.extend([0x81, 0xe3]);
+                            c.bytes.extend((if trial % 4 == 1 { 0x7f7fu32 } else { 0x1f1f }).to_le_bytes());
+                        }
+                        // push qword [rsi + the flags]; popfq
+                        c.bytes.extend([0xff]);
+                        c.bytes.extend(mem(6, flags_at + 8 * trial));
+                        c.bytes.push(0x9d);
+                        let modrm = if memory { mem(field, a + 32) } else { regs(field, 0).to_vec() };
+                        c.row_vex(true, false, wide, v, &modrm, byte);
+                    }
+                }
+            }
+            // MULX with both halves to one register: the high half stays.
+            if row.op == 0xf6 && trial % 8 == 0 {
+                c.load_general(0, a);
+                c.load_general(2, a + 16);
+                c.row_vex(true, false, true, Some(1), &regs(1, 0), None);
+            }
+        }
+    }
+    if row.enc & (X | Y) != 0 && !general_row {
         // The rows whose general operand is 64 bits wide with W: tried with it and
         // without. The comparisons of strings too, to see what W is to them there.
         let takes_w = strings || matches!((row.map.as_str(), row.op), ("0f", 0x2a | 0x2c | 0x2d | 0x6e | 0x7e) | ("0f3a", 0x16 | 0x22));
@@ -1601,6 +1656,57 @@ fn refused_own(rows: &[Row]) -> Vec<u8> {
         }
     }
     p.done(data)
+}
+
+/// TZCNT and LZCNT (R233), which are not rows of the table: of 16, 32 and 64 bits,
+/// of a register and of memory, the operand a zero or a small number a quarter of
+/// the time; the six flags set before each.
+fn counts_of_zeros() -> Vec<u8> {
+    let mut random = Random(0x7a5c);
+    let mut data = Vec::new();
+    for trial in 0..TRIALS {
+        let w = match trial % 4 {
+            3 => random.next() % 3,
+            2 => random.word() << (random.next() % 64),
+            _ => random.word(),
+        };
+        data.extend(w.to_le_bytes());
+        data.extend(random.next().to_le_bytes());
+        data.extend((random.next() & 0x8d5 | 0x202).to_le_bytes());
+    }
+    let mut code = begun();
+    for trial in 0..TRIALS {
+        let at = trial * 24;
+        for op in [0xbc, 0xbd] {
+            for size in [16, 32, 64] {
+                for memory in [false, true] {
+                    general(&mut code, 0, at);
+                    general(&mut code, 1, at + 8);
+                    // push qword [rsi + the flags]; popfq
+                    code.push(0xff);
+                    code.extend(mem(6, at + 16));
+                    code.push(0x9d);
+                    if size == 16 {
+                        code.push(0x66);
+                    }
+                    code.push(0xf3);
+                    if size == 64 {
+                        code.push(0x48);
+                    }
+                    code.extend([0x0f, op]);
+                    code.extend(if memory { mem(1, at) } else { regs(1, 0).to_vec() });
+                }
+            }
+        }
+    }
+    code.extend(ENDED);
+    file(data, code)
+}
+
+/// The cases of a Haswell that are not made from rows (R233): for r64m as
+/// `--cpu=haswell`, their traces from a machine that has the instructions.
+pub fn others_of_haswell() -> Vec<Other> {
+    vec![Other { name: "v_tzcnt_lzcnt", what: "tzcnt, lzcnt", program: counts_of_zeros() }]
 }
 
 /// The cases that are not made from rows one by one. (The four of R119 are made
