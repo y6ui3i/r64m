@@ -154,6 +154,9 @@ is counted as slow. The real machine is rented (see "A rented machine as the
 oracle" below).
 
 Before it, a line is drawn: a beta, and the numbers in the README taken again.
+The numbers are taken (R231, 2026-12-08: the build 2.3 times native's time and 3.5
+times as fast as QEMU, where R198 two days before had 3.1 and 2.6); the beta's version and tag are
+not given yet.
 
 ## 5. Code of 32 bits
 
