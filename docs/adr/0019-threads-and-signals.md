@@ -65,10 +65,12 @@ is x86-64's: each thread's registers, and the frame a handler is entered with.
      costs is measured on the primitives first (a card): if it shows, only blocks a
      jump backward arrives at look.
      (As it came to be: R037 kept the look only in blocks a cycle must pass
-     through. Since R224 those are the blocks with a jump or a call to an address
-     not after itself; a return and a jump through an operand go by the table of
-     blocks, and the handler turns the table of the thread it interrupts to one
-     with every place empty, so that such a block goes out by its lookup.)
+     through. Since R224 a return and a jump through an operand need no look:
+     they go by the table of blocks, and the handler turns the table of the
+     thread it interrupts to one with every place empty, so that such a block
+     goes out by its lookup. Since R225 every block has the look as its first
+     word and a second way in after it: a jump or a call to an address not
+     after itself comes in by the look, and everything else past it.)
    - **A fault of the guest's own** (memory it may not touch, a division by nothing,
      what is not an instruction) is delivered the same way if it has a handler, at
      the instruction that faulted, with the address; if it has none, the process
