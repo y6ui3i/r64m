@@ -2742,6 +2742,8 @@ impl Emit<'_> {
     /// code that runs lies together (R072: the seven instructions that hand the
     /// address over stood after every branch, never run once it was joined, and
     /// the code that ran was spread over three times the memory it needed).
+    /// Whoever keeps the block writes that part away from every block's code
+    /// (R228: after each block it was half of all the code written).
     fn leave_counted(&mut self, rip: u64) {
         // Whether it goes on to an address after the instruction it leaves (R225):
         // such a way is joined past the look its block begins with.
