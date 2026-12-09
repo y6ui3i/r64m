@@ -395,7 +395,9 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
         let any = random.next();
         let byte = Some(if trial % 3 == 2 { (any % 40) as u8 } else { any as u8 });
         // With REX.W and without, where the instruction has a general operand.
-        let wide = trial % 2 == 1;
+        // (MOVBE behind 66h is no instruction with REX.W, R238: that is a probe of
+        // `v_refused_haswell`.)
+        let wide = trial % 2 == 1 && !(row.map == "0f38" && row.pp == 1 && matches!(row.op, 0xf0 | 0xf1));
         match row.ops.as_str() {
             // The first operand and the second, which is a register and then memory.
             "VW" | "VWs" | "VWd" | "VWw" => {
@@ -1549,6 +1551,12 @@ fn refused_prefixes(rows: &[Row]) -> Vec<u8> {
             if same.iter().any(|r| r.pp == pp && r.enc & 1 != 0) {
                 continue;
             }
+            // ADCX and ADOX (a Broadwell's) are not asked of the machine that stands
+            // for a Haswell: it is a later CPU with a Haswell's CPUID, and runs
+            // what cannot be kept from it (R238). r64m refuses them, by CPUID.
+            if row.map == "0f38" && row.op == 0xf6 && matches!(pp, 1 | 2) {
+                continue;
+            }
             let other = Row { pp, byte, ..row.clone() };
             p.probe(&bytes_of(&other, |c| c.row(false, &regs(0, 1), Some(1))));
             p.probe(&bytes_of(&other, |c| c.row(false, &mem(0, P_B), Some(1))));
@@ -1643,7 +1651,10 @@ fn refused_own(rows: &[Row]) -> Vec<u8> {
     // (/6 and /7 with memory are VMX's: what hal does with them, a general
     // protection fault, is its kernel's doing, which has VMX switched on for KVM.
     // Not asked.)
-    for kind in (0..6u8).filter(|k| *k != 1) {
+    // (Nor /4, XSAVEC, of the machine that stands for a Haswell, which is a later
+    // CPU and runs it, R238: known by a row only a Haswell has.)
+    let stands_for = rows.iter().any(|r| r.map == "0f38" && r.op == 0xf2);
+    for kind in (0..6u8).filter(|k| *k != 1 && !(*k == 4 && stands_for)) {
         let mut b = vec![0x0f, 0xc7];
         b.extend(mem(kind, P_B));
         p.probe(&b);
@@ -1877,11 +1888,34 @@ fn gathers_refused() -> Vec<u8> {
     p.done(data)
 }
 
+/// What the machine that stands for a Haswell refuses and r64m's rows would not
+/// say (R238): MOVBE behind 66h with REX.W, a load and a store.
+fn refused_of_haswell() -> Vec<u8> {
+    let (data, mut p) = Probes::new(0x238);
+    for op in [0xf0u8, 0xf1] {
+        let mut b = vec![0x66, 0x48, 0x0f, 0x38, op];
+        b.extend(mem(0, P_B));
+        p.probe(&b);
+    }
+    p.done(data)
+}
+
 /// The cases of a Haswell that are not made from rows (R233): for r64m as
 /// `--cpu=haswell`, their traces from a machine that has the instructions.
-pub fn others_of_haswell() -> Vec<Other> {
+///
+/// And the six cases of what is refused (R119), made from `rows`, all the rows
+/// r64m has as that CPU (R238): what a Haswell refuses of them, and the opcodes it
+/// has no instruction for, from a Haswell itself.
+pub fn others_of_haswell(rows: &[Row]) -> Vec<Other> {
     vec![
+        Other { name: "v_refused_legacy_haswell", what: "what a Haswell refuses: memory not aligned, the wrong kind of operand", program: refused_legacy(rows) },
+        Other { name: "v_refused_vex_haswell", what: "what a Haswell refuses behind VEX", program: refused_vex(rows) },
+        Other { name: "v_refused_prefixes_haswell", what: "a Haswell's opcodes behind the prefixes they have no row for", program: refused_prefixes(rows) },
+        Other { name: "v_refused_vex_others_haswell", what: "every opcode behind VEX that a Haswell's table has no form for", program: refused_vex_others(rows) },
+        Other { name: "v_refused_maps_haswell", what: "every opcode behind 0F 38h and 0F 3Ah that a Haswell's table has no row for", program: refused_maps(rows) },
+        Other { name: "v_refused_own_haswell", what: "a Haswell's faults that are not an instruction's form", program: refused_own(rows) },
         Other { name: "v_tzcnt_lzcnt", what: "tzcnt, lzcnt", program: counts_of_zeros() },
+        Other { name: "v_refused_haswell", what: "movbe behind 66h with REX.W", program: refused_of_haswell() },
         Other { name: "v_gathers", what: "the gathers", program: gathers() },
         Other { name: "v_refused_gathers", what: "what a gather is refused for, and what a fault leaves", program: gathers_refused() },
         Other { name: "v_broadcast_from_registers", what: "vbroadcastss, vbroadcastsd from a register", program: broadcasts_from_registers() },

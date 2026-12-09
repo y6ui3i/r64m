@@ -682,6 +682,15 @@ impl Row {
         self
     }
 
+    /// The same row, which since a Haswell does not look at the length behind VEX
+    /// (R238: the four conversions of a scalar to a general register, which an Ivy
+    /// Bridge refuses with the length's bit set, R111; the machine asked as a
+    /// Haswell runs them, as the manual says).
+    const fn any_length(mut self) -> Row {
+        self.later = LIG;
+        self
+    }
+
     /// The encodings the row has to the CPU r64m is asked to be.
     fn forms(&self) -> u8 {
         if super::haswell() { self.enc | self.later } else { self.enc }
@@ -828,8 +837,8 @@ pub(super) static MAP_0F: &[Row] = &[
     row(0, 0x29, "movaps", Ops::WV, |r, f| r.mov_whole_out(f)).vex(X | Y).aligned(), row(1, 0x29, "movapd", Ops::WV, |r, f| r.mov_whole_out(f)).vex(X | Y).aligned(),
     row(2, 0x2a, "cvtsi2ss", Ops::VE, |r, f| r.cvtsi2(f)).vex(X | N | LIG), row(3, 0x2a, "cvtsi2sd", Ops::VE, |r, f| r.cvtsi2(f)).vex(X | N | LIG),
     row(0, 0x2b, "movntps", Ops::MV, |r, f| r.mov_past_cache(f)).vex(X | Y).aligned(), row(1, 0x2b, "movntpd", Ops::MV, |r, f| r.mov_past_cache(f)).vex(X | Y).aligned(),
-    row(2, 0x2c, "cvttss2si", Ops::GWs, |r, f| r.cvt2si(f)).vex(X), row(3, 0x2c, "cvttsd2si", Ops::GWd, |r, f| r.cvt2si(f)).vex(X),
-    row(2, 0x2d, "cvtss2si", Ops::GWs, |r, f| r.cvt2si(f)).vex(X), row(3, 0x2d, "cvtsd2si", Ops::GWd, |r, f| r.cvt2si(f)).vex(X),
+    row(2, 0x2c, "cvttss2si", Ops::GWs, |r, f| r.cvt2si(f)).vex(X).any_length(), row(3, 0x2c, "cvttsd2si", Ops::GWd, |r, f| r.cvt2si(f)).vex(X).any_length(),
+    row(2, 0x2d, "cvtss2si", Ops::GWs, |r, f| r.cvt2si(f)).vex(X).any_length(), row(3, 0x2d, "cvtsd2si", Ops::GWd, |r, f| r.cvt2si(f)).vex(X).any_length(),
     row(0, 0x2e, "ucomiss", Ops::VWs, |r, f| r.comi(f)).vex(X | LIG), row(1, 0x2e, "ucomisd", Ops::VWd, |r, f| r.comi(f)).vex(X | LIG),
     row(0, 0x2f, "comiss", Ops::VWs, |r, f| r.comi(f)).vex(X | LIG), row(1, 0x2f, "comisd", Ops::VWd, |r, f| r.comi(f)).vex(X | LIG),
     row(0, 0x50, "movmskps", Ops::GU, |r, f| r.movmsk(f)).vex(X | Y), row(1, 0x50, "movmskpd", Ops::GU, |r, f| r.movmsk(f)).vex(X | Y),
@@ -2395,9 +2404,15 @@ impl Run<'_> {
         if self.md == 3 {
             return Err(Stop::Undefined);
         }
+        // Behind 66h with REX.W it is no instruction: so the machine asked as a
+        // Haswell has it (R238; a Cascade Lake under it. A Granite Rapids runs it,
+        // of 64 bits).
+        if f.pp == 1 && f.w {
+            return Err(Stop::Undefined);
+        }
         let w = match f.pp {
-            _ if f.w => 64,
             1 => 16,
+            _ if f.w => 64,
             _ => 32,
         };
         let turned = |v: u64| v.swap_bytes() >> (64 - w);
