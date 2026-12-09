@@ -33,6 +33,21 @@ impl Row {
     }
 }
 
+/// The rows a later CPU has and the plainer one has not, of `all` that the later one
+/// lists and `plain` that r64m lists without being asked: each with its case's name.
+/// A row the plainer CPU has too, with fewer forms (the integer rows, whose 256 bits
+/// are AVX2's: R235), has a second case, of all its forms, named after the later
+/// CPU: `v_0f_1_d4_haswell`.
+pub fn later(plain: &[Row], all: Vec<Row>, cpu: &str) -> Vec<(String, Row)> {
+    all.into_iter()
+        .filter(|row| !plain.contains(row))
+        .map(|row| {
+            let name = row.case();
+            if plain.iter().any(|p| p.case() == name) { (format!("{name}_{cpu}"), row) } else { (name, row) }
+        })
+        .collect()
+}
+
 /// The rows in what `r64m --rows` printed.
 pub fn rows(text: &str) -> Vec<Row> {
     text.lines()

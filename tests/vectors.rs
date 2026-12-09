@@ -33,9 +33,9 @@ fn output(cmd: &mut Command) -> Result<Vec<u8>, Failed> {
     Ok(out.stdout)
 }
 
-fn case(row: &generator::Row, cpu: Option<&str>) -> Result<(), Failed> {
+fn case(name: &str, row: &generator::Row, cpu: Option<&str>) -> Result<(), Failed> {
     let program = generator::program(row).ok_or("no program is made for this row")?;
-    held(&row.case(), &format!("{} (0F map `{}`, prefix {}, opcode {:02X})", row.name, row.map, row.pp, row.op), program, cpu)
+    held(name, &format!("{} (0F map `{}`, prefix {}, opcode {:02X})", row.name, row.map, row.pp, row.op), program, cpu)
 }
 
 /// A program's trace by r64m, as the CPU named if one is (`--cpu=`), against the one
@@ -100,10 +100,12 @@ fn main() {
     // traces are from a machine that has them (R232), and r64m is held to them
     // with the option. The Ivy Bridge's rows, and what it refuses, are held without.
     let listed = Command::new(env!("CARGO_BIN_EXE_r64m")).args(["--cpu=haswell", "--rows"]).output().expect("r64m --cpu=haswell --rows");
-    let later: Vec<generator::Row> = generator::rows(&String::from_utf8_lossy(&listed.stdout)).into_iter().filter(|r| !rows.contains(r)).collect();
+    // A row with more forms as that CPU (AVX2's 256 bits, R235) has a second trace,
+    // of all its forms, held with the option; its first is held without.
+    let later = generator::later(&rows, generator::rows(&String::from_utf8_lossy(&listed.stdout)), "haswell");
     assert!(!later.is_empty(), "r64m --cpu=haswell --rows listed nothing more");
-    for row in later {
-        trials.push(Trial::test(format!("{} {} (a Haswell's)", row.case(), row.name), move || case(&row, Some("haswell"))));
+    for (name, row) in later {
+        trials.push(Trial::test(format!("{name} {} (a Haswell's)", row.name), move || case(&name, &row, Some("haswell"))));
     }
     for other in generator::others_of_haswell() {
         trials.push(Trial::test(format!("{} {} (a Haswell's)", other.name, other.what), move || held(other.name, other.what, other.program, Some("haswell"))));
@@ -117,7 +119,7 @@ fn main() {
             (_, Some((_, what))) => format!("{name} {} (waits for {what})", row.name),
             _ => format!("{name} {}", row.name),
         };
-        trials.push(Trial::test(label, move || case(&row, None)).with_ignored_flag(by_hand.is_some() || waits.is_some()));
+        trials.push(Trial::test(label, move || case(&row.case(), &row, None)).with_ignored_flag(by_hand.is_some() || waits.is_some()));
     }
     // And the cases that are not made from rows.
     for other in others {
@@ -243,6 +245,22 @@ fn main() {
             let out = Command::new(env!("CARGO_BIN_EXE_r64m")).arg(way).arg(&built).output().map_err(|e| e.to_string())?;
             let said = String::from_utf8_lossy(&out.stderr);
             if out.status.success() || !said.contains("not an instruction: C4 E2 60 F2") {
+                return Err(format!("{way}: {}: {said}", out.status).into());
+            }
+        }
+        Ok(())
+    }));
+    // Nor is a form of 256 bits that AVX2 added to a row the Ivy Bridge has (R235):
+    // VPADDQ of YMM registers.
+    trials.push(Trial::test("without --cpu=haswell: VPADDQ of 256 bits is no instruction", || {
+        let listed = Command::new(env!("CARGO_BIN_EXE_r64m")).args(["--cpu=haswell", "--rows"]).output().map_err(|e| e.to_string())?;
+        let row = generator::rows(&String::from_utf8_lossy(&listed.stdout)).into_iter().find(|r| r.case() == "v_0f_1_d4").ok_or("no row for PADDQ")?;
+        let built = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ivy_vpaddq");
+        std::fs::write(&built, generator::program(&row).ok_or("no program")?).map_err(|e| e.to_string())?;
+        for way in ["--interpret", "--jit-now"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_r64m")).arg(way).arg(&built).output().map_err(|e| e.to_string())?;
+            let said = String::from_utf8_lossy(&out.stderr);
+            if out.status.success() || !said.contains("not an instruction: C5 E5 D4") {
                 return Err(format!("{way}: {}: {said}", out.status).into());
             }
         }

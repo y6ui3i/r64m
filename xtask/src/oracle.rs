@@ -415,19 +415,21 @@ pub fn vectors(mut args: Vec<String>) -> bool {
     }
     let host = args.remove(0);
     let listed = output(cargo().args(["run", "--release", "--quiet", "--", "--rows"]));
-    let mut rows = generator::rows(&String::from_utf8_lossy(&listed));
+    let rows = generator::rows(&String::from_utf8_lossy(&listed));
     let mut others = generator::others(&rows);
+    let mut rows: Vec<(String, generator::Row)> = rows.into_iter().map(|row| (row.case(), row)).collect();
     if let Some(cpu) = &cpu {
+        let plain: Vec<generator::Row> = rows.into_iter().map(|(_, row)| row).collect();
         let listed = output(cargo().args(["run", "--release", "--quiet", "--", &format!("--cpu={cpu}"), "--rows"]));
-        rows = generator::rows(&String::from_utf8_lossy(&listed)).into_iter().filter(|r| !rows.contains(r)).collect();
+        rows = generator::later(&plain, generator::rows(&String::from_utf8_lossy(&listed)), cpu);
         others = generator::others_of_haswell();
     }
     let staged = root().join("target/vectors");
     let _ = std::fs::remove_dir_all(&staged);
     std::fs::create_dir_all(staged.join("t")).unwrap_or_else(|e| fail(format_args!("{}: {e}", staged.display())));
     let mut names = Vec::new();
-    for row in &rows {
-        let name = row.case();
+    for (name, row) in &rows {
+        let name = name.clone();
         if !args.is_empty() && !args.contains(&name) {
             continue;
         }

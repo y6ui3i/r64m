@@ -261,3 +261,4 @@ number passes the file's last, a new file is begun.
 - R232: a rented machine steps as the Ivy Bridge does (2026-12-08)
 - R233: BMI1, BMI2, LZCNT and MOVBE in the interpreter, held to the rented machine (2026-12-09)
 - R234: FMA in the interpreter, held to the rented machine (2026-12-09)
+- R235: AVX2, first part: the integer rows at 256 bits (2026-12-09)
