@@ -294,6 +294,10 @@ fn suite(stage: &Path, image: &str, filter: &str, ways: &str) -> (bool, String) 
     if std::env::var_os("R64M_STRICT").is_some() {
         c.args(["-e", "R64M_STRICT=1"]);
     }
+    // Every case as another CPU, where asked (`R64M_CPU`, which r64m reads: R239).
+    if let Ok(cpu) = std::env::var("R64M_CPU") {
+        c.args(["-e", &format!("R64M_CPU={cpu}")]);
+    }
     c.arg("-v").arg(format!("{}:/r:ro", stage.display()));
     c.args(["--entrypoint", "/r/container", image, filter]);
     let said = format!("xtask: {c:?}\n");

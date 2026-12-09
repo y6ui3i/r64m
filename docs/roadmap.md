@@ -153,6 +153,14 @@ instruction held to the real machine, CPUID raised once, then the JIT for what
 is counted as slow. The real machine is rented (see "A rented machine as the
 oracle" below).
 
+- A Haswell's (R233 to R239, 2026-12-09 and 10): FMA, MOVBE, LZCNT, BMI1, BMI2
+  and AVX2 in the interpreter, behind `--cpu=haswell`, with a Haswell's CPUID.
+  Without the option r64m is the Ivy Bridge still. What it is held to is the
+  Haswell a guest of a rented machine sees (a Xeon E5-2666 v3 by its CPUID, a
+  later CPU under its hypervisor: R238), not Haswell silicon. The translator
+  leaves what is new to the interpreter, so a program that takes it is slower
+  than as an Ivy Bridge: the translator is next.
+
 Before it, a line is drawn: a beta, and the numbers in the README taken again.
 The numbers are taken (R231, 2026-12-08: the build 2.3 times native's time and 3.5
 times as fast as QEMU, where R198 two days before had 3.1 and 2.6); the beta is 0.2.0-beta.1,

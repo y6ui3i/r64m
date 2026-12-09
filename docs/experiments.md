@@ -265,3 +265,4 @@ number passes the file's last, a new file is begun.
 - R236: AVX2, second part: its own instructions but the gathers (2026-12-09)
 - R237: AVX2, third part: the gathers (2026-12-09)
 - R238: a Haswell is asked: its traces, what it refuses, its CPUID (2026-12-09)
+- R239: CPUID as a Haswell, and what programs then do (2026-12-10)
