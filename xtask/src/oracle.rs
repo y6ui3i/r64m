@@ -421,8 +421,9 @@ pub fn vectors(mut args: Vec<String>) -> bool {
     if let Some(cpu) = &cpu {
         let plain: Vec<generator::Row> = rows.into_iter().map(|(_, row)| row).collect();
         let listed = output(cargo().args(["run", "--release", "--quiet", "--", &format!("--cpu={cpu}"), "--rows"]));
-        rows = generator::later(&plain, generator::rows(&String::from_utf8_lossy(&listed)), cpu);
-        others = generator::others_of_haswell();
+        let all = generator::rows(&String::from_utf8_lossy(&listed));
+        others = generator::others_of_haswell(&all);
+        rows = generator::later(&plain, all, cpu);
     }
     let staged = root().join("target/vectors");
     let _ = std::fs::remove_dir_all(&staged);

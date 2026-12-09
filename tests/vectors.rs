@@ -38,13 +38,6 @@ fn case(name: &str, row: &generator::Row, cpu: Option<&str>) -> Result<(), Faile
     held(name, &format!("{} (0F map `{}`, prefix {}, opcode {:02X})", row.name, row.map, row.pp, row.op), program, cpu)
 }
 
-/// A trace without the three registers that hold addresses in a signal's frame.
-fn without_the_frame(trace: &[u8]) -> Vec<u8> {
-    let text = String::from_utf8_lossy(trace);
-    let lines: Vec<String> = text.lines().map(|line| line.split(' ').filter(|field| !["RSP=", "RDX=", "RSI="].iter().any(|r| field.starts_with(r))).collect::<Vec<_>>().join(" ")).collect();
-    (lines.join("\n") + "\n").into_bytes()
-}
-
 /// A program's trace by r64m, as the CPU named if one is (`--cpu=`), against the one
 /// kept from the real machine.
 fn held(name: &str, what: &str, program: Vec<u8>, cpu: Option<&str>) -> Result<(), Failed> {
@@ -55,18 +48,7 @@ fn held(name: &str, what: &str, program: Vec<u8>, cpu: Option<&str>) -> Result<(
         return Err(format!("no trace from the real machine for {what} ({name}): `cargo xtask vectors HOST{}` takes it", cpu.map(|c| format!(" --cpu={c}")).unwrap_or_default()).into());
     }
     let expected = output(Command::new("gzip").arg("-dc").arg(&kept))?;
-    let mut out = Command::new(env!("CARGO_BIN_EXE_r64m")).args(cpu.map(|c| format!("--cpu={c}"))).arg("--trace-ymm").arg(&built).output().map_err(|e| format!("r64m: {e}"))?;
-    // A later CPU's case that ends instructions in signals (R237): its trace is
-    // from a machine later than the one r64m is asked to be (a Granite Rapids,
-    // R232), whose signal frame is longer, so the handler's RSP, and RDX and RSI,
-    // which it enters with addresses in the frame, are not r64m's. Those three are
-    // left out, until the trace is taken on the CPU itself.
-    let expected = if cpu.is_some() && name.starts_with("v_refused") {
-        out.stdout = without_the_frame(&out.stdout);
-        without_the_frame(&expected)
-    } else {
-        expected
-    };
+    let out = Command::new(env!("CARGO_BIN_EXE_r64m")).args(cpu.map(|c| format!("--cpu={c}"))).arg("--trace-ymm").arg(&built).output().map_err(|e| format!("r64m: {e}"))?;
     if out.stdout == expected && out.status.code() == Some(0) {
         return Ok(());
     }
@@ -120,14 +102,16 @@ fn main() {
     let listed = Command::new(env!("CARGO_BIN_EXE_r64m")).args(["--cpu=haswell", "--rows"]).output().expect("r64m --cpu=haswell --rows");
     // A row with more forms as that CPU (AVX2's 256 bits, R235) has a second trace,
     // of all its forms, held with the option; its first is held without.
-    let later = generator::later(&rows, generator::rows(&String::from_utf8_lossy(&listed.stdout)), "haswell");
+    let all = generator::rows(&String::from_utf8_lossy(&listed.stdout));
+    let others_of_haswell = generator::others_of_haswell(&all);
+    let later = generator::later(&rows, all, "haswell");
     assert!(!later.is_empty(), "r64m --cpu=haswell --rows listed nothing more");
     // (But for the rows that read their operands themselves, the gathers of R237:
     // no case is made from such a row, and theirs are among the others below.)
     for (name, row) in later.into_iter().filter(|(_, row)| row.ops != "Own") {
         trials.push(Trial::test(format!("{name} {} (a Haswell's)", row.name), move || case(&name, &row, Some("haswell"))));
     }
-    for other in generator::others_of_haswell() {
+    for other in others_of_haswell {
         // (As below: a case that ends instructions in signals is for Linux.)
         let signals = other.name.starts_with("v_refused") && cfg!(not(target_os = "linux"));
         trials.push(Trial::test(format!("{} {} (a Haswell's)", other.name, other.what), move || held(other.name, other.what, other.program, Some("haswell"))).with_ignored_flag(signals));
