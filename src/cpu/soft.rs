@@ -307,6 +307,80 @@ fn done(f: Format, op: Op, a: u64, b: u64, mxcsr: u32) -> (u64, u32) {
     }
 }
 
+/// A product and a sum rounded once (FMA, R234). `o` is the instruction's three
+/// operands in its own order and `form` says which is which: 0 for the forms named
+/// 132 (the first times the third, the second added), 1 for 213 (the second times
+/// the first, the third added), 2 for 231 (the second times the third, the first
+/// added). The product's sign is turned if `minus_product`, the addend's if
+/// `minus_addend`.
+fn fused_of(f: Format, form: u32, minus_product: bool, minus_addend: bool, o: [u64; 3], mxcsr: u32) -> (u64, u32) {
+    let (xi, yi, zi) = match form {
+        0 => (0, 2, 1),
+        1 => (1, 0, 2),
+        _ => (1, 2, 0),
+    };
+    let all = [operand(f, o[0], mxcsr), operand(f, o[1], mxcsr), operand(f, o[2], mxcsr)];
+    let (x, y, z) = (all[xi], all[yi], all[zi]);
+    // What is not a number comes out, made quiet: of the two that are multiplied
+    // before the one that is added, and of those two the one named first above (as
+    // found on a Granite Rapids, R234: for the forms named 132 the instruction's
+    // first operand, then its third, then its second). A signalling one is an
+    // invalid operation.
+    if let Some(i) = [xi, yi, zi].into_iter().find(|&i| is_nan(&all[i])) {
+        let invalid = all.iter().any(|a| a.kind == Kind::Signalling);
+        return (o[i] | f.quiet(), if invalid { IE } else { 0 });
+    }
+    let flags = if x.denormal || y.denormal || z.denormal { DE } else { 0 };
+    let rounding = mxcsr >> 13 & 3;
+    let signed = |negative: bool, bits: u64| if negative { bits | f.sign() } else { bits };
+    let p_negative = (x.negative != y.negative) != minus_product;
+    let z_negative = z.negative != minus_addend;
+    use Kind::{Infinity, Zero};
+    match (x.kind, y.kind, z.kind) {
+        (Infinity, Zero, _) | (Zero, Infinity, _) => (f.indefinite(), IE),
+        (Infinity, _, Infinity) | (_, Infinity, Infinity) if p_negative != z_negative => (f.indefinite(), IE),
+        (Infinity, _, _) | (_, Infinity, _) => (signed(p_negative, f.infinity()), flags),
+        (_, _, Infinity) => (signed(z_negative, f.infinity()), flags),
+        // A product that is zero: the addend, or of two zeros as a sum has it.
+        (Zero, _, Zero) | (_, Zero, Zero) => (signed(if p_negative == z_negative { p_negative } else { rounding == 1 }, 0), flags),
+        (Zero, _, _) | (_, Zero, _) => {
+            let (r, more) = rounded(f, z_negative, z.bits, z.exponent, false, mxcsr);
+            (r, flags | more)
+        }
+        (_, _, Zero) => {
+            let (r, more) = rounded(f, p_negative, x.bits * y.bits, x.exponent + y.exponent, false, mxcsr);
+            (r, flags | more)
+        }
+        _ => {
+            // Both with their leading bits at bit 125; the one of the smaller
+            // exponent brought to the other's, what falls off kept as a little.
+            // (The product has at most 106 bits: nothing falls off unless the two
+            // are at least 20 places apart, and then no more than one bit cancels.)
+            let at_125 = |bits: u128, exponent: i32| {
+                let shift = bits.leading_zeros() as i32 - 2;
+                (bits << shift, exponent - shift)
+            };
+            let (p, pe) = at_125(x.bits * y.bits, x.exponent + y.exponent);
+            let (a, ae) = at_125(z.bits, z.exponent);
+            let p_first = pe > ae || (pe == ae && p >= a);
+            let ((big, e, negative), (small, small_e, small_negative)) = if p_first { ((p, pe, p_negative), (a, ae, z_negative)) } else { ((a, ae, z_negative), (p, pe, p_negative)) };
+            let apart = (e - small_e) as u32;
+            let (near, more) = if apart >= 127 { (0, true) } else { (small >> apart, small & ((1u128 << apart) - 1) != 0) };
+            let bits = if negative == small_negative { big + near } else { big - near - more as u128 };
+            if bits == 0 && !more {
+                return (signed(rounding == 1, 0), flags);
+            }
+            let (r, raised) = rounded(f, negative, bits, e, more, mxcsr);
+            (r, flags | raised)
+        }
+    }
+}
+
+/// The fused multiply-add of three numbers of `bits` bits (32 or 64): see `fused_of`.
+pub fn fused(bits: u32, form: u32, minus_product: bool, minus_addend: bool, o: [u64; 3], mxcsr: u32) -> (u64, u32) {
+    fused_of(format(bits), form, minus_product, minus_addend, o, mxcsr)
+}
+
 /// The largest whole number whose square is not more than `n`.
 fn root_of(n: u128) -> u128 {
     let (mut root, mut bit) = (0u128, 1u128 << 126);

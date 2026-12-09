@@ -117,10 +117,22 @@ fn floats(row: &Row) -> Option<u32> {
     }
 }
 
+/// Is the row FMA's (R234)? Its operands are singles without VEX.W and doubles with:
+/// the trials' data are of the one or the other as W is in them.
+fn fma(row: &Row) -> bool {
+    row.map == "0f38" && row.pp == 1 && matches!(row.op >> 4, 9..=11) && row.op & 15 >= 6
+}
+
+/// Is a trial behind VEX with W, for a row that takes it? Four trials without, four
+/// with, in turn.
+fn with_w(trial: usize) -> bool {
+    (trial & !1) % 8 >= 4
+}
+
 /// Does the row raise MXCSR's flags, so that its case sets MXCSR anew before each
 /// trial? The rows of `floats`, and those from whole numbers and from 16 bits.
 fn raises(row: &Row) -> bool {
-    floats(row).is_some() || matches!((row.map.as_str(), row.op), ("0f", 0x2a | 0x5b | 0xe6) | ("0f38", 0x13))
+    floats(row).is_some() || fma(row) || matches!((row.map.as_str(), row.op), ("0f", 0x2a | 0x5b | 0xe6) | ("0f38", 0x13))
 }
 
 /// The values MXCSR is given, in turn, before a trial of a row that `raises`: as a
@@ -312,6 +324,8 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
                 // kind; the last two words of a slot (a general register's, and a
                 // mask's) as for any row.
                 Some(bits) if word < 4 => random.floats(bits),
+                // FMA's: every word a float, of the width its trial has.
+                _ if fma(row) => random.floats(if with_w(trial) { 64 } else { 32 }),
                 _ => random.word(),
             };
             if strings {
@@ -624,7 +638,7 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
     if row.enc & (X | Y) != 0 && !general_row {
         // The rows whose general operand is 64 bits wide with W: tried with it and
         // without. The comparisons of strings too, to see what W is to them there.
-        let takes_w = strings || matches!((row.map.as_str(), row.op), ("0f", 0x2a | 0x2c | 0x2d | 0x6e | 0x7e) | ("0f3a", 0x16 | 0x22));
+        let takes_w = strings || fma(row) || matches!((row.map.as_str(), row.op), ("0f", 0x2a | 0x2c | 0x2d | 0x6e | 0x7e) | ("0f3a", 0x16 | 0x22));
         for trial in (0..TRIALS - 2).step_by(2) {
             // (Every other trial: so half as often, that MXCSR's values all come up.)
             c.trial = trial / 2;
@@ -637,7 +651,7 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
             // always or only between registers.
             let named = |between_registers: bool| (row.enc & N != 0 || (row.enc & NR != 0 && between_registers)).then_some(3);
             let three = trial % 4 == 2;
-            let wide = takes_w && trial % 8 >= 4;
+            let wide = takes_w && with_w(trial);
             for long in [false, true] {
                 // The longer form where the row has it; and for a scalar row, which
                 // does not look at the length, with the length's bit set too.

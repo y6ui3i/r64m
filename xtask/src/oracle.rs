@@ -854,6 +854,31 @@ mod float_cpu {
         }
     }
 
+    /// Runs an instruction of XMM0, XMM1 and XMM2 from `page` with MXCSR as given:
+    /// XMM0's low 64 bits after, and MXCSR after (FMA, R234).
+    pub fn three(page: *mut u8, instruction: &[u8], a: u64, b: u64, c: u64, mxcsr: u32) -> (u64, u32) {
+        let mut code = instruction.to_vec();
+        code.push(0xc3);
+        let (mut slot, plain) = (mxcsr, 0x1f80u32);
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+            let mut x = _mm_set_epi64x(0, a as i64);
+            asm!(
+                "ldmxcsr [{slot}]",
+                "call {f}",
+                "stmxcsr [{slot}]",
+                "ldmxcsr [{plain}]",
+                f = in(reg) page,
+                slot = in(reg) &mut slot,
+                plain = in(reg) &plain,
+                inout("xmm0") x,
+                in("xmm1") _mm_set_epi64x(0, b as i64),
+                in("xmm2") _mm_set_epi64x(0, c as i64),
+            );
+            (_mm_cvtsi128_si64(x) as u64, slot)
+        }
+    }
+
     #[allow(dead_code)]
     fn unused(page: *mut u8, prefix: u8, op: u8, a: u64, b: u64, mxcsr: u32) -> (u64, u32) {
         let code = [prefix, 0x0f, op, 0xc1, 0xc3];
@@ -970,6 +995,57 @@ pub fn float(args: &[String]) -> bool {
         }
         println!("{trials} tried in all");
         ok &= float_rest(page, trials, &operand, &mut next);
+        // FMA (R234), where the host has it: the scalar forms, each order of
+        // operands, added and subtracted, the product's sign as it is and turned.
+        if std::arch::is_x86_feature_detected!("fma") {
+            let mut wrong = [[0u64; 12]; 2];
+            let mut first: [[Option<String>; 12]; 2] = Default::default();
+            for trial in 0..trials {
+                let (r, s, t, u, v, w) = (next(), next(), next(), next(), next(), next());
+                let double = trial & 1 == 1;
+                let (bits, fraction) = if double { (64, 52) } else { (32, 23) };
+                let mut o = [operand(r, s, bits, fraction), operand(t, u, bits, fraction), operand(v, w, bits, fraction)];
+                let (form, kind) = ((r >> 40) as usize % 3, (r >> 44) as usize % 4);
+                let (minus_product, minus_addend) = (kind >= 2, kind % 2 == 1);
+                // Which of the three is the addend, and which two are multiplied.
+                let (xi, yi, zi) = [(0, 2, 1), (1, 0, 2), (1, 2, 0)][form];
+                // Now and then the addend is the product, rounded, or next to it, of
+                // either sign: so that the two cancel, wholly or nearly.
+                if r >> 50 & 7 == 0 {
+                    let product = if double { soft::double(Op::Mul, o[xi], o[yi], 0x1f80).0 } else { soft::single(Op::Mul, o[xi] as u32, o[yi] as u32, 0x1f80).0 as u64 };
+                    o[zi] = (product ^ (w & 3)) ^ ((w >> 2 & 1) << (bits - 1));
+                }
+                let bit = |at: u32, n: u64| (t >> at & n) as u32;
+                let mxcsr = 0x1f80 | bit(56, 3) << 13 | bit(58, 1) << 6 | bit(59, 1) << 15;
+                // VEX of three bytes, the map 0F 38h, W for doubles, vvvv XMM1, 66h;
+                // the opcode; XMM0 and XMM2.
+                let op = 0x90 + 0x10 * form as u8 + [0x9, 0xb, 0xd, 0xf][kind];
+                let (cpu, after) = float_cpu::three(page, &[0xc4, 0xe2, if double { 0xf1 } else { 0x71 }, op, 0xc2], o[0], o[1], o[2], mxcsr);
+                let cpu = if double { cpu } else { cpu & 0xffff_ffff };
+                let (model, flags) = soft::fused(bits, form as u32, minus_product, minus_addend, o, mxcsr);
+                if cpu != model || after & 63 != flags {
+                    let k = form * 4 + kind;
+                    wrong[double as usize][k] += 1;
+                    first[double as usize][k].get_or_insert_with(|| {
+                        format!("{:x}, {:x} and {:x} under MXCSR {mxcsr:04x}: the CPU's {cpu:x} with flags {:02x}; the function's {model:x} with {flags:02x}", o[0], o[1], o[2], after & 63)
+                    });
+                }
+            }
+            for (d, width) in ["single", "double"].into_iter().enumerate() {
+                for k in 0..12 {
+                    let name = format!("{}{}", ["fmadd", "fmsub", "fnmadd", "fnmsub"][k % 4], ["132", "213", "231"][k / 4]);
+                    match &first[d][k] {
+                        None => println!("{name}, {width}: the CPU's on every operand tried"),
+                        Some(what) => {
+                            ok = false;
+                            println!("{name}, {width}: {} differ; the first: {what}", wrong[d][k]);
+                        }
+                    }
+                }
+            }
+        } else {
+            println!("FMA: this host has not the instructions; not checked");
+        }
         ok
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
