@@ -94,6 +94,11 @@ pub struct Cpu {
     /// an Ivy Bridge does it, found on the real machine (R114): see `cpu/sse.rs`,
     /// `Run::xsave`.
     pub in_use: u8,
+    /// The instruction that has just stopped in a fault had done a part of its work
+    /// before (a gather, R237). A real CPU that is stepped one instruction at a
+    /// time stops there first, at the instruction with RF set, and faults when it
+    /// goes on: so the trace has a line there.
+    pub partly: bool,
 }
 
 /// Floating point's state as FXSAVE lays it out (its first 416 bytes), and the state
@@ -145,6 +150,7 @@ impl Cpu {
             no_table: 0,
             ymm: [0; 32],
             in_use: 0,
+            partly: false,
         }
     }
 }

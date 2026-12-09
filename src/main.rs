@@ -619,6 +619,19 @@ fn main() {
                 }
             }
             Err(stop) => {
+                // An instruction that did a part of its work before it faulted (a
+                // gather, R237): the real machine, stepped, stops there first with
+                // RF set, and the fault comes when it goes on. The trace has that
+                // line.
+                if std::mem::take(&mut c.partly) && trace {
+                    c.rflags |= cpu::RF;
+                    let mut line = trace_line(&mut lines, &c);
+                    if trace_xmm {
+                        line = line.and_then(|()| seen.line(&mut lines, &c));
+                    }
+                    line.and_then(|()| writeln!(lines)).unwrap_or_else(|e| fail(format_args!("the trace: {e}")));
+                    c.rflags &= !cpu::RF;
+                }
                 lines.flush().ok();
                 stopped(stop, &mut c, &mut mem, &mut system);
             }
