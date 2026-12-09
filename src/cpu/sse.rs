@@ -976,6 +976,17 @@ pub(super) static MAP_0F38: &[Row] = &[
     // without a prefix and behind 66h.
     row(0, 0xf0, "movbe to a register", Ops::GM, |r, f| r.movbe(f)).haswell(), row(1, 0xf0, "movbe to a register of 16 bits", Ops::GM, |r, f| r.movbe(f)).haswell(),
     row(0, 0xf1, "movbe to memory", Ops::MG, |r, f| r.movbe(f)).haswell(), row(1, 0xf1, "movbe to memory of 16 bits", Ops::MG, |r, f| r.movbe(f)).haswell(),
+    // FMA (R234): a product and a sum rounded once. Singles without VEX.W, doubles
+    // with; the odd opcodes are the scalar ones.
+    row(1, 0x96, "fmaddsub132", Ops::VW, |r, f| r.fma(f)).only(X | Y | N).haswell(), row(1, 0x97, "fmsubadd132", Ops::VW, |r, f| r.fma(f)).only(X | Y | N).haswell(), row(1, 0x98, "fmadd132", Ops::VW, |r, f| r.fma(f)).only(X | Y | N).haswell(), row(1, 0x99, "fmadd132 of scalars", Ops::VWd, |r, f| r.fma(f)).only(X | N | LIG).haswell(),
+    row(1, 0x9a, "fmsub132", Ops::VW, |r, f| r.fma(f)).only(X | Y | N).haswell(), row(1, 0x9b, "fmsub132 of scalars", Ops::VWd, |r, f| r.fma(f)).only(X | N | LIG).haswell(), row(1, 0x9c, "fnmadd132", Ops::VW, |r, f| r.fma(f)).only(X | Y | N).haswell(), row(1, 0x9d, "fnmadd132 of scalars", Ops::VWd, |r, f| r.fma(f)).only(X | N | LIG).haswell(),
+    row(1, 0x9e, "fnmsub132", Ops::VW, |r, f| r.fma(f)).only(X | Y | N).haswell(), row(1, 0x9f, "fnmsub132 of scalars", Ops::VWd, |r, f| r.fma(f)).only(X | N | LIG).haswell(),
+    row(1, 0xa6, "fmaddsub213", Ops::VW, |r, f| r.fma(f)).only(X | Y | N).haswell(), row(1, 0xa7, "fmsubadd213", Ops::VW, |r, f| r.fma(f)).only(X | Y | N).haswell(), row(1, 0xa8, "fmadd213", Ops::VW, |r, f| r.fma(f)).only(X | Y | N).haswell(), row(1, 0xa9, "fmadd213 of scalars", Ops::VWd, |r, f| r.fma(f)).only(X | N | LIG).haswell(),
+    row(1, 0xaa, "fmsub213", Ops::VW, |r, f| r.fma(f)).only(X | Y | N).haswell(), row(1, 0xab, "fmsub213 of scalars", Ops::VWd, |r, f| r.fma(f)).only(X | N | LIG).haswell(), row(1, 0xac, "fnmadd213", Ops::VW, |r, f| r.fma(f)).only(X | Y | N).haswell(), row(1, 0xad, "fnmadd213 of scalars", Ops::VWd, |r, f| r.fma(f)).only(X | N | LIG).haswell(),
+    row(1, 0xae, "fnmsub213", Ops::VW, |r, f| r.fma(f)).only(X | Y | N).haswell(), row(1, 0xaf, "fnmsub213 of scalars", Ops::VWd, |r, f| r.fma(f)).only(X | N | LIG).haswell(),
+    row(1, 0xb6, "fmaddsub231", Ops::VW, |r, f| r.fma(f)).only(X | Y | N).haswell(), row(1, 0xb7, "fmsubadd231", Ops::VW, |r, f| r.fma(f)).only(X | Y | N).haswell(), row(1, 0xb8, "fmadd231", Ops::VW, |r, f| r.fma(f)).only(X | Y | N).haswell(), row(1, 0xb9, "fmadd231 of scalars", Ops::VWd, |r, f| r.fma(f)).only(X | N | LIG).haswell(),
+    row(1, 0xba, "fmsub231", Ops::VW, |r, f| r.fma(f)).only(X | Y | N).haswell(), row(1, 0xbb, "fmsub231 of scalars", Ops::VWd, |r, f| r.fma(f)).only(X | N | LIG).haswell(), row(1, 0xbc, "fnmadd231", Ops::VW, |r, f| r.fma(f)).only(X | Y | N).haswell(), row(1, 0xbd, "fnmadd231 of scalars", Ops::VWd, |r, f| r.fma(f)).only(X | N | LIG).haswell(),
+    row(1, 0xbe, "fnmsub231", Ops::VW, |r, f| r.fma(f)).only(X | Y | N).haswell(), row(1, 0xbf, "fnmsub231 of scalars", Ops::VWd, |r, f| r.fma(f)).only(X | N | LIG).haswell(),
     // BMI1 and BMI2.
     row(0, 0xf2, "andn", Ops::GBE, |r, f| r.bmi(f)).only(X | N).haswell(),
     row(0, 0xf3, "blsr, blsmsk, blsi", Ops::BE, |r, f| r.bls(f)).only(X | N).haswell(),
@@ -1062,6 +1073,12 @@ fn find(map: usize, pp: u8, op: u8) -> Option<&'static Row> {
         // A row of a later CPU than r64m is asked to be is not there.
         n => Some(&rows[n as usize - 1]).filter(|row| row.since == 0 || super::haswell()),
     }
+}
+
+/// Is this FMA's (R234)? Behind 0F 38h and 66h, the opcodes 96h to 9Fh, A6h to AFh
+/// and B6h to BFh; `map` as VEX numbers it.
+fn is_fma(map: u8, pp: u8, op: u8) -> bool {
+    map == 2 && pp == 1 && matches!(op >> 4, 9..=11) && op & 15 >= 6
 }
 
 /// DPPS on a lane: the products of the singles whose bit of the byte's high half is
@@ -1221,8 +1238,9 @@ impl Run<'_> {
         }
         // W set on an instruction that has no legacy form (AVX's own, and F16C's
         // two): no instruction. (All 21 of them on hal, and no other row: R119.)
-        // (Not the rows of general registers, where W is the operand's size.)
-        if w && row.enc & LEGACY == 0 && !matches!(row.ops, Ops::GBE | Ops::BE) {
+        // (Not the rows of general registers, where W is the operand's size, nor
+        // FMA's, where it says doubles.)
+        if w && row.enc & LEGACY == 0 && !matches!(row.ops, Ops::GBE | Ops::BE) && !is_fma(map, pp, op) {
             return Err(Stop::Undefined);
         }
         self.align = if row.enc & A != 0 { 16 * lanes as u64 - 1 } else { 0 };
@@ -2250,6 +2268,47 @@ impl Run<'_> {
             let mask = compared.mask(byte);
             self.put128(f, 0, [mask as u64, (mask >> 64) as u64]);
         }
+        Ok(())
+    }
+
+    /// FMA (R234): the opcode's high half says which operand is which (`soft::fused`),
+    /// its low half what is done: 6 and 7 add in the odd elements and subtract in
+    /// the even ones, or the other way; 8 and 9 add; Ah and Bh subtract; Ch to Fh
+    /// the same two with the product's sign turned. The odd ones from 9 are of one
+    /// number: the rest of the first operand's low lane stays.
+    fn fma(&mut self, f: &Form) -> R<()> {
+        let (form, kind) = ((f.op >> 4) as u32 - 9, f.op & 15);
+        let bits = if f.w { 64 } else { 32 };
+        let minus_product = kind >= 0xc;
+        let one = move |element: usize, o: [u64; 3]| {
+            let minus_addend = match kind {
+                6 => element % 2 == 0,
+                7 => element % 2 == 1,
+                _ => kind & 2 != 0,
+            };
+            raised(super::soft::fused(bits, form, minus_product, minus_addend, o, mxcsr()))
+        };
+        let second = f.v.unwrap_or(self.reg);
+        if kind >= 9 && kind % 2 == 1 {
+            let (a, b) = (self.lane(self.reg, 0), self.lane(second, 0));
+            let c = if f.w { self.second64()? } else { self.second32()? };
+            let low = if f.w { one(1, [a[0], b[0], c]) } else { a[0] & !LOW32 | one(1, [a[0] & LOW32, b[0] & LOW32, c]) };
+            self.put128(f, self.reg, [low, a[1]]);
+            return Ok(());
+        }
+        let mut v = [[0; 2]; 2];
+        for (k, lane) in v.iter_mut().enumerate().take(f.lanes) {
+            let (a, b, c) = (self.lane(self.reg, k), self.lane(second, k), self.second(k)?);
+            for (i, word) in lane.iter_mut().enumerate() {
+                *word = if f.w {
+                    one(i, [a[i], b[i], c[i]])
+                } else {
+                    let half = |n: usize| one(2 * i + n, [a[i] >> (32 * n) & LOW32, b[i] >> (32 * n) & LOW32, c[i] >> (32 * n) & LOW32]);
+                    half(0) | half(1) << 32
+                };
+            }
+        }
+        self.put(f, self.reg, v);
         Ok(())
     }
 
