@@ -990,6 +990,18 @@ pub(super) static MAP_0F38: &[Row] = &[
     // without a prefix and behind 66h.
     row(0, 0xf0, "movbe to a register", Ops::GM, |r, f| r.movbe(f)).haswell(), row(1, 0xf0, "movbe to a register of 16 bits", Ops::GM, |r, f| r.movbe(f)).haswell(),
     row(0, 0xf1, "movbe to memory", Ops::MG, |r, f| r.movbe(f)).haswell(), row(1, 0xf1, "movbe to memory of 16 bits", Ops::MG, |r, f| r.movbe(f)).haswell(),
+    // AVX2's own (R236). (The gathers are not here yet.)
+    row(1, 0x16, "vpermps", Ops::VW, |r, f| r.permvar(f)).only(Y | N).haswell(), row(1, 0x36, "vpermd", Ops::VW, |r, f| r.permvar(f)).only(Y | N).haswell(),
+    row(1, 0x45, "vpsrlvd, vpsrlvq", Ops::VW, |r, f| r.varshift(f)).only(X | Y | N).haswell(),
+    row(1, 0x46, "vpsravd", Ops::VW, |r, f| r.varshift(f)).only(X | Y | N).haswell(),
+    row(1, 0x47, "vpsllvd, vpsllvq", Ops::VW, |r, f| r.varshift(f)).only(X | Y | N).haswell(),
+    row(1, 0x58, "vpbroadcastd", Ops::VWs, |r, f| r.vpbroadcast(f)).only(X | Y).haswell(),
+    row(1, 0x59, "vpbroadcastq", Ops::VWd, |r, f| r.vpbroadcast(f)).only(X | Y).haswell(),
+    row(1, 0x5a, "vbroadcasti128", Ops::VM, |r, f| r.broadcast(f)).only(Y).haswell(),
+    row(1, 0x78, "vpbroadcastb", Ops::VWw, |r, f| r.vpbroadcast(f)).only(X | Y).haswell(),
+    row(1, 0x79, "vpbroadcastw", Ops::VWw, |r, f| r.vpbroadcast(f)).only(X | Y).haswell(),
+    row(1, 0x8c, "vpmaskmovd, vpmaskmovq from memory", Ops::VM, |r, f| r.vmaskmov(f)).only(X | Y | N).haswell(),
+    row(1, 0x8e, "vpmaskmovd, vpmaskmovq to memory", Ops::MV, |r, f| r.vmaskmov(f)).only(X | Y | N).haswell(),
     // FMA (R234): a product and a sum rounded once. Singles without VEX.W, doubles
     // with; the odd opcodes are the scalar ones.
     row(1, 0x96, "fmaddsub132", Ops::VW, |r, f| r.fma(f)).only(X | Y | N).haswell(), row(1, 0x97, "fmsubadd132", Ops::VW, |r, f| r.fma(f)).only(X | Y | N).haswell(), row(1, 0x98, "fmadd132", Ops::VW, |r, f| r.fma(f)).only(X | Y | N).haswell(), row(1, 0x99, "fmadd132 of scalars", Ops::VWd, |r, f| r.fma(f)).only(X | N | LIG).haswell(),
@@ -1052,6 +1064,12 @@ pub(super) static MAP_0F3A: &[Row] = &[
     byte(1, 0x06, "vperm2f128", Ops::VW, |r, f| r.perm2f128(f)).only(Y | N),
     byte(1, 0x18, "vinsertf128", Ops::VW, |r, f| r.insertf128(f)).only(Y | N),
     byte(1, 0x19, "vextractf128", Ops::WV, |r, f| r.extractf128(f)).only(Y),
+    // AVX2's own (R236).
+    byte(1, 0x00, "vpermq", Ops::VW, |r, f| r.permq(f)).only(Y).haswell(), byte(1, 0x01, "vpermpd", Ops::VW, |r, f| r.permq(f)).only(Y).haswell(),
+    byte(1, 0x02, "vpblendd", Ops::VW, |r, f| r.blend(f)).only(X | Y | N).haswell(),
+    byte(1, 0x38, "vinserti128", Ops::VW, |r, f| r.insertf128(f)).only(Y | N).haswell(),
+    byte(1, 0x39, "vextracti128", Ops::WV, |r, f| r.extractf128(f)).only(Y).haswell(),
+    byte(1, 0x46, "vperm2i128", Ops::VW, |r, f| r.perm2f128(f)).only(Y | N).haswell(),
     byte(1, 0x4a, "vblendvps", Ops::VW4, |r, f| r.blendv4(f)).only(X | Y | N),
     byte(1, 0x4b, "vblendvpd", Ops::VW4, |r, f| r.blendv4(f)).only(X | Y | N),
     byte(1, 0x4c, "vpblendvb", Ops::VW4, |r, f| r.blendv4(f)).only(X | N).wider(),
@@ -1087,6 +1105,12 @@ fn find(map: usize, pp: u8, op: u8) -> Option<&'static Row> {
         // A row of a later CPU than r64m is asked to be is not there.
         n => Some(&rows[n as usize - 1]).filter(|row| row.since == 0 || super::haswell()),
     }
+}
+
+/// Does VEX.W say the elements' width, or is it to be set (AVX2's, R236)? VPSRLV and
+/// VPSLLV, VPMASKMOV both ways; VPERMQ and VPERMPD. `map` as VEX numbers it.
+fn takes_w(map: u8, pp: u8, op: u8) -> bool {
+    pp == 1 && (map == 2 && matches!(op, 0x45 | 0x47 | 0x8c | 0x8e) || map == 3 && op <= 1)
 }
 
 /// Is this FMA's (R234)? Behind 0F 38h and 66h, the opcodes 96h to 9Fh, A6h to AFh
@@ -1254,7 +1278,13 @@ impl Run<'_> {
         // two): no instruction. (All 21 of them on hal, and no other row: R119.)
         // (Not the rows of general registers, where W is the operand's size, nor
         // FMA's, where it says doubles.)
-        if w && row.enc & LEGACY == 0 && !matches!(row.ops, Ops::GBE | Ops::BE) && !is_fma(map, pp, op) {
+        // (Nor AVX2's shifts by a vector of counts and masked moves, where it says
+        // quads: R236.)
+        if w && row.enc & LEGACY == 0 && !matches!(row.ops, Ops::GBE | Ops::BE) && !is_fma(map, pp, op) && !takes_w(map, pp, op) {
+            return Err(Stop::Undefined);
+        }
+        // VPERMQ and VPERMPD are instructions only with it.
+        if !w && map == 3 && pp == 1 && op <= 1 {
             return Err(Stop::Undefined);
         }
         self.align = if row.enc & A != 0 { 16 * lanes as u64 - 1 } else { 0 };
@@ -2202,7 +2232,7 @@ impl Run<'_> {
     /// second source's where the byte has that element's bit set.
     fn blend(&mut self, f: &Form) -> R<()> {
         let w = match f.op {
-            0x0c => 32,
+            0x0c | 0x02 => 32,
             0x0d => 64,
             _ => 16,
         };
@@ -2869,7 +2899,14 @@ impl Run<'_> {
     /// memory in every place of the result. (From a register is AVX2's.)
     fn broadcast(&mut self, f: &Form) -> R<()> {
         if self.md == 3 {
-            return Err(Stop::Undefined);
+            // From a register: AVX2's (R236), and of a single or a double only.
+            if !super::haswell() || !matches!(f.op, 0x18 | 0x19) {
+                return Err(Stop::Undefined);
+            }
+            let low = self.c.xmm[self.rm * 2];
+            let lane = if f.op == 0x18 { [(low & LOW32) | (low & LOW32) << 32; 2] } else { [low; 2] };
+            self.put(f, self.reg, [lane; 2]);
+            return Ok(());
         }
         let lane = match f.op {
             0x18 => {
@@ -2890,14 +2927,18 @@ impl Run<'_> {
         if self.md == 3 {
             return Err(Stop::Undefined);
         }
-        let w = if f.op & 1 == 0 { 32u32 } else { 64 };
+        // (VPMASKMOVD and VPMASKMOVQ, R236: the same of integers, VEX.W for quads.)
+        let (w, store) = match f.op {
+            0x8c | 0x8e => (if f.w { 64u32 } else { 32 }, f.op == 0x8e),
+            op => (if op & 1 == 0 { 32 } else { 64 }, op >= 0x2e),
+        };
         let count = (128 / w) as usize;
         // A store that cannot be made writes nothing, and the address it is
         // refused for is not the first that cannot be written: on hal (R119, four
         // masks at the end of what is mapped) it is the first byte of the lowest
         // element that is to be written, if that cannot be; else the last byte of
         // the highest. (A load is refused for the first byte it cannot read.)
-        if f.op >= 0x2e {
+        if store {
             let step = w as u64 / 8;
             let wanted: Vec<u64> = (0..f.lanes)
                 .flat_map(|k| elements(self.first(f, self.reg, k), w).into_iter().enumerate().map(move |(i, m)| (k, i, m)))
@@ -2919,7 +2960,7 @@ impl Run<'_> {
                     continue;
                 }
                 let at = self.ea.wrapping_add((16 * k + i * (w as usize / 8)) as u64);
-                if f.op < 0x2e {
+                if !store {
                     read[i] = self.rd(at, w)? as i64;
                 } else {
                     self.wr(at, w, from[i] as u64)?;
@@ -2927,9 +2968,74 @@ impl Run<'_> {
             }
             v[k] = lane_from(&read, w);
         }
-        if f.op < 0x2e {
+        if !store {
             self.put(f, self.reg, v);
         }
+        Ok(())
+    }
+
+    // ---- AVX2's own (R236) --------------------------------------------------------------
+
+    /// VPERMD and VPERMPS: each double of the result is the second source's double
+    /// that the first source's names by its low three bits, across the 256 bits.
+    fn permvar(&mut self, f: &Form) -> R<()> {
+        let from = self.whole_second(f)?;
+        let all = [elements(from[0], 32), elements(from[1], 32)].concat();
+        let mut v = [[0; 2]; 2];
+        for (k, lane) in v.iter_mut().enumerate() {
+            let picked: Vec<i64> = elements(self.first(f, self.reg, k), 32).into_iter().map(|i| all[(i & 7) as usize]).collect();
+            *lane = lane_from(&picked, 32);
+        }
+        self.put(f, self.reg, v);
+        Ok(())
+    }
+
+    /// VPERMQ and VPERMPD: each quad of the result is the source's quad that two
+    /// bits of the byte name, across the 256 bits.
+    fn permq(&mut self, f: &Form) -> R<()> {
+        let from = self.whole_second(f)?;
+        let byte = self.fb()?;
+        let quads = [from[0][0], from[0][1], from[1][0], from[1][1]];
+        let quad = |i: u32| quads[(byte >> (2 * i) & 3) as usize];
+        self.put(f, self.reg, [[quad(0), quad(1)], [quad(2), quad(3)]]);
+        Ok(())
+    }
+
+    /// VPSRLVD, VPSRLVQ, VPSRAVD, VPSLLVD, VPSLLVQ: each element of the first source
+    /// shifted by the second's element in the same place; by the element's width
+    /// or more it is zero, or all its sign.
+    fn varshift(&mut self, f: &Form) -> R<()> {
+        let (op, w) = (f.op, if f.w { 64u32 } else { 32 });
+        self.lanewise(f, |a, b| {
+            let shifted: Vec<i64> = elements(a, w)
+                .into_iter()
+                .zip(elements(b, w))
+                .map(|(x, n)| {
+                    let (bits, n) = (x as u64 & (!0 >> (64 - w)), n as u64 & (!0 >> (64 - w)));
+                    match op {
+                        0x46 => x >> n.min(w as u64 - 1),
+                        _ if n >= w as u64 => 0,
+                        0x45 => (bits >> n) as i64,
+                        _ => (bits << n) as i64,
+                    }
+                })
+                .collect();
+            lane_from(&shifted, w)
+        })
+    }
+
+    /// VPBROADCASTB, VPBROADCASTW, VPBROADCASTD, VPBROADCASTQ: the lowest element of
+    /// an XMM register, or one element of memory, in every place of the result.
+    fn vpbroadcast(&mut self, f: &Form) -> R<()> {
+        let w = match f.op {
+            0x78 => 8u32,
+            0x79 => 16,
+            0x58 => 32,
+            _ => 64,
+        };
+        let one = if self.md == 3 { self.c.xmm[self.rm * 2] & (!0 >> (64 - w)) } else { self.rd(self.ea, w)? };
+        let quad = (0..64 / w).fold(0, |all, i| all | one << (i * w));
+        self.put(f, self.reg, [[quad; 2]; 2]);
         Ok(())
     }
 
