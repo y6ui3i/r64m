@@ -990,7 +990,13 @@ pub(super) static MAP_0F38: &[Row] = &[
     // without a prefix and behind 66h.
     row(0, 0xf0, "movbe to a register", Ops::GM, |r, f| r.movbe(f)).haswell(), row(1, 0xf0, "movbe to a register of 16 bits", Ops::GM, |r, f| r.movbe(f)).haswell(),
     row(0, 0xf1, "movbe to memory", Ops::MG, |r, f| r.movbe(f)).haswell(), row(1, 0xf1, "movbe to memory of 16 bits", Ops::MG, |r, f| r.movbe(f)).haswell(),
-    // AVX2's own (R236). (The gathers are not here yet.)
+    // AVX2's gathers (R237): their memory is a vector of addresses, which they read
+    // from ModRM and SIB themselves.
+    own(1, 0x90, "vpgatherdd, vpgatherdq", |r, f| r.gather(f)).only(X | Y | N).haswell(),
+    own(1, 0x91, "vpgatherqd, vpgatherqq", |r, f| r.gather(f)).only(X | Y | N).haswell(),
+    own(1, 0x92, "vgatherdps, vgatherdpd", |r, f| r.gather(f)).only(X | Y | N).haswell(),
+    own(1, 0x93, "vgatherqps, vgatherqpd", |r, f| r.gather(f)).only(X | Y | N).haswell(),
+    // AVX2's own (R236).
     row(1, 0x16, "vpermps", Ops::VW, |r, f| r.permvar(f)).only(Y | N).haswell(), row(1, 0x36, "vpermd", Ops::VW, |r, f| r.permvar(f)).only(Y | N).haswell(),
     row(1, 0x45, "vpsrlvd, vpsrlvq", Ops::VW, |r, f| r.varshift(f)).only(X | Y | N).haswell(),
     row(1, 0x46, "vpsravd", Ops::VW, |r, f| r.varshift(f)).only(X | Y | N).haswell(),
@@ -1110,7 +1116,7 @@ fn find(map: usize, pp: u8, op: u8) -> Option<&'static Row> {
 /// Does VEX.W say the elements' width, or is it to be set (AVX2's, R236)? VPSRLV and
 /// VPSLLV, VPMASKMOV both ways; VPERMQ and VPERMPD. `map` as VEX numbers it.
 fn takes_w(map: u8, pp: u8, op: u8) -> bool {
-    pp == 1 && (map == 2 && matches!(op, 0x45 | 0x47 | 0x8c | 0x8e) || map == 3 && op <= 1)
+    pp == 1 && (map == 2 && matches!(op, 0x45 | 0x47 | 0x8c | 0x8e | 0x90..=0x93) || map == 3 && op <= 1)
 }
 
 /// Is this FMA's (R234)? Behind 0F 38h and 66h, the opcodes 96h to 9Fh, A6h to AFh
@@ -2975,6 +2981,89 @@ impl Run<'_> {
     }
 
     // ---- AVX2's own (R236) --------------------------------------------------------------
+
+    /// The gathers (R237): VPGATHERDD, DQ, QD, QQ and VGATHERDPS, DPD, QPS, QPD. The
+    /// memory is a base (and a displacement) with a vector register of indexes,
+    /// each with its sign, times the scale; the opcode's low bit says indexes of 64
+    /// bits, VEX.W elements of 64 bits, and there are as many elements as both
+    /// vectors have. An element is read where its place in the mask register (in
+    /// vvvv) has its top bit set, from the lowest up, and its place in the mask is
+    /// cleared when it is done: so a fault leaves the elements before it read and
+    /// their mask cleared. At the end the mask is zero and the destination is zero
+    /// above its elements. (An element that is not wanted is not read, whatever its
+    /// address.) Memory is to be named with SIB, and no two of the three
+    /// registers are to be the same.
+    fn gather(&mut self, f: &Form) -> R<()> {
+        let b = self.fb()? as u8;
+        let (r, x, base_bit) = (self.rex >> 2 & 1, self.rex >> 1 & 1, self.rex & 1);
+        if b >> 6 == 3 || b & 7 != 4 {
+            return Err(Stop::Undefined);
+        }
+        let sib = self.fb()? as u8;
+        let (to, index, mask) = ((b >> 3 & 7 | r << 3) as usize, (sib >> 3 & 7 | x << 3) as usize, f.v.unwrap_or(0));
+        let mut base = if sib & 7 == 5 && b >> 6 == 0 { self.fs32()? } else { self.c.reg[(sib & 7 | base_bit << 3) as usize] };
+        match b >> 6 {
+            1 => base = base.wrapping_add(self.fs8()?),
+            2 => base = base.wrapping_add(self.fs32()?),
+            _ => {}
+        }
+        if to == index || to == mask || index == mask {
+            return Err(Stop::Undefined);
+        }
+        self.c.in_use |= 6;
+        let (iw, w) = (if f.op & 1 == 1 { 64u32 } else { 32 }, if f.w { 64u32 } else { 32 });
+        let count = (128 * f.lanes as u32 / iw).min(128 * f.lanes as u32 / w) as usize;
+        let whole = |run: &Self, i: usize| -> [u64; 4] {
+            let (low, high) = (run.lane(i, 0), run.lane(i, 1));
+            [low[0], low[1], high[0], high[1]]
+        };
+        let get = |v: &[u64; 4], w: u32, i: usize| v[i * w as usize / 64] >> (i as u32 * w % 64) & (!0 >> (64 - w));
+        let set = |v: &mut [u64; 4], w: u32, i: usize, e: u64| {
+            let (at, by) = (i * w as usize / 64, i as u32 * w % 64);
+            v[at] = v[at] & !((!0 >> (64 - w)) << by) | e << by;
+        };
+        let (indexes, mut left, mut v) = (whole(self, index), whole(self, mask), whole(self, to));
+        let mut stopped = Ok(());
+        let mut read = false;
+        for i in 0..count {
+            let wanted = get(&left, w, i) >> (w - 1) != 0;
+            if stopped.is_ok() && wanted {
+                let mut a = base.wrapping_add((sxl(get(&indexes, iw, i), iw) as u64) << (sib >> 6));
+                if self.asz32 {
+                    a &= 0xffff_ffff;
+                }
+                match self.rd(a.wrapping_add(self.seg_base()), w) {
+                    Ok(e) => {
+                        set(&mut v, w, i, e);
+                        read = true;
+                    }
+                    Err(stop) => {
+                        stopped = Err(stop);
+                        self.c.partly = read;
+                    }
+                }
+            }
+            // What is left in the mask after a fault, as a Granite Rapids leaves it
+            // (R237): the elements not done are all ones where they were wanted,
+            // and zero where not.
+            set(&mut left, w, i, if stopped.is_err() && wanted { !0 >> (64 - w) } else { 0 });
+        }
+        // Above the elements both registers are zero, after a fault too (seen for
+        // the mask of 128 bits; taken to be so for the destination).
+        for at in 0..4 {
+            let kept = (count as u32 * w).saturating_sub(64 * at as u32).min(64);
+            let keep = if kept == 0 { 0 } else { !0 >> (64 - kept) };
+            v[at] &= keep;
+            left[at] &= keep;
+        }
+        for (i, value) in [(mask, left), (to, v)] {
+            self.c.xmm[i * 2] = value[0];
+            self.c.xmm[i * 2 + 1] = value[1];
+            self.c.ymm[i * 2] = value[2];
+            self.c.ymm[i * 2 + 1] = value[3];
+        }
+        stopped
+    }
 
     /// VPERMD and VPERMPS: each double of the result is the second source's double
     /// that the first source's names by its low three bits, across the 256 bits.

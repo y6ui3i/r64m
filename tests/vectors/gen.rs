@@ -1760,11 +1760,130 @@ fn broadcasts_from_registers() -> Vec<u8> {
     file(data, code)
 }
 
+/// A gather (R237): VEX of three bytes with the mask register in vvvv, the opcode,
+/// ModRM that says SIB and a displacement of 32 bits, SIB (the scale as a power of
+/// two, the index register, the base a general register), the displacement.
+#[allow(clippy::too_many_arguments)]
+fn gather(op: u8, wide: bool, long: bool, to: u8, mask: u8, index: u8, scale: u8, base: u8, at: usize) -> Vec<u8> {
+    let mut b = vec![0xc4, 0xe2, (wide as u8) << 7 | (!mask & 15) << 3 | (long as u8) << 2 | 1, op, 0x84 | to << 3, scale << 6 | index << 3 | base];
+    b.extend((at as u32).to_le_bytes());
+    b
+}
+
+/// VMOVDQU to YMM register `y` from the 32 bytes of data at `at`.
+fn long_from(code: &mut Vec<u8>, y: u8, at: usize) {
+    code.extend([0xc5, 0xfe, 0x6f]);
+    code.extend(mem(y, at));
+}
+
+/// The gathers (R237): each of the four opcodes, of elements of 32 and of 64 bits,
+/// of 128 and of 256 bits. What is gathered from is 2048 bytes, the base its
+/// middle; the indexes are of both signs and small enough to stay in it under
+/// every scale; the masks are any, and now and then all set or all clear. The
+/// index register is YMM1, and every fourth time YMM4 (whose number in SIB says
+/// "no index" of a general register).
+fn gathers() -> Vec<u8> {
+    const FROM: usize = 2048;
+    const TRIALS: usize = 20;
+    let mut random = Random(0x6a74);
+    let mut data = Vec::new();
+    for _ in 0..FROM / 8 {
+        data.extend(random.next().to_le_bytes());
+    }
+    for trial in 0..TRIALS {
+        // What is in the destination before; the mask; indexes of 32 bits; of 64.
+        for word in 0..16 {
+            let any = random.next();
+            let small = |x: u64| (x % 128) as i64 - 64;
+            let w = match word / 4 {
+                0 => any,
+                1 => match trial % 8 {
+                    3 => !0,
+                    5 => any & 0x7fff_ffff_7fff_ffff,
+                    _ => any,
+                },
+                2 => (small(any) as u32 as u64) | (small(any >> 32) as u32 as u64) << 32,
+                _ => small(any) as u64,
+            };
+            data.extend(w.to_le_bytes());
+        }
+    }
+    let mut code = begun();
+    let mut k = 0;
+    for trial in 0..TRIALS {
+        let slot = FROM + trial * 128;
+        let index = if trial % 4 == 3 { 4 } else { 1 };
+        for op in 0x90..=0x93u8 {
+            for wide in [false, true] {
+                for long in [false, true] {
+                    long_from(&mut code, 0, slot);
+                    long_from(&mut code, 2, slot + 32);
+                    long_from(&mut code, index, slot + if op & 1 == 1 { 96 } else { 64 });
+                    code.extend(gather(op, wide, long, 0, 2, index, (trial + k) as u8 % 4, 6, FROM / 2));
+                    k += 1;
+                }
+            }
+        }
+    }
+    code.extend(ENDED);
+    file(data, code)
+}
+
+/// What a gather is refused for, and what a fault leaves (R237). No instruction:
+/// a register where the memory is to be, memory without SIB, and two of the three
+/// registers the same. A fault: indexes of which one is of nothing mapped, the
+/// fourth or the first, under a mask all set; and the same under a mask that
+/// leaves that one out, which is no fault.
+fn gathers_refused() -> Vec<u8> {
+    let (mut data, mut p) = Probes::new(0x6a75);
+    const BAD: u32 = 0x0800_0000;
+    let (fourth, first, mask) = (224, 256, 288);
+    for (i, index) in [0, 1, 2, BAD, 1, 0, 2, 1, BAD, 0, 1, 2, 2, 1, 0, 1].into_iter().enumerate() {
+        data[fourth + 4 * i..fourth + 4 * i + 4].copy_from_slice(&index.to_le_bytes());
+    }
+    for i in 0..8 {
+        let m: u32 = if i == 3 { 0x7fff_ffff } else { 0x8000_0000 | i as u32 };
+        data[mask + 4 * i..mask + 4 * i + 4].copy_from_slice(&m.to_le_bytes());
+    }
+    for (op, wide) in [(0x90u8, false), (0x93, true)] {
+        let w = (wide as u8) << 7;
+        // With a register (XMM1) for the memory; with [rdi], no SIB.
+        p.probe(&[0xc4, 0xe2, w | 0x69, op, 0xc1]);
+        p.probe(&[0xc4, 0xe2, w | 0x69, op, 0x07]);
+        // The destination the mask; the destination the index; the mask the index.
+        for (to, mask, index) in [(0, 0, 1), (0, 2, 0), (0, 1, 1)] {
+            p.probe(&gather(op, wide, false, to, mask, index, 2, 7, 0));
+        }
+    }
+    // The faults: YMM1 the indexes, YMM2 all set (vpcmpeqd ymm2, ymm2, ymm2) or the
+    // mask; of doubles at 256 and 128 bits, and of quads by indexes of 32 bits.
+    for (indexes, masked) in [(fourth, false), (first, false), (fourth, true)] {
+        for (wide, long) in [(false, true), (false, false), (true, true)] {
+            let mut b = Vec::new();
+            long_from(&mut b, 1, indexes);
+            if masked {
+                // (For quads the mask's elements are pairs of these: the fourth's
+                // top bit is the eighth double's, which is set; so there the bad
+                // address is not left out, and it is a fault again.)
+                long_from(&mut b, 2, mask);
+            } else {
+                b.extend([0xc5, 0xed, 0x76, 0xd2]);
+            }
+            // The base RDI (`P_B`), times 4.
+            b.extend(gather(0x90, wide, long, 0, 2, 1, 2, 7, 0));
+            p.probe(&b);
+        }
+    }
+    p.done(data)
+}
+
 /// The cases of a Haswell that are not made from rows (R233): for r64m as
 /// `--cpu=haswell`, their traces from a machine that has the instructions.
 pub fn others_of_haswell() -> Vec<Other> {
     vec![
         Other { name: "v_tzcnt_lzcnt", what: "tzcnt, lzcnt", program: counts_of_zeros() },
+        Other { name: "v_gathers", what: "the gathers", program: gathers() },
+        Other { name: "v_refused_gathers", what: "what a gather is refused for, and what a fault leaves", program: gathers_refused() },
         Other { name: "v_broadcast_from_registers", what: "vbroadcastss, vbroadcastsd from a register", program: broadcasts_from_registers() },
     ]
 }
