@@ -178,7 +178,8 @@ pub fn v1() -> bool {
 
 /// The CPU r64m is asked to be is more than an Ivy Bridge (`--cpu=haswell`, R233):
 /// the table's rows that are a Haswell's are instructions, and `F3 0F BC` and
-/// `F3 0F BD` are TZCNT and LZCNT. In the making: CPUID says Ivy Bridge still.
+/// `F3 0F BD` are TZCNT and LZCNT; CPUID says so (`cpuid_of_a_haswell`, R239). In the
+/// making: the translator leaves what is new to the interpreter.
 pub static HASWELL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Is r64m asked to be a Haswell?
@@ -212,6 +213,9 @@ pub fn cpuid_of(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
             0x8000_0001 => (0, 0, 1, 0x2000_0800),
             _ => (0, 0, 0, 0),
         };
+    }
+    if haswell() {
+        return cpuid_of_a_haswell(leaf, sub);
     }
     match (leaf, sub) {
         (0, _) => (0xd, 0x756e_6547, 0x6c65_746e, 0x4965_6e69),
@@ -250,6 +254,46 @@ pub fn cpuid_of(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
         (0x8000_0006, _) => (0, 0, 0x0100_6040, 0),
         (0x8000_0007, _) => (0, 0, 0, 0x100),
         (0x8000_0008, _) => (0x3024, 0, 0, 0),
+        _ => (0, 0, 0, 0),
+    }
+}
+
+/// CPUID's answers as `--cpu=haswell` (R239), by the same rule as the Ivy Bridge's:
+/// the machine's are those of `tests/vectors/c4.cpuid`, the Haswell a guest sees
+/// (a Xeon E5-2666 v3 as its hypervisor shows it: R238).
+///
+/// Set there and clear here, besides what is clear as an Ivy Bridge for the same
+/// reasons: PCID, x2APIC, the TSC's deadline, SMEP and INVPCID (the kernel's);
+/// that a hypervisor is there (it promises leaves r64m has not); pages of a
+/// gigabyte (the kernel's).
+pub fn cpuid_of_a_haswell(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
+    match (leaf, sub) {
+        (0, _) => (0xd, 0x756e_6547, 0x6c65_746e, 0x4965_6e69),
+        // ECX: the Ivy Bridge's, and FMA and MOVBE.
+        (1, _) => (0x0003_06f2, 0x0000_0800, 0x7ed8_3203, FEATURES as u32),
+        // The caches as that machine says them.
+        (2, _) => (0x7603_6301, 0x00f0_b5ff, 0, 0x00c1_0000),
+        (4, 0) => (0x0000_4121, 0x01c0_003f, 0x0000_003f, 0),
+        (4, 1) => (0x0000_4122, 0x01c0_003f, 0x0000_003f, 0),
+        (4, 2) => (0x0000_4143, 0x01c0_003f, 0x0000_01ff, 0),
+        (4, 3) => (0x0007_c163, 0x04c0_003f, 0x0000_4fff, 6),
+        // FSGSBASE, BMI1, AVX2, BMI2, and the fast REP MOVSB and STOSB.
+        (7, 0) => (0, 0x0000_0329, 0, 0),
+        (0xb, n) => (0, 0, n & 0xff, 0),
+        // XSAVE: as the Ivy Bridge's (a Haswell adds no state).
+        (0xd, 0) => (7, 0x340, 0x340, 0),
+        (0xd, 1) => (1, 0, 0, 0),
+        (0xd, 2) => (0x100, 0x240, 0, 0),
+        (0x8000_0000, _) => (0x8000_0008, 0, 0, 0),
+        // LAHF and LZCNT; SYSCALL, no-execute pages, RDTSCP, long mode.
+        (0x8000_0001, _) => (0, 0, 0x21, 0x2810_0800),
+        // "Intel(R) Xeon(R) CPU E5-2666 v3 @ 2.90GHz"
+        (0x8000_0002, _) => (0x6574_6e49, 0x2952_286c, 0x6f65_5820, 0x2952_286e),
+        (0x8000_0003, _) => (0x5550_4320, 0x2d35_4520, 0x3636_3632, 0x2033_7620),
+        (0x8000_0004, _) => (0x2e32_2040, 0x4847_3039, 0x0000_007a, 0),
+        // The second cache; addresses of 46 bits and of 48.
+        (0x8000_0006, _) => (0, 0, 0x0100_6040, 0),
+        (0x8000_0008, _) => (0x302e, 0, 0, 0),
         _ => (0, 0, 0, 0),
     }
 }
@@ -1927,6 +1971,33 @@ mod tests {
         // A leaf past the last is nothing.
         assert_eq!(super::cpuid_of(0xe, 0), (0, 0, 0, 0));
         assert_eq!(super::cpuid_of(0x8000_0009, 0), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn cpuid_as_a_haswell_says_nothing_the_machine_does_not() {
+        // The Haswell a guest sees (`xtask cpuid` on the c4.large, R238), held as
+        // hal's is above.
+        let c4 = include_str!("../tests/vectors/c4.cpuid");
+        let mut lines = 0;
+        for line in c4.lines() {
+            let n: Vec<u32> = line.split(' ').map(|w| u32::from_str_radix(w, 16).unwrap()).collect();
+            let (leaf, sub, theirs) = (n[0], n[1], [n[2], n[3], n[4], n[5]]);
+            let (a, b, c, d) = super::cpuid_of_a_haswell(leaf, sub);
+            for (ours, theirs) in [a, b, c, d].into_iter().zip(theirs) {
+                assert_eq!(ours & !theirs, 0, "leaf {leaf:x}, subleaf {sub:x}: {ours:08x} where the machine has {theirs:08x}");
+            }
+            if matches!(leaf, 0 | 2 | 4 | 0xd | 0x8000_0000 | 0x8000_0002..=0x8000_0008) {
+                assert_eq!([a, b, c, d], theirs, "leaf {leaf:x}, subleaf {sub:x}");
+            }
+            lines += 1;
+        }
+        assert_eq!(lines, 36);
+        // What a Haswell added, each said: FMA, MOVBE; BMI1, AVX2, BMI2; LZCNT.
+        let (_, _, c, _) = super::cpuid_of_a_haswell(1, 0);
+        assert_eq!(c & !super::cpuid_of(1, 0).2, 1 << 12 | 1 << 22);
+        assert_eq!(super::cpuid_of_a_haswell(7, 0).1 & !super::cpuid_of(7, 0).1, 1 << 3 | 1 << 5 | 1 << 8);
+        assert_eq!(super::cpuid_of_a_haswell(0x8000_0001, 0).2, 1 | 1 << 5);
+        assert_eq!(super::cpuid_of_a_haswell(0xe, 0), (0, 0, 0, 0));
     }
 
     use super::*;

@@ -342,8 +342,8 @@ fn main() {
     match cpu.as_deref() {
         None | Some("ivybridge") => {}
         Some("v1") => cpu::V1.store(true, std::sync::atomic::Ordering::Relaxed),
-        // In the making (R233): the instructions a Haswell added, as far as they
-        // are written; CPUID's answers are the Ivy Bridge's still.
+        // In the making (R233, R239): the instructions a Haswell added and its
+        // CPUID; the translator leaves what is new to the interpreter.
         Some("haswell") => cpu::HASWELL.store(true, std::sync::atomic::Ordering::Relaxed),
         Some(other) => fail(format_args!("--cpu={other}: r64m is `ivybridge` (as it is without the option) or `v1`, whole; `haswell` is in the making")),
     }
