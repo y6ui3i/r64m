@@ -653,7 +653,10 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
     if row.enc & (X | Y) != 0 && !general_row {
         // The rows whose general operand is 64 bits wide with W: tried with it and
         // without. The comparisons of strings too, to see what W is to them there.
-        let takes_w = strings || fma(row) || matches!((row.map.as_str(), row.op), ("0f", 0x2a | 0x2c | 0x2d | 0x6e | 0x7e) | ("0f3a", 0x16 | 0x22));
+        // (AVX2's, R236: VPSRLV, VPSLLV and VPMASKMOV take it for quads; VPERMQ and
+        // VPERMPD are instructions only with it.)
+        let takes_w = strings || fma(row) || matches!((row.map.as_str(), row.op), ("0f", 0x2a | 0x2c | 0x2d | 0x6e | 0x7e) | ("0f3a", 0x16 | 0x22) | ("0f38", 0x45 | 0x47 | 0x8c | 0x8e));
+        let needs_w = matches!((row.map.as_str(), row.op), ("0f3a", 0x00 | 0x01));
         for trial in (0..TRIALS - 2).step_by(2) {
             // (Every other trial: so half as often, that MXCSR's values all come up.)
             c.trial = trial / 2;
@@ -666,7 +669,7 @@ pub fn program(row: &Row) -> Option<Vec<u8>> {
             // always or only between registers.
             let named = |between_registers: bool| (row.enc & N != 0 || (row.enc & NR != 0 && between_registers)).then_some(3);
             let three = trial % 4 == 2;
-            let wide = takes_w && with_w(trial);
+            let wide = takes_w && with_w(trial) || needs_w;
             for long in [false, true] {
                 // The longer form where the row has it; and for a scalar row, which
                 // does not look at the length, with the length's bit set too.
@@ -1732,10 +1735,38 @@ fn counts_of_zeros() -> Vec<u8> {
     file(data, code)
 }
 
+/// VBROADCASTSS and VBROADCASTSD from a register (AVX2's, R236; from memory they are
+/// rows of the table): XMM1's lowest single in XMM0 and in YMM0, its lowest double
+/// in YMM0.
+fn broadcasts_from_registers() -> Vec<u8> {
+    let mut random = Random(0xb0ad);
+    let mut data = Vec::new();
+    for _ in 0..TRIALS * 8 {
+        data.extend(random.next().to_le_bytes());
+    }
+    let mut code = begun();
+    for trial in 0..TRIALS {
+        // vmovdqu ymm0, [rsi + ...]; vmovdqu ymm1, [rsi + ... + 32]
+        for (y, at) in [(0, trial * 64), (1, trial * 64 + 32)] {
+            code.extend([0xc5, 0xfe, 0x6f]);
+            code.extend(mem(y, at));
+        }
+        // vbroadcastss xmm0, xmm1; vbroadcastss ymm0, xmm1; vbroadcastsd ymm0, xmm1
+        code.extend([0xc4, 0xe2, 0x79, 0x18, 0xc1]);
+        code.extend([0xc4, 0xe2, 0x7d, 0x18, 0xc1]);
+        code.extend([0xc4, 0xe2, 0x7d, 0x19, 0xc1]);
+    }
+    code.extend(ENDED);
+    file(data, code)
+}
+
 /// The cases of a Haswell that are not made from rows (R233): for r64m as
 /// `--cpu=haswell`, their traces from a machine that has the instructions.
 pub fn others_of_haswell() -> Vec<Other> {
-    vec![Other { name: "v_tzcnt_lzcnt", what: "tzcnt, lzcnt", program: counts_of_zeros() }]
+    vec![
+        Other { name: "v_tzcnt_lzcnt", what: "tzcnt, lzcnt", program: counts_of_zeros() },
+        Other { name: "v_broadcast_from_registers", what: "vbroadcastss, vbroadcastsd from a register", program: broadcasts_from_registers() },
+    ]
 }
 
 /// The cases that are not made from rows one by one. (The four of R119 are made
