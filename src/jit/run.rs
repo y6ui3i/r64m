@@ -2985,6 +2985,25 @@ mod tests {
     }
 
     #[test]
+    fn the_mark_of_the_upper_halves_is_written_once_in_a_block() {
+        // R245. vpcmpeqb ymm1, ymm2, ymm3 (X) and vzeroupper (Z).
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        use crate::jit::translate::translate;
+        let (x, z) = ([0xc5u8, 0xed, 0x74, 0xcb], [0xc5u8, 0xf8, 0x77]);
+        let program = |parts: &[&[u8]]| [&parts.concat()[..], &[0x0f, 0x05]].concat();
+        let words = |parts: &[&[u8]]| translate(&guest(&program(parts), &[]), CODE, false).unwrap().words.len();
+        // One after VZEROUPPER has the mark's four instructions again; one after
+        // another has not.
+        assert_eq!(words(&[&x, &z, &x]), words(&[&x, &x, &z]) + 4);
+        assert_eq!(words(&[&x, &x]) - words(&[&x]), words(&[&x, &x, &x]) - words(&[&x, &x]));
+        // And what the CPU is left with is the interpreter's either way.
+        for (parts, in_use) in [(&[&x[..], &x][..], 6), (&[&x, &z], 2), (&[&x, &z, &x], 6), (&[&x, &x, &z, &x, &x], 6), (&[&z, &x, &z], 2)] {
+            let (c, _) = checked(&program(parts), &[], &|c| c.ymm = [5; 32]);
+            assert_eq!(c.in_use, in_use, "{parts:02x?}");
+        }
+    }
+
+    #[test]
     fn broadcasts_as_a_haswell() {
         // R242. VPBROADCASTB, W, D and Q, of 128 bits and of 256: from another
         // register, from the register written, of the upper eight, from memory.
