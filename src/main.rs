@@ -717,7 +717,9 @@ fn main() {
             let (rows, begun) = jit::run::count_report(&made.counted);
             let (ran, host): (u64, u64) = rows.iter().fold((0, 0), |a, r| (a.0 + r.1, a.1 + r.2));
             eprintln!("r64m: count: {ran} instructions run in blocks ({} by r64m's own count), {host} of the host's, {:.2} each; blocks begun {begun}, {:.1} instructions each", made.stats.in_blocks, host as f64 / ran.max(1) as f64, ran as f64 / begun.max(1) as f64);
-            for (kind, n, h) in rows.iter().take(40) {
+            // All of them (the first 40 until R244): two runs are told apart by
+            // the rows far down the list.
+            for (kind, n, h) in rows.iter() {
                 let name: Vec<String> = kind.iter().map(|b| format!("{b:02x}")).collect();
                 eprintln!("r64m: count: {:>5.1}% of the host's {:>12} run {:>6.2} each: {}", 100.0 * *h as f64 / host.max(1) as f64, n, *h as f64 / (*n).max(1) as f64, name.join(" "));
             }
