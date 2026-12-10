@@ -2786,6 +2786,100 @@ mod tests {
     }
 
     #[test]
+    fn moves_of_256_bits_as_a_haswell() {
+        // R241. vmovdqu ymm0, [rsi]; vmovdqa ymm1, ymm0; vmovdqu [rsi+32], ymm1;
+        // vmovups ymm9, [rsi+1]; vmovaps [rsi+64], ymm9; vmovdqa ymm2, ymm9 (the
+        // store's opcode); vmovupd [rsi+97], ymm2; vmovapd ymm12, [rsi+64]; syscall.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        use crate::jit::translate::translate;
+        let moves = [
+            0xc5, 0xfe, 0x6f, 0x06, 0xc5, 0xfd, 0x6f, 0xc8, 0xc5, 0xfe, 0x7f, 0x4e, 0x20, 0xc5, 0x7c, 0x10, 0x4e, 0x01, 0xc5, 0x7c, 0x29, 0x4e, 0x40,
+            0xc5, 0x7d, 0x7f, 0xca, 0xc5, 0xfd, 0x11, 0x56, 0x61, 0xc5, 0x7d, 0x28, 0x66, 0x40,
+        ];
+        let data: Vec<u8> = (0..160u8).map(|i| i.wrapping_mul(37) ^ 0x5a).collect();
+        let word = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+        let set = |c: &mut Cpu| {
+            c.reg[RSI] = DATA;
+            c.ymm = [0x1111_2222_3333_4444; 32];
+            c.xmm = [0x5555_6666_7777_8888; 32];
+        };
+        let code = [&moves[..], &[0x0f, 0x05]].concat();
+        let m = guest(&code, &data);
+        assert_eq!(translate(&m, CODE, false).map(|b| b.starts.len()), Some(8), "all eight are in the block");
+        let (c, m) = checked(&code, &data, &set);
+        // YMM0 and YMM1 are the first 32 bytes, and so is what was stored at 32.
+        for r in [0, 1] {
+            assert_eq!((c.xmm[2 * r], c.xmm[2 * r + 1], c.ymm[2 * r], c.ymm[2 * r + 1]), (word(&data, 0), word(&data, 8), word(&data, 16), word(&data, 24)));
+        }
+        for i in 0..4 {
+            assert_eq!(m.read_u64(DATA + 32 + 8 * i).unwrap(), word(&data, 8 * i as usize));
+        }
+        // YMM9 was loaded after that store, from one byte on: its last byte is the
+        // stored copy's first. YMM2 and YMM12 are YMM9; the rest are as they were.
+        assert_eq!(c.ymm[19] >> 56, data[0] as u64);
+        assert_eq!((c.xmm[4], c.xmm[5], c.ymm[4], c.ymm[5]), (c.xmm[18], c.xmm[19], c.ymm[18], c.ymm[19]));
+        assert_eq!((c.xmm[24], c.xmm[25], c.ymm[24], c.ymm[25]), (c.xmm[18], c.xmm[19], c.ymm[18], c.ymm[19]));
+        assert_eq!((m.read_u64(DATA + 97).unwrap(), m.read_u64(DATA + 121).unwrap()), (c.xmm[4], c.ymm[5]));
+        assert_eq!((c.ymm[6], c.xmm[7]), (0x1111_2222_3333_4444, 0x5555_6666_7777_8888));
+        // The upper halves are marked as in use, and SSE's part with them.
+        assert_eq!(c.in_use, 6);
+
+        // The same and then VZEROUPPER: every upper half nothing, the lower halves
+        // kept, the mark cleared.
+        let code = [&moves[..], &[0xc5, 0xf8, 0x77, 0x0f, 0x05]].concat();
+        let m = guest(&code, &data);
+        assert_eq!(translate(&m, CODE, false).map(|b| b.starts.len()), Some(9));
+        let (c, _) = checked(&code, &data, &set);
+        assert_eq!(c.ymm, [0; 32]);
+        assert_eq!((c.xmm[0], c.xmm[6]), (word(&data, 0), 0x5555_6666_7777_8888));
+        assert_eq!(c.in_use, 2);
+
+        // A store across two pages (the interpreter's, from within the block):
+        // vmovdqu [rsi], ymm0 with RSI 9 bytes before the page's end, of memory of
+        // two pages. (The data's page and the stack's first.)
+        let code = [0xc5, 0xfe, 0x7f, 0x06, 0x0f, 0x05];
+        let mut m = guest(&code, &data);
+        m.map(DATA + 4096, 4096, R | W).unwrap();
+        let mut jit = Jit::new(false, 1).unwrap();
+        let c = both(&mut jit, &mut m, CODE, &|c| {
+            c.reg[RSI] = DATA + 4096 - 9;
+            c.xmm[1] = 0x0102_0304_0506_0708;
+            c.ymm[1] = 0x1112_1314_1516_1718;
+        });
+        assert_eq!((m.read_u64(DATA + 4096 - 1).unwrap(), m.read_u64(DATA + 4096 + 15).unwrap(), c.rip), (0x0102_0304_0506_0708, 0x1112_1314_1516_1718, CODE + 6));
+
+        // VZEROUPPER alone: no part of the state is marked by it.
+        let (c, _) = checked(&[0xc5, 0xf8, 0x77, 0x0f, 0x05], &[], &|c| c.ymm = [7; 32]);
+        assert_eq!((c.ymm, c.in_use), ([0; 32], 0));
+    }
+
+    #[test]
+    fn a_move_of_256_bits_that_faults_has_done_nothing() {
+        // vmovdqu ymm3, [rsi] and vmovdqu [rsi], ymm3 at memory the guest has not,
+        // whose last 16 bytes the host has not either where its pages are of 16 KB
+        // (and none of it where they are of 4): the fault is the guest's at the
+        // instruction, the register and its upper half as they were.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        for (code, access) in [([0xc5, 0xfe, 0x6f, 0x1e, 0x0f, 0x05], Access::Read), ([0xc5, 0xfe, 0x7f, 0x1e, 0x0f, 0x05], Access::Write)] {
+            for exact in [true, false] {
+                let mut m = guest(&code, &[0xaa; 4096]);
+                let mut jit = Jit::new(exact, 1).unwrap();
+                let mut c = Cpu::new(CODE, DATA + 4096);
+                c.reg[RSI] = DATA + 16384 - 16;
+                c.xmm[6] = 1;
+                c.xmm[7] = 2;
+                c.ymm[6] = 3;
+                c.ymm[7] = 4;
+                let Event::Stop(stop) = jit.run(&mut c, &mut m) else { panic!("it went on") };
+                assert_eq!(stop, Stop::Fault(crate::mem::Fault::at(c.reg[RSI], access)));
+                assert_eq!((c.rip, c.xmm[6], c.xmm[7], c.ymm[6], c.ymm[7]), (CODE, 1, 2, 3, 4));
+                // (The store, across two pages, was the interpreter's.)
+                assert_eq!(jit.stats.faults, matches!(access, Access::Read) as u64);
+            }
+        }
+    }
+
+    #[test]
     fn flags_that_are_dead_are_not_recorded_and_live_ones_are() {
         use crate::jit::translate::translate;
         let words = |code: &[u8], exact: bool| {
