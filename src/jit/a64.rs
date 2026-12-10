@@ -137,6 +137,11 @@ pub fn bic(wide: bool, rd: u8, rn: u8, rm: u8) -> u32 {
     logic(wide, Logic::And, rd, rn, rm) | 1 << 21
 }
 
+/// BICS: BIC that sets the flags as ANDS does.
+pub fn bics(wide: bool, rd: u8, rn: u8, rm: u8) -> u32 {
+    logic(wide, Logic::Ands, rd, rn, rm) | 1 << 21
+}
+
 pub fn mvn(wide: bool, rd: u8, rm: u8) -> u32 {
     logic(wide, Logic::Orr, rd, ZR, rm) | 1 << 21
 }
@@ -798,6 +803,7 @@ mod tests {
             (mvn(true, 1, 3), 0xaa2303e1, "mvn x1, x3"),
             (bic(true, 1, 2, 3), 0x8a230041, "bic x1, x2, x3"),
             (bic(false, 1, 2, 3), 0x0a230041, "bic w1, w2, w3"),
+            (bics(true, 1, 2, 3), 0xea230041, "bics x1, x2, x3"),
             (mvn(false, 1, 3), 0x2a2303e1, "mvn w1, w3"),
             (arith(true, true, false, 1, ZR, 3, 0), 0xcb0303e1, "neg x1, x3"),
             (mem_reg(Size::X, Mem::Load, 1, 20, 17), 0xf8716a81, "ldr x1, [x20, x17]"),
@@ -1061,7 +1067,7 @@ mod tests {
         for (ours, theirs, name) in cases {
             assert_eq!(ours, theirs, "{name}: {ours:08x}, the assembler {theirs:08x}");
         }
-        assert_eq!(cases.len(), 303);
+        assert_eq!(cases.len(), 304);
     }
 
     #[test]

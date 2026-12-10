@@ -1029,6 +1029,11 @@ fn host_flags_of(ins: &Ins) -> Option<HostFlags> {
         0xf7 if field == 4 && ins.size >= 32 => Some(HostFlags::HighHalf),
         // A shift of 32 or 64 bits by a constant that is not zero (R075).
         0xc1 | 0xd1 if field >= 4 && ins.size >= 32 && (ins.op == 0xd1 || ins.imm as u32 & (ins.size - 1) != 0) => Some(HostFlags::ZeroSign),
+        // BMI (R247). ANDN's flags are a logical operation's but for the parity,
+        // which no jump is answered on; of BLSR and its two and of BZHI, zero and
+        // sign are the result's and the carry is not the host's.
+        0x4f2 => Some(HostFlags::Logic),
+        0x4f3 | 0x4f5 => Some(HostFlags::ZeroSign),
         0xff if field < 2 => Some(HostFlags::IncDec),
         0x12e | 0x12f => Some(HostFlags::Float),
         _ => None,
@@ -3563,11 +3568,12 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
             }
             0x4f2 => {
                 // ANDN (R247): the operand and not vvvv's register, which is the
-                // host's BIC. SF and ZF are the result's; the rest are cleared.
+                // host's BIC. SF and ZF are the result's; the rest are cleared, as
+                // the host's carry and overflow are by BICS.
                 let src = e.operand(&ins, ins.rm);
-                e.put(a64::bic(wide, reg, src, ins.v));
+                e.put(a64::bics(wide, reg, src, ins.v));
                 e.record(REC_SIGN_ZERO, bits, reg, None);
-                e.flags = None;
+                e.flags = Some(HostFlags::Logic);
             }
             0x4f3 => {
                 // BLSR, BLSMSK, BLSI (R247), by ModRM's field, into vvvv's
@@ -3581,8 +3587,14 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
                 } else {
                     e.put(a64::arith_imm(wide, true, false, T1, src, 1, false));
                 }
-                e.put(a64::logic(wide, if field == 2 { Logic::Eor } else { Logic::And }, ins.v, src, T1));
-                e.flags = None;
+                // The host's zero and sign are the result's, for a jump after it.
+                if field == 2 {
+                    e.put(a64::logic(wide, Logic::Eor, ins.v, src, T1));
+                    e.put(a64::logic(wide, Logic::Ands, a64::ZR, ins.v, ins.v));
+                } else {
+                    e.put(a64::logic(wide, Logic::Ands, ins.v, src, T1));
+                }
+                e.flags = Some(HostFlags::ZeroSign);
             }
             0x4f5 => {
                 // BZHI (R247): the operand without its bits from the index up,
@@ -3598,7 +3610,10 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
                 e.put(a64::arith_imm(true, true, true, a64::ZR, T1, bits, false));
                 e.put(a64::csel(wide, reg, T2, src, Cond::Lo));
                 e.record(REC_BZHI, bits, reg, Some(T1));
-                e.flags = None;
+                // The result tested, for a jump after it on zero or sign (as a
+                // shift's is: R075).
+                e.put(a64::logic(wide, Logic::Ands, a64::ZR, reg, reg));
+                e.flags = Some(HostFlags::ZeroSign);
             }
             0x4f6 => {
                 // MULX (R247): RDX times the operand, the low half to vvvv's
