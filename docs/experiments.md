@@ -273,3 +273,4 @@ number passes the file's last, a new file is begun.
 - R244: what `cc1` as a Haswell spends that it does not as an Ivy Bridge (2026-12-10)
 - R245: the mark of the upper halves once in a block (2026-12-10)
 - R246: as a Haswell beside as an Ivy Bridge on Graviton, after the mark (2026-12-10)
+- R247: the translator's BMI: a general register behind VEX (2026-12-10)
