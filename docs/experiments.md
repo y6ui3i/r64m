@@ -271,3 +271,4 @@ number passes the file's last, a new file is begun.
 - R242: the translator's packed instructions at 256 bits (2026-12-10)
 - R243: as a Haswell beside as an Ivy Bridge, on Graviton (2026-12-10)
 - R244: what `cc1` as a Haswell spends that it does not as an Ivy Bridge (2026-12-10)
+- R245: the mark of the upper halves once in a block (2026-12-10)
