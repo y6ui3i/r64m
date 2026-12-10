@@ -421,6 +421,13 @@ pub fn fp_arith(double: bool, op: Fp, rd: u8, rn: u8, rm: u8) -> u32 {
     0x1e20_0800 | ty(double) | r(rm) << 16 | (op as u32) << 12 | r(rn) << 5 | r(rd)
 }
 
+/// FMADD and its three: `ra` and `rn` times `rm`, rounded once. With `minus` the
+/// product is taken off (FMSUB); with `negated` both signs are turned first
+/// (FNMADD, and with `minus` FNMSUB: the product less `ra`).
+pub fn fmadd(double: bool, negated: bool, minus: bool, rd: u8, rn: u8, rm: u8, ra: u8) -> u32 {
+    0x1f00_0000 | ty(double) | (negated as u32) << 21 | r(rm) << 16 | (minus as u32) << 15 | r(ra) << 10 | r(rn) << 5 | r(rd)
+}
+
 pub fn fsqrt(double: bool, rd: u8, rn: u8) -> u32 {
     0x1e21_c000 | ty(double) | r(rn) << 5 | r(rd)
 }
@@ -804,6 +811,10 @@ mod tests {
             (bic(true, 1, 2, 3), 0x8a230041, "bic x1, x2, x3"),
             (bic(false, 1, 2, 3), 0x0a230041, "bic w1, w2, w3"),
             (bics(true, 1, 2, 3), 0xea230041, "bics x1, x2, x3"),
+            (fmadd(true, false, false, 16, 1, 2, 3), 0x1f420c30, "fmadd d16, d1, d2, d3"),
+            (fmadd(false, false, true, 16, 1, 2, 3), 0x1f028c30, "fmsub s16, s1, s2, s3"),
+            (fmadd(true, true, false, 16, 1, 2, 3), 0x1f620c30, "fnmadd d16, d1, d2, d3"),
+            (fmadd(true, true, true, 16, 1, 2, 3), 0x1f628c30, "fnmsub d16, d1, d2, d3"),
             (mvn(false, 1, 3), 0x2a2303e1, "mvn w1, w3"),
             (arith(true, true, false, 1, ZR, 3, 0), 0xcb0303e1, "neg x1, x3"),
             (mem_reg(Size::X, Mem::Load, 1, 20, 17), 0xf8716a81, "ldr x1, [x20, x17]"),
@@ -1067,7 +1078,7 @@ mod tests {
         for (ours, theirs, name) in cases {
             assert_eq!(ours, theirs, "{name}: {ours:08x}, the assembler {theirs:08x}");
         }
-        assert_eq!(cases.len(), 304);
+        assert_eq!(cases.len(), 308);
     }
 
     #[test]

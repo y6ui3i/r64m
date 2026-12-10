@@ -426,6 +426,13 @@ fn is_vex(op: u16) -> bool {
     matches!(op, 0x16f | 0x17f | 0x1db | 0x1df | 0x1eb | 0x1ef | 0x12b | 0x1e7 | 0x112 | 0x114 | 0x115 | 0x116 | 0x1d7) || is_three(op) || is_packed(op) || is_vex_float(op)
 }
 
+/// The FMAs of one number (R248): 9, Bh, Dh and Fh in the low half of the opcode
+/// (add, subtract, and the two with the product's sign turned), 9, Ah and Bh in
+/// the high half (which operand is which). A Haswell's, and behind VEX alone.
+fn is_fma(op: u16) -> bool {
+    matches!(op, 0x290..=0x2bf) && op & 9 == 9
+}
+
 /// BMI1 and BMI2 as the translator has them (R247), by the opcode behind VEX and
 /// its pp: ANDN; BLSR, BLSMSK and BLSI; BZHI (PEXT and PDEP, with F3h and F2h,
 /// are the interpreter's); MULX; BEXTR, SHLX, SARX and SHRX; RORX.
@@ -582,7 +589,7 @@ fn sse_with(op: u16, pre: u8) -> bool {
 /// the arithmetic and the conversions, which test their result with them (ADR 0015,
 /// point 2), and the smaller and the larger, which are a comparison?
 fn sse_spends_flags(op: u16) -> bool {
-    matches!(op, 0x12c | 0x151 | 0x158..=0x15a | 0x15c..=0x15f)
+    matches!(op, 0x12c | 0x151 | 0x158..=0x15a | 0x15c..=0x15f) || is_fma(op)
 }
 
 /// Reads the instruction at `rip` from its bytes, if it is one of those translated.
@@ -681,14 +688,15 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             let len = at;
             return Some(Ins { op, len, size: 32, rex: false, reg: 0, rm: Rm::Reg(0), imm: 0, seg: 0, pre: 0, vex: false, v: 0, long: false });
         }
-        if !(general || is_vex(op) || is_broadcast(op) && crate::cpu::haswell()) {
+        if !(general || is_vex(op) || (is_broadcast(op) || is_fma(op)) && crate::cpu::haswell()) {
             return None;
         }
         // W: 64 bits for the four with a general register or an integer in
         // memory (CVTSI2SS and SD, CVTTSS2SI and SD, MOVD into and out of a
         // register); before any other it is the interpreter's.
         if !general && b == 0xc4 && last & 0x80 != 0 {
-            if !(matches!(op, 0x12a | 0x12c | 0x16e) || op == 0x17e && last & 3 == 1) {
+            // (And an FMA's, where it says doubles: R248.)
+            if !(matches!(op, 0x12a | 0x12c | 0x16e) || op == 0x17e && last & 3 == 1 || is_fma(op)) {
                 return None;
             }
             rex |= 8;
@@ -2469,6 +2477,38 @@ impl Emit<'_> {
                 self.put(a64::fcmp(double, V0, V0));
                 self.bail_if_unordered(at, n);
                 self.merge_low(double, reg, v, V0);
+            }
+            // The FMAs of one number (R248): the host's, which round once as
+            // x86's do, where what they make is a number. The opcode's high half
+            // says which two are multiplied and which is added: the register
+            // written, vvvv's, the operand (132: the first by the third; 213: the
+            // second by the first; 231: the second by the third).
+            op if is_fma(op) => {
+                let double = wide;
+                let c = self.fsrc(ins.rm, if double { FpSize::D } else { FpSize::S });
+                let (x, y, z) = match op >> 4 & 0xf {
+                    9 => (reg, c, v),
+                    0xa => (v, reg, c),
+                    _ => (v, c, reg),
+                };
+                // x86's four by the host's: the product and the addend; the product
+                // less it (the host's "negated" one, of both signs turned); the
+                // addend less the product; and both turned.
+                let (negated, minus) = match op & 0xf {
+                    9 => (false, false),
+                    0xb => (true, true),
+                    0xd => (false, true),
+                    _ => (true, false),
+                };
+                // An addend that is not a number is the interpreter's before the
+                // host is asked: of nothing times infinity and such an addend the
+                // host says an invalid operation, and x86 does not (R234).
+                self.put(a64::fcmp(double, z, z));
+                self.bail_if_unordered(at, n);
+                self.put(a64::fmadd(double, negated, minus, V0, x, y, z));
+                self.put(a64::fcmp(double, V0, V0));
+                self.bail_if_unordered(at, n);
+                self.merge_low(double, reg, reg, V0);
             }
             // The smaller and the larger: a comparison and a choice, which is x86's
             // rule for numbers (R019).
