@@ -412,6 +412,8 @@ struct Ins {
     /// a constant, the register written). Of a legacy one, `reg`: what is written
     /// is the first source.
     v: u8,
+    /// Behind VEX with its length set: of 256 bits (R241), the whole-register moves.
+    long: bool,
 }
 
 /// Is this opcode one that is translated behind VEX (R123)? Those of whole numbers
@@ -565,18 +567,41 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
     // and so does `--cpu=v1`; of 256 bits, or with W, it is the interpreter's. Its
     // three bits that REX has are written upside down, and so is vvvv.
     let mut vex = None;
+    let mut long = false;
     let mut op = if matches!(b, 0xc4 | 0xc5) {
         if prefixed || crate::cpu::v1() {
             return None;
         }
         let first = next(1)? as u8;
         let (map, last) = if b == 0xc5 { (1, first) } else { (first & 0x1f, next(1)? as u8) };
-        if !(1..=3).contains(&map) || last & 4 != 0 {
+        if !(1..=3).contains(&map) {
             return None;
         }
         rex = 0x40 | (!first >> 7 & 1) << 2 | if b == 0xc4 { (!first >> 6 & 1) << 1 | (!first >> 5 & 1) } else { 0 };
         vex = Some((!last >> 3 & 15, last & 3));
         let op = (map as u16) << 8 | next(1)? as u16;
+        // Of 256 bits (R241), to a Haswell: the moves of a whole register, which
+        // have no register in vvvv. Any other is the interpreter's.
+        if last & 4 != 0 {
+            let moves = match op {
+                0x110 | 0x111 | 0x128 | 0x129 => last & 3 < 2,
+                0x16f | 0x17f => matches!(last & 3, 1 | 2),
+                _ => false,
+            };
+            if !(moves && crate::cpu::haswell() && last >> 3 & 15 == 15) {
+                return None;
+            }
+            long = true;
+        }
+        // VZEROUPPER (R241), to a Haswell: nothing follows the opcode, and it is
+        // not one of the vector instructions here (it loads no XMM register).
+        if op == 0x177 {
+            if last & 7 != 0 || last >> 3 & 15 != 15 || !crate::cpu::haswell() {
+                return None;
+            }
+            let len = at;
+            return Some(Ins { op, len, size: 32, rex: false, reg: 0, rm: Rm::Reg(0), imm: 0, seg: 0, pre: 0, vex: false, v: 0, long: false });
+        }
         if !is_vex(op) {
             return None;
         }
@@ -634,7 +659,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
     };
     // TZCNT and LZCNT: F3h says which instruction it is, to a Haswell.
     let counts = f3 && matches!(op, 0x1bc | 0x1bd) && crate::cpu::haswell();
-    let mut ins = Ins { op, len: 0, size, rex: rex != 0, reg: 0, rm: Rm::Reg(0), imm: 0, seg, pre: if sse || counts { pre } else { 0 }, vex: vex.is_some(), v: 0 };
+    let mut ins = Ins { op, len: 0, size, rex: rex != 0, reg: 0, rm: Rm::Reg(0), imm: 0, seg, pre: if sse || counts { pre } else { 0 }, vex: vex.is_some(), v: 0, long };
 
     // What follows the opcode: a ModRM byte, and a constant of how many bytes (for
     // the opcodes whose constant is as wide as the operand, 4 at most).
@@ -1993,6 +2018,112 @@ impl Emit<'_> {
         self.put(a64::cbz(true, true, T5, 0));
     }
 
+    /// Where the upper half of YMM register `i` is in the CPU's record, into `to`.
+    fn upper_at(&mut self, to: u8, i: u8) {
+        let off = offset_of!(Cpu, ymm) as u32 + 16 * i as u32;
+        if off >> 12 != 0 {
+            self.put(a64::arith_imm(true, false, false, to, CPU, off >> 12, true));
+            self.put(a64::arith_imm(true, false, false, to, to, off & 0xfff, false));
+        } else {
+            self.put(a64::arith_imm(true, false, false, to, CPU, off, false));
+        }
+    }
+
+    /// The mark that the upper halves are in use (`Cpu::in_use`, bit 2), set or
+    /// cleared, as the interpreter has it.
+    fn mark_upper(&mut self, set: bool) {
+        let used = offset_of!(Cpu, in_use) as u32;
+        self.put(a64::mem_imm(Size::B, Op::Load, T0, CPU, used));
+        self.put(a64::movz(false, T2, if set { 4 } else { 0xfb }, 0));
+        self.put(a64::logic(false, if set { Logic::Orr } else { Logic::And }, T0, T0, T2));
+        self.put(a64::mem_imm(Size::B, Op::Store, T0, CPU, used));
+    }
+
+    /// VZEROUPPER (R241): every upper half nothing, and their mark cleared.
+    fn vzeroupper(&mut self) {
+        self.upper_at(T0, 0);
+        self.put(a64::movi_16b(V0, 0));
+        for i in 0..8 {
+            self.put(a64::stp_q(V0, V0, T0, 32 * i));
+        }
+        self.mark_upper(false);
+    }
+
+    /// A move of a whole YMM register (R241): its lower half is the XMM register,
+    /// its upper half the CPU's record's, by way of V1.
+    fn ymm_move(&mut self, ins: &Ins) {
+        let reg = ins.reg;
+        // Into the register (the odd opcodes are the stores)?
+        let load = ins.op & 1 == 0 || ins.op == 0x16f;
+        // VMOVAPS, VMOVAPD and VMOVDQA ask for a multiple of 32.
+        let multiple = matches!(ins.op, 0x128 | 0x129) || ins.pre == 1 && matches!(ins.op, 0x16f | 0x17f);
+        match ins.rm {
+            Rm::Reg(other) => {
+                let (to, from) = if load { (reg, other) } else { (other, reg) };
+                if to != from {
+                    self.put(a64::vlogic(VLogic::Orr, to, from, from));
+                    self.upper_at(T2, from);
+                    self.put(a64::fp_mem_imm(FpSize::Q, true, V1, T2, 0, true));
+                    self.upper_at(T2, to);
+                    self.put(a64::fp_mem_imm(FpSize::Q, false, V1, T2, 0, true));
+                }
+            }
+            Rm::Mem { base, index, disp } => {
+                let a = self.address(base, index, disp);
+                if multiple && self.strict {
+                    let (at, n) = self.now;
+                    self.put(a64::ubfx(T5, a, 0, 5));
+                    self.bails.push((self.w.len(), at, n));
+                    self.put(a64::cbz(true, true, T5, 0));
+                }
+                // A store that lies across two of the guest's pages is the
+                // interpreter's: where the second cannot be written, nothing is
+                // written to the first (the host writes its half of it).
+                if !load {
+                    let (at, n) = self.now;
+                    self.put(a64::arith_imm(true, false, false, T0, a, 31, false));
+                    self.put(a64::logic(true, Logic::Eor, T0, T0, a));
+                    self.put(a64::lsr(true, T0, T0, 12));
+                    self.bails.push((self.w.len(), at, n));
+                    self.put(a64::cbz(true, true, T0, 0));
+                }
+                self.upper_at(T2, reg);
+                let one = !self.ordered && !self.strict;
+                match (load, one) {
+                    // Both halves by one instruction, into the host's own first: a
+                    // load that faults has changed nothing.
+                    (true, true) => {
+                        self.put(a64::arith(true, false, false, T0, BASE, a, 0));
+                        self.put(a64::ldp_q(V0, V1, T0, 0));
+                        self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+                        self.put(a64::fp_mem_imm(FpSize::Q, false, V1, T2, 0, true));
+                    }
+                    (false, true) => {
+                        self.put(a64::fp_mem_imm(FpSize::Q, true, V1, T2, 0, true));
+                        self.put(a64::arith(true, false, false, T0, BASE, a, 0));
+                        self.put(a64::stp_q(reg, V1, T0, 0));
+                    }
+                    // Two accesses, the lower first (a fault is at the address the
+                    // instruction's own would be at); a load into the host's own.
+                    (true, false) => {
+                        self.fmem(FpSize::Q, true, V0, a);
+                        self.put(a64::arith_imm(true, false, false, T0, a, 16, false));
+                        self.fmem(FpSize::Q, true, V1, T0);
+                        self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+                        self.put(a64::fp_mem_imm(FpSize::Q, false, V1, T2, 0, true));
+                    }
+                    (false, false) => {
+                        self.put(a64::fp_mem_imm(FpSize::Q, true, V1, T2, 0, true));
+                        self.fmem(FpSize::Q, false, reg, a);
+                        self.put(a64::arith_imm(true, false, false, T0, a, 16, false));
+                        self.fmem(FpSize::Q, false, V1, T0);
+                    }
+                }
+            }
+        }
+        self.mark_upper(true);
+    }
+
     /// One SSE instruction (ADR 0015). `at` is where it is and `n` how many of the
     /// block's instructions came before it. The guest's XMM registers are the host's
     /// v0 to v15; none is changed before the instruction's load, and none at all on
@@ -2004,6 +2135,10 @@ impl Emit<'_> {
         self.vex = ins.vex;
         // The register an instruction behind VEX writes, whose upper half it makes
         // zero; none for a store to memory.
+        if ins.long {
+            self.vex = false;
+            return self.ymm_move(ins);
+        }
         let mut written = Some(reg);
         // The element of a scalar instruction: F2h is a double, F3h a single.
         let double = pre == 3;
@@ -3595,6 +3730,8 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
                     e.flags = None;
                 }
             }
+            // VZEROUPPER (R241).
+            0x177 => e.vzeroupper(),
             op if is_sse(op) || ins.vex || op >= 0x200 => {
                 sse = true;
                 e.sse(&ins, at, starts.len() - 1);
