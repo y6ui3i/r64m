@@ -2785,6 +2785,159 @@ mod tests {
         }
     }
 
+    /// VEX of three bytes before an instruction of general registers (R247): `reg`
+    /// in ModRM's field, `v` in vvvv, the operand a register or `[rsi + disp8]`.
+    fn vexg(map: u8, pp: u8, wide: bool, op: u8, reg: u8, v: u8, rm: Result<u8, u8>) -> Vec<u8> {
+        let (b, modrm) = match rm {
+            Ok(r) => (r >> 3, 0xc0 | (reg & 7) << 3 | r & 7),
+            Err(_) => (0, 0x46 | (reg & 7) << 3),
+        };
+        let mut code = vec![0xc4, (!reg >> 3 & 1) << 7 | 0x40 | (!b & 1) << 5 | map, (wide as u8) << 7 | (!v & 15) << 3 | pp, op, modrm];
+        code.extend(rm.err());
+        code
+    }
+
+    #[test]
+    fn bmi_as_a_haswell() {
+        // R247. ANDN, BLSR, BLSMSK, BLSI, BZHI, MULX, BEXTR, SHLX, SARX, SHRX and
+        // RORX, at 32 and 64 bits: of three registers, with two or all of them one,
+        // of the upper eight, and with the operand in memory; each under every
+        // condition, from flags all set and all clear, held to the interpreter.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        // CF, PF, AF, ZF, SF and OF.
+        const SIX: u64 = 0x8d5;
+        // (the map, pp, the opcode, ModRM's field if it is not a register)
+        let kinds: [(u8, u8, u8, Option<u8>); 10] = [
+            (2, 0, 0xf2, None),
+            (2, 0, 0xf3, Some(1)),
+            (2, 0, 0xf3, Some(2)),
+            (2, 0, 0xf3, Some(3)),
+            (2, 0, 0xf5, None),
+            (2, 3, 0xf6, None),
+            (2, 0, 0xf7, None),
+            (2, 1, 0xf7, None),
+            (2, 2, 0xf7, None),
+            (2, 3, 0xf7, None),
+        ];
+        let mut list: Vec<Vec<u8>> = Vec::new();
+        for wide in [false, true] {
+            for (map, pp, op, field) in kinds {
+                // (ModRM's register, vvvv's, the operand's)
+                for (reg, v, rm) in [(0, 3, Ok(1)), (3, 3, Ok(3)), (0, 0, Ok(1)), (0, 3, Ok(0)), (1, 3, Ok(1)), (9, 10, Ok(11)), (0, 3, Err(8)), (3, 3, Err(8))] {
+                    list.push(vexg(map, pp, wide, op, field.unwrap_or(reg), v, rm));
+                }
+            }
+            for by in [0u8, 1, 31, 32, 63, 0x85] {
+                for (reg, rm) in [(0, Ok(1)), (1, Ok(1)), (9, Ok(11)), (0, Err(8))] {
+                    let mut code = vexg(3, 3, wide, 0xf0, reg, 0, rm);
+                    code.push(by);
+                    list.push(code);
+                }
+            }
+        }
+        let list: Vec<&[u8]> = list.iter().map(|c| &c[..]).collect();
+        let operands = [0u64, 1, 0x8000_0000, 0xffff_ffff, 1 << 63, u64::MAX, 0x1234_5678_9abc_def0, 0x8000_0000_8000_0001];
+        // What BZHI's index, BEXTR's start and length, and the shifts' counts are
+        // read from: on each side of 32 and of 64, and with something above the
+        // byte that is read.
+        let controls = [0u64, 1, 31, 32, 33, 63, 64, 65, 0xff, 0x0105, 0x0800, 0x0804, 0x2000, 0x4004, 0x2020, 0x4040, 0xff3f, 0x1_0000_1f01];
+        for (i, &control) in controls.iter().enumerate() {
+            let operand = operands[i % operands.len()];
+            let other = operands[(i + 3) % operands.len()];
+            let mut data = [0u8; 16];
+            data[8..].copy_from_slice(&operand.to_le_bytes());
+            under_every_condition(&list, &data, &|c| {
+                c.rflags = if i % 2 == 0 { c.rflags | SIX } else { c.rflags & !SIX };
+                (c.reg[RAX], c.reg[1], c.reg[2], c.reg[RBX]) = (other, operand, other.rotate_left(7) | 3, control);
+                (c.reg[9], c.reg[10], c.reg[11]) = (0x1122_3344_5566_7788, control, operand);
+                c.reg[RSI] = DATA;
+            });
+        }
+        for &operand in &operands {
+            for &other in &operands {
+                let mut data = [0u8; 16];
+                data[8..].copy_from_slice(&operand.to_le_bytes());
+                under_every_condition(&list, &data, &|c| {
+                    (c.reg[RAX], c.reg[1], c.reg[2], c.reg[RBX]) = (other, operand, other, other);
+                    (c.reg[9], c.reg[10], c.reg[11]) = (other, other, operand);
+                    c.reg[RSI] = DATA;
+                });
+            }
+        }
+        // What they give: andn rax, rbx, rcx; bzhi edx, ecx, ebx; shlx r9, rcx, rbx;
+        // mulx r8, r10, rcx (RDX times RCX).
+        let mut code = vexg(2, 0, true, 0xf2, 0, 3, Ok(1));
+        code.extend(vexg(2, 1, true, 0xf7, 9, 3, Ok(1)));
+        code.extend(vexg(2, 3, true, 0xf6, 8, 10, Ok(1)));
+        code.extend(vexg(2, 0, false, 0xf5, 2, 3, Ok(1)));
+        code.extend([0x0f, 0x05]);
+        let (c, _) = checked(&code, &[], &|c| (c.reg[1], c.reg[2], c.reg[RBX]) = (0xffff_0000_ffff_00ff, 1 << 62, 0x0c));
+        assert_eq!((c.reg[RAX], c.reg[9]), (0xffff_0000_ffff_00f3, 0xf_0000_ffff_00ff_000));
+        assert_eq!((c.reg[10], c.reg[8], c.reg[2]), (0xc000_0000_0000_0000, 0x3fff_c000_3fff_c03f, 0xff));
+    }
+
+    #[test]
+    fn bmi_that_is_not_translated() {
+        // R247. With RSP as a register, PEXT and PDEP, with L set, and all of them
+        // to an Ivy Bridge: read by the interpreter, no block begun at them.
+        use crate::jit::translate::translate;
+        let begun = |code: &[u8]| translate(&guest(code, &[]), CODE, false).is_some();
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let andn = vexg(2, 0, true, 0xf2, 0, 3, Ok(1));
+        assert!(begun(&andn));
+        for code in [
+            vexg(2, 0, true, 0xf2, 4, 3, Ok(1)),
+            vexg(2, 0, true, 0xf2, 0, 4, Ok(1)),
+            vexg(2, 0, true, 0xf2, 0, 3, Ok(4)),
+            vexg(2, 0, true, 0xf3, 1, 4, Ok(1)),
+            vexg(2, 0, true, 0xf3, 0, 3, Ok(1)),
+            vexg(2, 0, true, 0xf3, 4, 3, Ok(1)),
+            vexg(2, 2, true, 0xf5, 0, 3, Ok(1)),
+            vexg(2, 3, true, 0xf5, 0, 3, Ok(1)),
+            vexg(2, 1, true, 0xf2, 0, 3, Ok(1)),
+            vexg(2, 0, true, 0xf6, 0, 3, Ok(1)),
+            [vexg(3, 3, true, 0xf0, 0, 3, Ok(1)), vec![5]].concat(),
+        ] {
+            assert!(!begun(&code), "{code:02x?}");
+        }
+        let mut long = andn.clone();
+        long[2] |= 4;
+        assert!(!begun(&long));
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+        assert!(!begun(&andn));
+    }
+
+    #[test]
+    fn bmi_whose_operand_faults_has_done_nothing() {
+        // R247. Each that reads memory, at memory neither the guest nor the host
+        // has: the fault is the guest's at the instruction, the registers and the
+        // flags as they were.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        const SIX: u64 = 0x8d5;
+        let at = DATA + 16384;
+        let mut cases: Vec<Vec<u8>> = Vec::new();
+        for (pp, op, reg) in [(0, 0xf2, 0), (0, 0xf3, 1), (0, 0xf3, 3), (0, 0xf5, 0), (3, 0xf6, 0), (0, 0xf7, 0), (1, 0xf7, 0)] {
+            cases.push(vexg(2, pp, true, op, reg, 3, Err(0)));
+        }
+        cases.push([vexg(3, 3, false, 0xf0, 0, 0, Err(0)), vec![9]].concat());
+        for mut code in cases {
+            code.extend([0x0f, 0x05]);
+            for exact in [true, false] {
+                let mut m = guest(&code, &[0xaa; 4096]);
+                let mut jit = Jit::new(exact, 1).unwrap();
+                let mut c = Cpu::new(CODE, DATA + 4096);
+                (c.reg[RAX], c.reg[2], c.reg[RBX], c.reg[RSI]) = (1, 2, 3, at);
+                let flags = c.rflags | SIX;
+                c.rflags = flags;
+                let Event::Stop(stop) = jit.run(&mut c, &mut m) else { panic!("it went on") };
+                assert_eq!(stop, Stop::Fault(crate::mem::Fault::at(at, Access::Read)), "{code:02x?}");
+                crate::cpu::settle(&mut c);
+                assert_eq!((c.rip, c.reg[RAX], c.reg[2], c.reg[RBX], c.rflags), (CODE, 1, 2, 3, flags), "{code:02x?}");
+                assert_eq!(jit.stats.faults, 1, "{code:02x?}: the block ran into it");
+            }
+        }
+    }
+
     #[test]
     fn moves_of_256_bits_as_a_haswell() {
         // R241. vmovdqu ymm0, [rsi]; vmovdqa ymm1, ymm0; vmovdqu [rsi+32], ymm1;

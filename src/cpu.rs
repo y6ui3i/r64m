@@ -551,6 +551,16 @@ pub const REC_BSR: u64 = 0x21;
 /// TZCNT and LZCNT (R240): the operand that was counted.
 pub const REC_TZCNT: u64 = 0x22;
 pub const REC_LZCNT: u64 = 0x23;
+/// BMI (R247). ANDN: the result, whose SF and ZF they are, the rest clear.
+pub const REC_SIGN_ZERO: u64 = 0x24;
+/// BZHI: the result and the index; CF where the index is the size or more.
+pub const REC_BZHI: u64 = 0x25;
+/// BEXTR: the result, whose ZF it is, the rest clear.
+pub const REC_ZERO: u64 = 0x26;
+/// BLSR, BLSMSK, BLSI: the operand.
+pub const REC_BLSR: u64 = 0x27;
+pub const REC_BLSMSK: u64 = 0x28;
+pub const REC_BLSI: u64 = 0x29;
 /// The flags as RFLAGS holds them: for a record that only says what was done to them
 /// since (`REC_CARRY_GIVEN`) when there was no record before.
 pub const REC_KEEP: u64 = 0x30;
@@ -674,6 +684,21 @@ pub fn settle(c: &mut Cpu) {
             let v = a & mask(w);
             let none = if k == REC_TZCNT { v & 1 != 0 } else { v >> (w - 1) != 0 };
             if v == 0 { CF } else if none { ZF } else { 0 }
+        }
+        REC_SIGN_ZERO => szp(a, w) & (SF | ZF),
+        REC_BZHI => szp(a, w) & (SF | ZF) | if b & 0xff >= w as u64 { CF } else { 0 },
+        REC_ZERO => szp(a, w) & ZF,
+        k @ (REC_BLSR | REC_BLSMSK | REC_BLSI) => {
+            // As the interpreter's `bls`: CF of a zero (BLSI: of what is not),
+            // ZF and SF the result's.
+            let e = a & mask(w);
+            let r = match k {
+                REC_BLSR => e & e.wrapping_sub(1),
+                REC_BLSMSK => e ^ e.wrapping_sub(1),
+                _ => e & e.wrapping_neg(),
+            } & mask(w);
+            let carry = if k == REC_BLSI { e != 0 } else { e == 0 };
+            szp(r, w) & (SF | ZF) | if carry { CF } else { 0 }
         }
         shift => {
             let mut f = c.rflags;

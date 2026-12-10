@@ -21,7 +21,7 @@
 
 use super::a64::{self, Aes, Cond, Fp, FpSize, Lane, Logic, Mem as Op, Shift, Size, V3, VLogic, VShift};
 use super::{BASE, CPU, HOST, KEPT_D8, LEFT_AT_END, LEFT_FOR_THE_INTERPRETER, RAN, REASON, TABLE, TABLE_BITS, XMM_LOADED};
-use crate::cpu::{Cpu, REC_ADC, REC_ADD, REC_ADD_BY_RESULT, REC_BSF, REC_BSR, REC_CARRY_GIVEN, REC_FLOAT, REC_IMUL, REC_KEEP, REC_LOGIC, REC_MUL, REC_SBB, REC_SHIFT, REC_SUB, REC_SUB_BY_RESULT, REC_LZCNT, REC_TZCNT};
+use crate::cpu::{Cpu, REC_ADC, REC_ADD, REC_ADD_BY_RESULT, REC_BLSI, REC_BLSMSK, REC_BLSR, REC_BSF, REC_BSR, REC_BZHI, REC_CARRY_GIVEN, REC_FLOAT, REC_IMUL, REC_KEEP, REC_LOGIC, REC_MUL, REC_SBB, REC_SHIFT, REC_SIGN_ZERO, REC_SUB, REC_SUB_BY_RESULT, REC_LZCNT, REC_TZCNT, REC_ZERO};
 use crate::mem::{Mem, PAGE};
 use std::mem::offset_of;
 
@@ -39,6 +39,7 @@ const T3: u8 = 26;
 const T4: u8 = 29;
 const T5: u8 = 30;
 const RCX: u8 = 1;
+const RDX: u8 = 2;
 const REC_KIND: u8 = 21;
 const REC_A: u8 = 22;
 const REC_B: u8 = 23;
@@ -425,6 +426,18 @@ fn is_vex(op: u16) -> bool {
     matches!(op, 0x16f | 0x17f | 0x1db | 0x1df | 0x1eb | 0x1ef | 0x12b | 0x1e7 | 0x112 | 0x114 | 0x115 | 0x116 | 0x1d7) || is_three(op) || is_packed(op) || is_vex_float(op)
 }
 
+/// BMI1 and BMI2 as the translator has them (R247), by the opcode behind VEX and
+/// its pp: ANDN; BLSR, BLSMSK and BLSI; BZHI (PEXT and PDEP, with F3h and F2h,
+/// are the interpreter's); MULX; BEXTR, SHLX, SARX and SHRX; RORX.
+fn is_bmi(op: u16, pp: u8) -> bool {
+    match op {
+        0x2f2 | 0x2f3 | 0x2f5 => pp == 0,
+        0x2f6 | 0x3f0 => pp == 3,
+        0x2f7 => true,
+        _ => false,
+    }
+}
+
 /// The four that make every element of a register one element (R242): VPBROADCASTD
 /// and Q, B and W. A Haswell's, and behind VEX alone.
 fn is_broadcast(op: u16) -> bool {
@@ -620,6 +633,9 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
     // three bits that REX has are written upside down, and so is vvvv.
     let mut vex = None;
     let mut long = false;
+    // BMI (R247): behind VEX but of general registers, and not a vector
+    // instruction to anything after this.
+    let mut general = false;
     let mut op = if matches!(b, 0xc4 | 0xc5) {
         if prefixed || crate::cpu::v1() {
             return None;
@@ -632,6 +648,16 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
         rex = 0x40 | (!first >> 7 & 1) << 2 | if b == 0xc4 { (!first >> 6 & 1) << 1 | (!first >> 5 & 1) } else { 0 };
         vex = Some((!last >> 3 & 15, last & 3));
         let op = (map as u16) << 8 | next(1)? as u16;
+        // BMI (R247), to a Haswell: L clear, and W says 64 bits.
+        if is_bmi(op, last & 3) {
+            if last & 4 != 0 || !crate::cpu::haswell() {
+                return None;
+            }
+            general = true;
+            if last & 0x80 != 0 {
+                rex |= 8;
+            }
+        }
         // Of 256 bits, to a Haswell: the moves of a whole register (R241), and
         // (R242) those that are element by element, VPMOVMSKB and the four that
         // make every element one. Any other is the interpreter's.
@@ -655,19 +681,21 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             let len = at;
             return Some(Ins { op, len, size: 32, rex: false, reg: 0, rm: Rm::Reg(0), imm: 0, seg: 0, pre: 0, vex: false, v: 0, long: false });
         }
-        if !(is_vex(op) || is_broadcast(op) && crate::cpu::haswell()) {
+        if !(general || is_vex(op) || is_broadcast(op) && crate::cpu::haswell()) {
             return None;
         }
         // W: 64 bits for the four with a general register or an integer in
         // memory (CVTSI2SS and SD, CVTTSS2SI and SD, MOVD into and out of a
         // register); before any other it is the interpreter's.
-        if b == 0xc4 && last & 0x80 != 0 {
+        if !general && b == 0xc4 && last & 0x80 != 0 {
             if !(matches!(op, 0x12a | 0x12c | 0x16e) || op == 0x17e && last & 3 == 1) {
                 return None;
             }
             rex |= 8;
         }
-        op
+        // BMI's opcodes are given numbers of their own, 400h and 500h, clear of
+        // the vector instructions of the same maps.
+        if general { op + 0x200 } else { op }
     } else {
         if b & 0xf0 == 0x40 {
             rex = b;
@@ -694,7 +722,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
     }
     // An SSE opcode's prefix says which instruction it is, not how wide: `size` is
     // that of its general register or integer in memory, if it has one.
-    let sse = vex.is_some() || is_sse(op) || op >= 0x200;
+    let sse = !general && (vex.is_some() || is_sse(op) || op >= 0x200);
     let pre = match (p66, f3, f2) {
         _ if vex.is_some() => vex.map_or(0, |(_, pp)| pp),
         (false, false, false) => 0,
@@ -712,7 +740,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
     };
     // TZCNT and LZCNT: F3h says which instruction it is, to a Haswell.
     let counts = f3 && matches!(op, 0x1bc | 0x1bd) && crate::cpu::haswell();
-    let mut ins = Ins { op, len: 0, size, rex: rex != 0, reg: 0, rm: Rm::Reg(0), imm: 0, seg, pre: if sse || counts { pre } else { 0 }, vex: vex.is_some(), v: 0, long };
+    let mut ins = Ins { op, len: 0, size, rex: rex != 0, reg: 0, rm: Rm::Reg(0), imm: 0, seg, pre: if sse || counts || general { pre } else { 0 }, vex: vex.is_some() && !general, v: 0, long };
 
     // What follows the opcode: a ModRM byte, and a constant of how many bytes (for
     // the opcodes whose constant is as wide as the operand, 4 at most).
@@ -725,6 +753,9 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
         // The shuffles and the shifts by a constant have a byte after the operand.
         0x170..=0x173 | 0x1c6 | 0x30f | 0x322 | 0x344 => (true, 1),
         _ if sse => (true, 0),
+        // BMI (R247); RORX has its count in a byte.
+        0x4f2 | 0x4f3 | 0x4f5 | 0x4f6 | 0x4f7 => (true, 0),
+        0x5f0 => (true, 1),
         // SHLD and SHRD by a constant (R123, R125).
         0x1a4 | 0x1ac => (true, 1),
         0x01 | 0x03 | 0x09 | 0x0b | 0x21 | 0x23 | 0x29 | 0x2b | 0x31 | 0x33 | 0x39 | 0x3b => (true, 0),
@@ -849,6 +880,18 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
         }
         return (sse_with(op, pre) && shift_ok).then_some(ins);
     }
+    if general {
+        // Not with RSP as a register (its register holds the host's address:
+        // R214). vvvv (kept upside down: 0 is 1111b) names nothing for RORX; the
+        // three of F3h are told apart by ModRM's field, which names no register.
+        let field = ins.reg & 7;
+        let ok = match op {
+            0x4f3 => (1..=3).contains(&field) && ins.v != RSP,
+            0x5f0 => ins.v == 0 && ins.reg != RSP,
+            _ => ins.reg != RSP && ins.v != RSP,
+        };
+        return (ok && !matches!(ins.rm, Rm::Reg(RSP))).then_some(ins);
+    }
     if f2 {
         return None;
     }
@@ -946,6 +989,10 @@ fn flags_of(ins: &Ins) -> Flags {
         0xff if field == 6 => Flags::Kept,
         // UCOMIS and COMIS.
         0x12e | 0x12f => Flags::All,
+        // BMI (R247): ANDN, BLSR and its two, BZHI and BEXTR write all six (those
+        // they do not set they clear); the shifts, MULX and RORX leave them.
+        0x4f2 | 0x4f3 | 0x4f5 => Flags::All,
+        0x4f7 if ins.pre == 0 => Flags::All,
         0x01..=0x3b | 0x81 | 0x83 | 0x85 | 0x1bc | 0x1bd | 0x69 | 0x6b | 0x1af | 0x1b1 => Flags::All,
         // TEST, NEG, MUL and IMUL write them; NOT, DIV and IDIV leave them.
         0xf7 if matches!(field, 0 | 3 | 4 | 5) => Flags::All,
@@ -982,6 +1029,11 @@ fn host_flags_of(ins: &Ins) -> Option<HostFlags> {
         0xf7 if field == 4 && ins.size >= 32 => Some(HostFlags::HighHalf),
         // A shift of 32 or 64 bits by a constant that is not zero (R075).
         0xc1 | 0xd1 if field >= 4 && ins.size >= 32 && (ins.op == 0xd1 || ins.imm as u32 & (ins.size - 1) != 0) => Some(HostFlags::ZeroSign),
+        // BMI (R247). ANDN's flags are a logical operation's but for the parity,
+        // which no jump is answered on; of BLSR and its two and of BZHI, zero and
+        // sign are the result's and the carry is not the host's.
+        0x4f2 => Some(HostFlags::Logic),
+        0x4f3 | 0x4f5 => Some(HostFlags::ZeroSign),
         0xff if field < 2 => Some(HostFlags::IncDec),
         0x12e | 0x12f => Some(HostFlags::Float),
         _ => None,
@@ -3513,6 +3565,104 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
                 e.record(REC_IMUL, bits, a, Some(b));
                 e.put(a64::mul(wide, reg, a, b));
                 e.flags = None;
+            }
+            0x4f2 => {
+                // ANDN (R247): the operand and not vvvv's register, which is the
+                // host's BIC. SF and ZF are the result's; the rest are cleared, as
+                // the host's carry and overflow are by BICS.
+                let src = e.operand(&ins, ins.rm);
+                e.put(a64::bics(wide, reg, src, ins.v));
+                e.record(REC_SIGN_ZERO, bits, reg, None);
+                e.flags = Some(HostFlags::Logic);
+            }
+            0x4f3 => {
+                // BLSR, BLSMSK, BLSI (R247), by ModRM's field, into vvvv's
+                // register: the operand and itself less one; or the two apart; or
+                // the operand and its negative. The flags are a record of the
+                // operand.
+                let src = e.operand(&ins, ins.rm);
+                e.record([REC_BLSR, REC_BLSMSK, REC_BLSI][field as usize - 1], bits, src, None);
+                if field == 3 {
+                    e.put(a64::arith(wide, true, false, T1, a64::ZR, src, 0));
+                } else {
+                    e.put(a64::arith_imm(wide, true, false, T1, src, 1, false));
+                }
+                // The host's zero and sign are the result's, for a jump after it.
+                if field == 2 {
+                    e.put(a64::logic(wide, Logic::Eor, ins.v, src, T1));
+                    e.put(a64::logic(wide, Logic::Ands, a64::ZR, ins.v, ins.v));
+                } else {
+                    e.put(a64::logic(wide, Logic::Ands, ins.v, src, T1));
+                }
+                e.flags = Some(HostFlags::ZeroSign);
+            }
+            0x4f5 => {
+                // BZHI (R247): the operand without its bits from the index up,
+                // the index being the low byte of vvvv's register; whole where
+                // the index is the operand's size or more (the host's shift
+                // would take the index modulo the size). The flags are a record
+                // of the result and the index.
+                let src = e.operand(&ins, ins.rm);
+                e.put(a64::ubfx(T1, ins.v, 0, 8));
+                e.put(a64::movn(true, T2, 0, 0));
+                e.put(a64::shift_reg(wide, Shift::Lsl, T2, T2, T1));
+                e.put(a64::bic(wide, T2, src, T2));
+                e.put(a64::arith_imm(true, true, true, a64::ZR, T1, bits, false));
+                e.put(a64::csel(wide, reg, T2, src, Cond::Lo));
+                e.record(REC_BZHI, bits, reg, Some(T1));
+                // The result tested, for a jump after it on zero or sign (as a
+                // shift's is: R075).
+                e.put(a64::logic(wide, Logic::Ands, a64::ZR, reg, reg));
+                e.flags = Some(HostFlags::ZeroSign);
+            }
+            0x4f6 => {
+                // MULX (R247): RDX times the operand, the low half to vvvv's
+                // register and then the high half to ModRM's, which is what stays
+                // if they are one. No flag is written, and none of the host's.
+                let src = e.operand(&ins, ins.rm);
+                if wide {
+                    e.put(a64::mulh(false, T1, RDX, src));
+                    e.put(a64::mul(true, T2, RDX, src));
+                    e.put(a64::mov(true, ins.v, T2));
+                    e.put(a64::mov(true, reg, T1));
+                } else {
+                    e.put(a64::mull(false, T1, RDX, src));
+                    e.put(a64::mov(false, ins.v, T1));
+                    e.put(a64::lsr(true, reg, T1, 32));
+                }
+            }
+            0x4f7 if ins.pre == 0 => {
+                // BEXTR (R247): from the bit the low byte of vvvv's register
+                // names, as many bits as its second byte says; nothing where the
+                // start is past the operand, all that is left where the length
+                // is. ZF is the result's; the rest are cleared.
+                let src = e.operand(&ins, ins.rm);
+                e.put(a64::ubfx(T1, ins.v, 0, 8));
+                e.put(a64::ubfx(T2, ins.v, 8, 8));
+                e.put(a64::shift_reg(wide, Shift::Lsr, T3, src, T1));
+                e.put(a64::arith_imm(true, true, true, a64::ZR, T1, bits, false));
+                e.put(a64::csel(wide, T3, T3, a64::ZR, Cond::Lo));
+                e.put(a64::movn(true, T4, 0, 0));
+                e.put(a64::shift_reg(wide, Shift::Lsl, T4, T4, T2));
+                e.put(a64::bic(wide, T4, T3, T4));
+                e.put(a64::arith_imm(true, true, true, a64::ZR, T2, bits, false));
+                e.put(a64::csel(wide, reg, T4, T3, Cond::Lo));
+                e.record(REC_ZERO, bits, reg, None);
+                e.flags = None;
+            }
+            0x4f7 => {
+                // SHLX, SARX, SHRX (R247), by 66h, F3h, F2h: by the count in
+                // vvvv's register, cut to the operand's size as the host's shift
+                // by a register cuts it. No flag is written.
+                let src = e.operand(&ins, ins.rm);
+                let op = [Shift::Lsl, Shift::Asr, Shift::Lsr][ins.pre as usize - 1];
+                e.put(a64::shift_reg(wide, op, reg, src, ins.v));
+            }
+            0x5f0 => {
+                // RORX (R247): turned right by the byte's count. No flag is written.
+                let src = e.operand(&ins, ins.rm);
+                let n = ins.imm as u32 & (bits - 1);
+                e.put(if n == 0 { a64::mov(wide, reg, src) } else { a64::ror(wide, reg, src, n) });
             }
             0x1bc | 0x1bd if ins.pre == 2 => {
                 // TZCNT and LZCNT (R240): the zeros below the lowest set bit, or
