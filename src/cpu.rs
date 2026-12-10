@@ -185,7 +185,18 @@ pub static HASWELL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// Is r64m asked to be a Haswell?
 #[inline]
 pub fn haswell() -> bool {
+    #[cfg(test)]
+    if HASWELL_HERE.with(|h| h.get()) {
+        return true;
+    }
     HASWELL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+// A test's thread is a Haswell by itself (R240): the tests run side by side in one
+// process, and the others are Ivy Bridges.
+#[cfg(test)]
+thread_local! {
+    pub static HASWELL_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// What Linux gives a new program as `AT_HWCAP2`: on an Ivy Bridge, that FSGSBASE's
@@ -537,6 +548,9 @@ pub const REC_SBB: u64 = 9;
 /// BSF and BSR: the operand that was scanned.
 pub const REC_BSF: u64 = 0x20;
 pub const REC_BSR: u64 = 0x21;
+/// TZCNT and LZCNT (R240): the operand that was counted.
+pub const REC_TZCNT: u64 = 0x22;
+pub const REC_LZCNT: u64 = 0x23;
 /// The flags as RFLAGS holds them: for a record that only says what was done to them
 /// since (`REC_CARRY_GIVEN`) when there was no record before.
 pub const REC_KEEP: u64 = 0x30;
@@ -653,6 +667,13 @@ pub fn settle(c: &mut Cpu) {
             let v = a & mask(w);
             let n = if kind >> 8 & 0xff == REC_BSF { v.trailing_zeros() } else { 63u32.wrapping_sub(v.leading_zeros()) };
             if v == 0 { ZF | PF } else { szp(n as u64, 8) & PF }
+        }
+        k @ (REC_TZCNT | REC_LZCNT) => {
+            // CF of a zero; ZF where the count is zero (the lowest bit set, or the
+            // highest). The others clear, as the interpreter has them.
+            let v = a & mask(w);
+            let none = if k == REC_TZCNT { v & 1 != 0 } else { v >> (w - 1) != 0 };
+            if v == 0 { CF } else if none { ZF } else { 0 }
         }
         shift => {
             let mut f = c.rflags;

@@ -266,3 +266,4 @@ number passes the file's last, a new file is begun.
 - R237: AVX2, third part: the gathers (2026-12-09)
 - R238: a Haswell is asked: its traces, what it refuses, its CPUID (2026-12-09)
 - R239: CPUID as a Haswell, and what programs then do (2026-12-10)
+- R240: the translator's TZCNT and LZCNT (2026-12-10)

@@ -21,7 +21,7 @@
 
 use super::a64::{self, Aes, Cond, Fp, FpSize, Lane, Logic, Mem as Op, Shift, Size, V3, VLogic, VShift};
 use super::{BASE, CPU, HOST, KEPT_D8, LEFT_AT_END, LEFT_FOR_THE_INTERPRETER, RAN, REASON, TABLE, TABLE_BITS, XMM_LOADED};
-use crate::cpu::{Cpu, REC_ADC, REC_ADD, REC_ADD_BY_RESULT, REC_BSF, REC_BSR, REC_CARRY_GIVEN, REC_FLOAT, REC_IMUL, REC_KEEP, REC_LOGIC, REC_MUL, REC_SBB, REC_SHIFT, REC_SUB, REC_SUB_BY_RESULT};
+use crate::cpu::{Cpu, REC_ADC, REC_ADD, REC_ADD_BY_RESULT, REC_BSF, REC_BSR, REC_CARRY_GIVEN, REC_FLOAT, REC_IMUL, REC_KEEP, REC_LOGIC, REC_MUL, REC_SBB, REC_SHIFT, REC_SUB, REC_SUB_BY_RESULT, REC_LZCNT, REC_TZCNT};
 use crate::mem::{Mem, PAGE};
 use std::mem::offset_of;
 
@@ -632,7 +632,9 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
         (_, _, true) => 16,
         _ => 32,
     };
-    let mut ins = Ins { op, len: 0, size, rex: rex != 0, reg: 0, rm: Rm::Reg(0), imm: 0, seg, pre: if sse { pre } else { 0 }, vex: vex.is_some(), v: 0 };
+    // TZCNT and LZCNT: F3h says which instruction it is, to a Haswell.
+    let counts = f3 && matches!(op, 0x1bc | 0x1bd) && crate::cpu::haswell();
+    let mut ins = Ins { op, len: 0, size, rex: rex != 0, reg: 0, rm: Rm::Reg(0), imm: 0, seg, pre: if sse || counts { pre } else { 0 }, vex: vex.is_some(), v: 0 };
 
     // What follows the opcode: a ModRM byte, and a constant of how many bytes (for
     // the opcodes whose constant is as wide as the operand, 4 at most).
@@ -791,8 +793,8 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
     // F3h is REP RET before a return, part of ENDBR64 before the hint 0F 1Eh, and
     // nothing before BSF and BSR on a CPU without TZCNT and LZCNT.
     // And the count of MOVS and STOS.
-    // (To a Haswell they are TZCNT and LZCNT, the interpreter's: R233.)
-    let f3_ok = matches!(op, 0xc3 | 0x11e | 0xa5 | 0xab) || matches!(op, 0x1bc | 0x1bd) && !crate::cpu::haswell();
+    // (To a Haswell they are TZCNT and LZCNT: R233, and translated since R240.)
+    let f3_ok = matches!(op, 0xc3 | 0x11e | 0xa5 | 0xab | 0x1bc | 0x1bd);
     // What is in the list above by its opcode but is not translated in this form.
     let refused = (small && !small_ok)
         || (small && with_carry)
@@ -3266,6 +3268,20 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
                 };
                 e.record(REC_IMUL, bits, a, Some(b));
                 e.put(a64::mul(wide, reg, a, b));
+                e.flags = None;
+            }
+            0x1bc | 0x1bd if ins.pre == 2 => {
+                // TZCNT and LZCNT (R240): the zeros below the lowest set bit, or
+                // above the highest; of a zero the operand's size, which is what
+                // CLZ gives. The flags are a record of the operand.
+                let src = e.operand(&ins, ins.rm);
+                e.record(if ins.op == 0x1bc { REC_TZCNT } else { REC_LZCNT }, bits, src, None);
+                if ins.op == 0x1bc {
+                    e.put(a64::rbit(wide, T1, src));
+                    e.put(a64::clz(wide, reg, T1));
+                } else {
+                    e.put(a64::clz(wide, reg, src));
+                }
                 e.flags = None;
             }
             0x1bc | 0x1bd => {

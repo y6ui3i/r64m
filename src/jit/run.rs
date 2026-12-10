@@ -2757,6 +2757,35 @@ mod tests {
     }
 
     #[test]
+    fn counts_of_zeros_as_a_haswell() {
+        // TZCNT and LZCNT (R240) of EBX and RBX into EAX and RAX, of a register into
+        // itself, of memory; each under every condition. The thread is a Haswell.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let list: &[&[u8]] = &[
+            &[0xf3, 0x0f, 0xbc, 0xc3],
+            &[0xf3, 0x0f, 0xbd, 0xc3],
+            &[0xf3, 0x48, 0x0f, 0xbc, 0xc3],
+            &[0xf3, 0x48, 0x0f, 0xbd, 0xc3],
+            &[0xf3, 0x0f, 0xbc, 0xdb],
+            &[0xf3, 0x48, 0x0f, 0xbd, 0xdb],
+            &[0xf3, 0x0f, 0xbc, 0x06],
+            &[0xf3, 0x48, 0x0f, 0xbd, 0x06],
+            &[0xf3, 0x48, 0x0f, 0xbc, 0x06],
+            &[0xf3, 0x0f, 0xbd, 0x06],
+        ];
+        for value in [0u64, 1, 2, 0x80, 0x8000_0000, 0x1_0000_0000, 1 << 63, 0xffff_0000_0000_0000, 0x7fff_ffff, 0x4000_0000_0000_0000, u64::MAX] {
+            under_every_condition(list, &value.to_le_bytes(), &|c| {
+                c.reg[RAX] = 0x1122_3344_5566_7788;
+                c.reg[RBX] = value;
+                c.reg[RSI] = DATA;
+            });
+            // What they count: the interpreter's answer is the machine's (R233).
+            let (c, _) = checked(&[0xf3, 0x48, 0x0f, 0xbc, 0xc3, 0xf3, 0x48, 0x0f, 0xbd, 0xd3, 0x0f, 0x05], &[], &|c| c.reg[RBX] = value);
+            assert_eq!((c.reg[RAX], c.reg[2]), (if value == 0 { 64 } else { value.trailing_zeros() as u64 }, value.leading_zeros() as u64));
+        }
+    }
+
+    #[test]
     fn flags_that_are_dead_are_not_recorded_and_live_ones_are() {
         use crate::jit::translate::translate;
         let words = |code: &[u8], exact: bool| {
