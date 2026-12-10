@@ -269,3 +269,4 @@ number passes the file's last, a new file is begun.
 - R240: the translator's TZCNT and LZCNT (2026-12-10)
 - R241: the translator's moves of 256 bits and VZEROUPPER (2026-12-10)
 - R242: the translator's packed instructions at 256 bits (2026-12-10)
+- R243: as a Haswell beside as an Ivy Bridge, on Graviton (2026-12-10)
