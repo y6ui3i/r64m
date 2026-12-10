@@ -1306,6 +1306,11 @@ struct Emit<'a> {
     /// The instruction being translated is behind VEX: its operand in memory may be
     /// at any address (R123).
     vex: bool,
+    /// The block has written the mark that the upper halves are in use, and no
+    /// VZEROUPPER has come since (R245): it need not be written again. (A block is
+    /// one run: what one instruction wrote is written before every later one. What
+    /// else clears the mark is the interpreter's, which no block goes on past.)
+    marked: bool,
     /// Loads and stores of the guest's memory are ordered as x86 orders them: the
     /// process has more than one thread.
     ordered: bool,
@@ -2084,8 +2089,12 @@ impl Emit<'_> {
     }
 
     /// The mark that the upper halves are in use (`Cpu::in_use`, bit 2), set or
-    /// cleared, as the interpreter has it.
+    /// cleared, as the interpreter has it. Set once in a block (R245).
     fn mark_upper(&mut self, set: bool) {
+        if set && self.marked {
+            return;
+        }
+        self.marked = set;
         let used = offset_of!(Cpu, in_use) as u32;
         self.put(a64::mem_imm(Size::B, Op::Load, T0, CPU, used));
         self.put(a64::movz(false, T2, if set { 4 } else { 0xfb }, 0));
@@ -3128,7 +3137,7 @@ fn emptied<T>(v: &mut Vec<T>) -> Vec<T> {
 /// than one thread: every load and store of the guest's memory keeps x86's order
 /// between threads.
 pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut Spare) -> Option<Built> {
-    let mut e = Emit { w: emptied(&mut spare.words), ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), now: (0, 0), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, strict: strict(), plain: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new), idle: Vec::new(), leaves: None };
+    let mut e = Emit { w: emptied(&mut spare.words), marked: false, ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), now: (0, 0), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, strict: strict(), plain: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new), idle: Vec::new(), leaves: None };
     let mut starts = emptied(&mut spare.starts);
     let mut taken: Vec<Taken> = Vec::new();
     let mut sse = false;
