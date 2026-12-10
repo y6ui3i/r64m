@@ -2879,6 +2879,183 @@ mod tests {
         }
     }
 
+    /// An instruction behind VEX of three bytes: `map`, `pp`, whether of 256 bits,
+    /// the opcode, the register written, the first source (vvvv), and the operand: a
+    /// register, or memory at RSI and a byte's distance.
+    fn vex3(map: u8, pp: u8, long: bool, op: u8, reg: u8, v: u8, rm: Result<u8, u8>) -> Vec<u8> {
+        let (b, modrm) = match rm {
+            Ok(r) => (r >> 3, 0xc0 | (reg & 7) << 3 | r & 7),
+            Err(_) => (0, 0x46 | (reg & 7) << 3),
+        };
+        let mut code = vec![0xc4, (!reg >> 3 & 1) << 7 | 0x40 | (!b & 1) << 5 | map, (!v & 15) << 3 | (long as u8) << 2 | pp, op, modrm];
+        code.extend(rm.err());
+        code
+    }
+
+    /// Bytes that make comparisons, saturation and signs come out every way.
+    fn telling(seed: u64) -> u64 {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        (0..8).fold(0, |all, i| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            all | ([0x00, 0x01, 0x7f, 0x80, 0xff, 0x40, 0xc0, 0x02][(x >> 29 & 7) as usize] as u64) << (8 * i)
+        })
+    }
+
+    #[test]
+    fn packed_of_256_bits_as_a_haswell() {
+        // R242. Every instruction that is element by element, of 256 bits: of three
+        // registers, the register written its own first source, its own operand,
+        // both; of the upper eight; and with its operand in memory at any address.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        use crate::jit::translate::translate;
+        let mut ops: Vec<(u8, u8, u8)> = Vec::new();
+        for op in [0x14, 0x15, 0x54, 0x55, 0x56, 0x57] {
+            ops.extend([(1, 0, op), (1, 1, op)]);
+        }
+        for op in [
+            0xdb, 0xdf, 0xeb, 0xef, 0x60, 0x61, 0x62, 0x64, 0x65, 0x66, 0x68, 0x69, 0x6a, 0x6c, 0x6d, 0x74, 0x75, 0x76, 0xd4, 0xda, 0xde, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd,
+            0xfe, 0xd5, 0xd8, 0xd9, 0xdc, 0xdd, 0xe0, 0xe3, 0xe8, 0xe9, 0xea, 0xec, 0xed, 0xee,
+        ] {
+            ops.push((1, 1, op));
+        }
+        for op in [0x29, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40] {
+            ops.push((2, 1, op));
+        }
+        let data: Vec<u8> = (0..12u64).flat_map(|i| telling(100 + i).to_le_bytes()).collect();
+        let set = |c: &mut Cpu| {
+            c.reg[RSI] = DATA;
+            for i in 0..32 {
+                c.xmm[i] = telling(i as u64);
+                c.ymm[i] = telling(40 + i as u64);
+            }
+            // Two registers alike in places, for the comparisons.
+            c.xmm[6] = c.xmm[4] ^ 0xff00;
+            c.ymm[7] = c.ymm[5];
+        };
+        for &(map, pp, op) in &ops {
+            let forms = [
+                vex3(map, pp, true, op, 1, 2, Ok(3)),
+                vex3(map, pp, true, op, 1, 1, Ok(3)),
+                vex3(map, pp, true, op, 3, 2, Ok(3)),
+                vex3(map, pp, true, op, 2, 2, Ok(2)),
+                vex3(map, pp, true, op, 9, 10, Ok(12)),
+                vex3(map, pp, true, op, 1, 2, Err(0)),
+                vex3(map, pp, true, op, 13, 13, Err(33)),
+                // And of 128 bits, which the same table translates.
+                vex3(map, pp, false, op, 1, 2, Ok(3)),
+                vex3(map, pp, false, op, 5, 5, Err(7)),
+            ];
+            for form in forms {
+                let code = [&form[..], &[0x0f, 0x05]].concat();
+                let m = guest(&code, &data);
+                assert_eq!(translate(&m, CODE, false).map(|b| b.starts.len()), Some(1), "{form:02x?} is in the block");
+                let (c, _) = checked(&code, &data, &set);
+                assert_eq!(c.in_use, if form[2] & 4 != 0 { 6 } else { 2 }, "{form:02x?}");
+            }
+        }
+
+        // Said outright. vpcmpeqb ymm1, ymm2, ymm3; vpandn ymm4, ymm1, ymm2;
+        // vpmovmskb eax, ymm1; vpmovmskb r9d, ymm4; vpor ymm12, ymm4, [rsi+1].
+        let code = [
+            &[0xc5, 0xed, 0x74, 0xcb, 0xc5, 0xf5, 0xdf, 0xe2, 0xc5, 0xfd, 0xd7, 0xc1, 0xc5, 0x7d, 0xd7, 0xcc][..],
+            &[0xc5, 0x5d, 0xeb, 0x66, 0x01, 0x0f, 0x05],
+        ]
+        .concat();
+        let m = guest(&code, &data);
+        assert_eq!(translate(&m, CODE, false).map(|b| b.starts.len()), Some(5));
+        let (c, _) = checked(&code, &data, &|c| {
+            c.reg[RSI] = DATA;
+            (c.xmm[4], c.xmm[5], c.ymm[4], c.ymm[5]) = (0x8877_6655_4433_2211, 0x00ff_eedd_ccbb_aa99, 0x0102_0304_0506_0708, 0x8090_a0b0_c0d0_e0f0);
+            (c.xmm[6], c.xmm[7], c.ymm[6], c.ymm[7]) = (0x8877_0055_4433_0011, 0x00ff_eedd_0000_aa99, 0x0102_0304_0506_0708, 0x0090_a0b0_c0d0_e000);
+        });
+        // Where the bytes are equal, all ones: bytes 1 and 5 of the first eight
+        // differ, 2 and 3 of the next; then none, and the first and last.
+        assert_eq!((c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3]), (0xffff_00ff_ffff_00ff, 0xffff_ffff_0000_ffff, !0, 0x00ff_ffff_ffff_ff00));
+        assert_eq!(c.reg[RAX], 0x7eff_f3dd);
+        // Not the equal, and YMM2: its bytes where they differ.
+        assert_eq!((c.xmm[8], c.xmm[9], c.ymm[8], c.ymm[9]), (0x0000_6600_0000_2200, 0x0000_0000_ccbb_0000, 0, 0x8000_0000_0000_00f0));
+        // (Of those, the top bits set: byte 5 of the first eight is 66h, which has
+        // none; bytes 2 and 3 of the next; the first and last of all.)
+        assert_eq!(c.reg[9], 0x8100_0c00);
+        let word = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+        assert_eq!((c.xmm[24], c.ymm[25]), (c.xmm[8] | word(1), c.ymm[9] | word(25)));
+        assert_eq!(c.in_use, 6);
+    }
+
+    #[test]
+    fn broadcasts_as_a_haswell() {
+        // R242. VPBROADCASTB, W, D and Q, of 128 bits and of 256: from another
+        // register, from the register written, of the upper eight, from memory.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        use crate::jit::translate::translate;
+        let data: Vec<u8> = (0..32u8).map(|i| 0xa0 + i).collect();
+        for (op, bits) in [(0x78u8, 8u32), (0x79, 16), (0x58, 32), (0x59, 64)] {
+            for long in [false, true] {
+                for (reg, rm) in [(1u8, Ok(2u8)), (1, Ok(1)), (9, Ok(12)), (3, Err(5u8)), (14, Err(0))] {
+                    let form = vex3(2, 1, long, op, reg, 0, rm);
+                    let code = [&form[..], &[0x0f, 0x05]].concat();
+                    let m = guest(&code, &data);
+                    assert_eq!(translate(&m, CODE, false).map(|b| b.starts.len()), Some(1), "{form:02x?} is in the block");
+                    let (c, _) = checked(&code, &data, &|c| {
+                        c.reg[RSI] = DATA;
+                        for i in 0..32 {
+                            c.xmm[i] = 0x0807_0605_0403_0201 + i as u64;
+                            c.ymm[i] = 0x1111_2222_3333_4444;
+                        }
+                    });
+                    // The element, and every 64 bits of the register that many times.
+                    let one = match rm {
+                        Ok(r) => 0x0807_0605_0403_0201 + 2 * r as u64,
+                        Err(at) => u64::from_le_bytes(data[at as usize..at as usize + 8].try_into().unwrap()),
+                    } & (!0 >> (64 - bits));
+                    let all = (0..64 / bits).fold(0, |all, i| all | one << (i * bits));
+                    let upper = if long { all } else { 0 };
+                    let r = 2 * reg as usize;
+                    assert_eq!((c.xmm[r], c.xmm[r + 1], c.ymm[r], c.ymm[r + 1]), (all, all, upper, upper), "{form:02x?}");
+                    assert_eq!(c.in_use, if long { 6 } else { 2 });
+                }
+            }
+        }
+        // As an Ivy Bridge none of them is the translator's (nor the machine's).
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+        let m = guest(&[0xc4, 0xe2, 0x79, 0x78, 0xca, 0x0f, 0x05], &[]);
+        assert_eq!(translate(&m, CODE, false).map(|b| b.starts.len()), None);
+        let m = guest(&[0xc5, 0xed, 0x74, 0xcb, 0x0f, 0x05], &[]);
+        assert_eq!(translate(&m, CODE, false).map(|b| b.starts.len()), None);
+    }
+
+    #[test]
+    fn an_operand_of_256_bits_that_faults_has_done_nothing() {
+        // R242. Each kind that reads memory, at memory the guest has not (whose
+        // last 16 bytes the host has not either where its pages are of 16 KB; the
+        // broadcasts' at memory neither has): vpcmpeqb ymm3, ymm3, [rsi]; vpandn
+        // ymm3, ymm5, [rsi]; vpbroadcastb ymm3, [rsi]; vpbroadcastq xmm3, [rsi].
+        // The fault is the guest's at the instruction, the register and its upper
+        // half as they were.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let cases: [(&[u8], u64); 4] = [
+            (&[0xc5, 0xe5, 0x74, 0x1e, 0x0f, 0x05], DATA + 16384 - 16),
+            (&[0xc5, 0xd5, 0xdf, 0x1e, 0x0f, 0x05], DATA + 16384 - 16),
+            (&[0xc4, 0xe2, 0x7d, 0x78, 0x1e, 0x0f, 0x05], DATA + 16384),
+            (&[0xc4, 0xe2, 0x79, 0x59, 0x1e, 0x0f, 0x05], DATA + 16384),
+        ];
+        for (code, at) in cases {
+            for exact in [true, false] {
+                let mut m = guest(code, &[0xaa; 4096]);
+                let mut jit = Jit::new(exact, 1).unwrap();
+                let mut c = Cpu::new(CODE, DATA + 4096);
+                c.reg[RSI] = at;
+                (c.xmm[6], c.xmm[7], c.ymm[6], c.ymm[7]) = (1, 2, 3, 4);
+                let Event::Stop(stop) = jit.run(&mut c, &mut m) else { panic!("it went on") };
+                assert_eq!(stop, Stop::Fault(crate::mem::Fault::at(at, Access::Read)), "{code:02x?}");
+                assert_eq!((c.rip, c.xmm[6], c.xmm[7], c.ymm[6], c.ymm[7]), (CODE, 1, 2, 3, 4), "{code:02x?}");
+                assert_eq!(jit.stats.faults, 1, "{code:02x?}: the block ran into it");
+            }
+        }
+    }
+
     #[test]
     fn flags_that_are_dead_are_not_recorded_and_live_ones_are() {
         use crate::jit::translate::translate;

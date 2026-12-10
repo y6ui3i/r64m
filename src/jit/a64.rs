@@ -612,6 +612,17 @@ pub fn ins_from(wide: bool, rd: u8, i: u32, rn: u8) -> u32 {
     0x4e00_1c00 | (if wide { i << 4 | 8 } else { i << 3 | 4 }) << 16 | r(rn) << 5 | r(rd)
 }
 
+/// Every element of `rd` the lowest element of `rn` (DUP of an element).
+pub fn dup_low(lane: Lane, rd: u8, rn: u8) -> u32 {
+    0x4e00_0400 | 1 << (16 + lane as u32) | r(rn) << 5 | r(rd)
+}
+
+/// Every element of `rd` the low bits of the general register `rn` (DUP of a
+/// general register).
+pub fn dup_from(lane: Lane, rd: u8, rn: u8) -> u32 {
+    0x4e00_0c00 | 1 << (16 + lane as u32) | r(rn) << 5 | r(rd)
+}
+
 pub fn dup_s(rd: u8, rn: u8, j: u32) -> u32 {
     0x4e00_0400 | (j << 3 | 4) << 16 | r(rn) << 5 | r(rd)
 }
@@ -1032,6 +1043,10 @@ mod tests {
             (ldp_x(1, 2, 3, 504), 0xa95f8861, "ldp x1, x2, [x3, #504]"),
             (ldp_q(0, 1, 16, 0), 0xad400600, "ldp q0, q1, [x16]"),
             (stp_q(3, 17, 16, 0), 0xad004603, "stp q3, q17, [x16]"),
+            (dup_low(Lane::B, 1, 2), 0x4e010441, "dup v1.16b, v2.b[0]"),
+            (dup_low(Lane::D, 17, 3), 0x4e080471, "dup v17.2d, v3.d[0]"),
+            (dup_from(Lane::B, 1, 29), 0x4e010fa1, "dup v1.16b, w29"),
+            (dup_from(Lane::D, 9, 29), 0x4e080fa9, "dup v9.2d, x29"),
             (ldp_q(14, 15, 16, 224), 0xad473e0e, "ldp q14, q15, [x16, #224]"),
             (mem_imm(Size::X, Mem::Load, 16, 31, 160), 0xf94053f0, "ldr x16, [sp, #160]"),
             (mem_imm(Size::X, Mem::Store, 17, 31, 160), 0xf90053f1, "str x17, [sp, #160]"),
@@ -1039,7 +1054,7 @@ mod tests {
         for (ours, theirs, name) in cases {
             assert_eq!(ours, theirs, "{name}: {ours:08x}, the assembler {theirs:08x}");
         }
-        assert_eq!(cases.len(), 297);
+        assert_eq!(cases.len(), 301);
     }
 
     #[test]
