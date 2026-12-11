@@ -281,3 +281,4 @@ number passes the file's last, a new file is begun.
 ### [R251 to R300](experiments/R251-R300.md)
 
 - R251: where the Python's time as a Haswell differs on the Graviton (2026-12-11)
+- R252: where the data TLB's misses come from (2026-12-11)
