@@ -3225,9 +3225,163 @@ mod tests {
     }
 
     #[test]
+    fn packed_arithmetic_of_floats() {
+        // R255. ADD, MUL, SUB, MIN, DIV, MAX and SQRT of two doubles and of four
+        // singles, and the eight packed comparisons, legacy and behind VEX: of
+        // registers every way they can be one, of the upper eight, and with the
+        // operand in memory; over numbers, zeros of both signs, what overflows and
+        // what underflows, a denormal, the smallest normal, infinities, and quiet
+        // and signalling "not a number", in each element. Held to the interpreter
+        // (the registers whole, MXCSR).
+        let doubles = [0.0, -0.0, 1.0, -1.0, 1.5, 0.1, 3.0, 1e308, -1e308, 1e-200, 5e-324, f64::MIN_POSITIVE, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, f64::from_bits(0x7ff0_0000_0000_0001)];
+        let singles = [0.0, -0.0, 1.0, -1.0, 1.5, 0.1, 3.0, 3e38, -3e38, 1e-30, 1e-45, f32::MIN_POSITIVE, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::from_bits(0x7f80_0001)];
+        let n = doubles.len();
+        // A register's two halves for the pair of values `i` and `j`.
+        let halves = |double: bool, i: usize, j: usize| -> (u64, u64) {
+            if double {
+                (doubles[i].to_bits(), doubles[j].to_bits())
+            } else {
+                let s = |k: usize| singles[k % n].to_bits() as u64;
+                (s(i) | s(j) << 32, s(i + j + 5) | s(i * 3 + j + 1) << 32)
+            }
+        };
+        for double in [true, false] {
+            let mut code = Vec::new();
+            let mut programs = Vec::new();
+            let ops = [0x58u8, 0x59, 0x5c, 0x5d, 0x5e, 0x5f, 0x51].into_iter().map(|op| (op, None)).chain((0..8u8).map(|which| (0xc2, Some(which))));
+            for (op, which) in ops {
+                // addpd xmm1, xmm2; xmm1, xmm1; xmm9, xmm10; xmm1, [rsi+16]
+                let legacy: [&[u8]; 4] = [&[0x0f, op, 0xca], &[0x0f, op, 0xc9], &[0x45, 0x0f, op, 0xca], &[0x0f, op, 0x4e, 0x10]];
+                for form in legacy {
+                    programs.push(CODE + code.len() as u64);
+                    if double {
+                        code.push(0x66);
+                    }
+                    code.extend(form);
+                    code.extend(which);
+                    code.extend([0x0f, 0x05]);
+                }
+                for (reg, v, rm) in [(1, 2, Ok(3)), (1, 1, Ok(3)), (1, 2, Ok(1)), (1, 2, Ok(2)), (1, 1, Ok(1)), (9, 10, Ok(11)), (1, 2, Err(8))] {
+                    programs.push(CODE + code.len() as u64);
+                    // (The square root has no first source.)
+                    code.extend(vexg(1, double as u8, false, op, reg, if op == 0x51 { 0 } else { v }, rm));
+                    code.extend(which);
+                    code.extend([0x0f, 0x05]);
+                }
+            }
+            for check in [true, false] {
+                let mut m = guest(&code, &[0; 64]);
+                let mut jit = Jit::new(check, 1).unwrap();
+                for a in 0..n {
+                    for b in 0..n {
+                        let (x, y) = (halves(double, a, (a + b + 1) % n), halves(double, b, (2 * a + b + 3) % n));
+                        for at in [8, 16] {
+                            m.write_bytes(DATA + at, &y.0.to_le_bytes()).unwrap();
+                            m.write_bytes(DATA + at + 8, &y.1.to_le_bytes()).unwrap();
+                        }
+                        for &rip in &programs {
+                            both(&mut jit, &mut m, rip, &|cpu| {
+                                for (r, value) in [(1, x), (2, y), (3, y), (9, x), (10, y), (11, x)] {
+                                    (cpu.xmm[2 * r], cpu.xmm[2 * r + 1]) = value;
+                                    (cpu.ymm[2 * r], cpu.ymm[2 * r + 1]) = (7, 8);
+                                }
+                                cpu.reg[RSI] = DATA;
+                            });
+                        }
+                    }
+                }
+                assert!(jit.stats.entered as usize >= programs.len());
+            }
+        }
+        // Said outright: mulpd xmm1, xmm2 of (1.5, 3) by (3, -1); minps xmm3, xmm4
+        // takes the second of two zeros and of what is not a number; vsqrtpd xmm5,
+        // xmm6 with the upper half made nothing; cmpltps xmm7, xmm0.
+        let code = [0x66, 0x0f, 0x59, 0xca, 0x0f, 0x5d, 0xdc, 0xc5, 0xf9, 0x51, 0xee, 0x0f, 0xc2, 0xf8, 1, 0x0f, 0x05];
+        let s = |a: f32, b: f32| a.to_bits() as u64 | (b.to_bits() as u64) << 32;
+        let (c, _) = checked(&code, &[], &|c| {
+            (c.xmm[2], c.xmm[3]) = (1.5f64.to_bits(), 3.0f64.to_bits());
+            (c.xmm[4], c.xmm[5]) = (3.0f64.to_bits(), (-1.0f64).to_bits());
+            (c.xmm[6], c.xmm[7]) = (s(0.0, f32::NAN), s(2.0, 5.0));
+            (c.xmm[8], c.xmm[9]) = (s(-0.0, 1.0), s(7.0, 4.0));
+            (c.xmm[12], c.xmm[13], c.ymm[10]) = (16.0f64.to_bits(), 2.25f64.to_bits(), 9);
+            (c.xmm[14], c.xmm[15]) = (s(1.0, 2.0), s(3.0, 0.0));
+            (c.xmm[0], c.xmm[1]) = (s(2.0, 2.0), s(3.0, f32::NAN));
+        });
+        assert_eq!((c.xmm[2], c.xmm[3]), (4.5f64.to_bits(), (-3.0f64).to_bits()));
+        assert_eq!((c.xmm[6], c.xmm[7]), (s(-0.0, 1.0), s(2.0, 4.0)));
+        assert_eq!((c.xmm[10], c.xmm[11], c.ymm[10]), (4.0f64.to_bits(), 1.5f64.to_bits(), 0));
+        assert_eq!((c.xmm[14], c.xmm[15]), (0xffff_ffff, 0));
+        // And the smaller of a quiet "not a number" says an invalid operation.
+        assert_eq!(c.mxcsr & 1, 1);
+    }
+
+    #[test]
+    fn of_r255_what_is_not_translated_and_what_faults() {
+        // R255. The packed ones of 256 bits, the packed conversions and a packed
+        // square root behind VEX that names a first source begin no block. Each of
+        // the packed that reads memory, at memory neither the guest nor the host
+        // has: the fault is the guest's at the instruction, the registers as they
+        // were. And a legacy one whose operand is not at a multiple of 16 is the
+        // interpreter's, which has x86's fault for it.
+        use crate::jit::translate::translate;
+        let begun = |code: &[u8]| translate(&guest(code, &[]), CODE, false).is_some();
+        assert!(begun(&[0x66, 0x0f, 0x58, 0xca]));
+        assert!(begun(&[0x0f, 0x51, 0xca]));
+        assert!(begun(&[0xc5, 0xe9, 0x59, 0xcb]));
+        assert!(begun(&[0xc5, 0xf8, 0x51, 0xca]));
+        let not: [&[u8]; 5] = [
+            &[0xc5, 0xed, 0x58, 0xcb],
+            &[0xc5, 0xec, 0x59, 0xcb],
+            &[0xc5, 0xe9, 0x51, 0xca],
+            &[0x0f, 0x5a, 0xca],
+            &[0x66, 0x0f, 0x5b, 0xca],
+        ];
+        for code in not {
+            assert!(!begun(code), "{code:02x?}");
+        }
+        let at = DATA + 16384;
+        // addpd xmm1, [rsi]; sqrtps xmm1, [rsi]; minpd xmm1, [rsi]; cmpps xmm1,
+        // [rsi], 2; vmulps xmm1, xmm2, [rsi]; vdivpd xmm1, xmm2, [rsi]
+        let cases: [&[u8]; 6] = [
+            &[0x66, 0x0f, 0x58, 0x0e],
+            &[0x0f, 0x51, 0x0e],
+            &[0x66, 0x0f, 0x5d, 0x0e],
+            &[0x0f, 0xc2, 0x0e, 2],
+            &[0xc5, 0xe8, 0x59, 0x0e],
+            &[0xc5, 0xe9, 0x5e, 0x0e],
+        ];
+        for one in cases {
+            let mut code = one.to_vec();
+            code.extend([0x0f, 0x05]);
+            for exact in [true, false] {
+                let mut m = guest(&code, &[0xaa; 4096]);
+                let mut jit = Jit::new(exact, 1).unwrap();
+                let mut c = Cpu::new(CODE, DATA + 4096);
+                c.reg[RSI] = at;
+                (c.xmm[2], c.xmm[3], c.xmm[4], c.ymm[2]) = (1, 2, 3, 4);
+                let Event::Stop(stop) = jit.run(&mut c, &mut m) else { panic!("it went on") };
+                assert_eq!(stop, Stop::Fault(crate::mem::Fault::at(at, Access::Read)), "{one:02x?}");
+                assert_eq!((c.rip, c.xmm[2], c.xmm[3], c.xmm[4], c.ymm[2]), (CODE, 1, 2, 3, 4), "{one:02x?}");
+                assert_eq!(jit.stats.faults, 1, "{one:02x?}: the block ran into it");
+            }
+        }
+        // mulpd xmm1, [rsi+8]: the interpreter's general protection fault, and the
+        // same behind VEX is no fault.
+        for (code, faults) in [(&[0x66, 0x0f, 0x59, 0x4e, 0x08, 0x0f, 0x05][..], true), (&[0xc5, 0xf1, 0x59, 0x4e, 0x08, 0x0f, 0x05][..], false)] {
+            let mut m = guest(code, &[0; 64]);
+            let mut jit = Jit::new(false, 1).unwrap();
+            let mut c = Cpu::new(CODE, DATA + 4096);
+            c.reg[RSI] = DATA;
+            let event = jit.run(&mut c, &mut m);
+            assert_eq!(matches!(event, Event::Syscall), !faults, "{code:02x?}");
+            assert_eq!(c.rip == CODE, faults, "{code:02x?}");
+        }
+    }
+
+    #[test]
     fn of_r249_what_is_not_translated_and_what_faults() {
-        // R249. LDMXCSR, STMXCSR's field with a register, the packed comparisons,
-        // the 24 more behind VEX, the blends of 256 bits and the legacy three's
+        // R249. LDMXCSR, STMXCSR's field with a register, a packed comparison past
+        // the eight (the packed eight are translated since R255), the 24 more behind VEX, the blends of 256 bits and the legacy three's
         // opcodes behind VEX begin no block. Each that reads or writes memory, at
         // memory neither the guest nor the host has: the fault is the guest's at
         // the instruction, the registers as they were.
@@ -3236,13 +3390,12 @@ mod tests {
         assert!(begun(&[0x0f, 0xae, 0x5e, 0x08]));
         assert!(begun(&[0xf2, 0x0f, 0xc2, 0xca, 7]));
         assert!(begun(&[0xc4, 0xe3, 0x69, 0x4b, 0xcb, 0x40]));
-        let not: [&[u8]; 10] = [
+        let not: [&[u8]; 9] = [
             &[0x0f, 0xae, 0x56, 0x08],
             &[0xc5, 0xf8, 0xae, 0x56, 0x08],
             &[0x0f, 0xae, 0xd8],
             &[0x66, 0x0f, 0xae, 0x5e, 0x08],
-            &[0x0f, 0xc2, 0xca, 0],
-            &[0x66, 0x0f, 0xc2, 0xca, 0],
+            &[0x66, 0x0f, 0xc2, 0xca, 8],
             &[0xf2, 0x0f, 0xc2, 0xca, 8],
             &[0xc5, 0xeb, 0xc2, 0xcb, 8],
             &[0xc4, 0xe3, 0x6d, 0x4b, 0xcb, 0x40],
