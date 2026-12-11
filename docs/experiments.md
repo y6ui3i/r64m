@@ -277,3 +277,7 @@ number passes the file's last, a new file is begun.
 - R248: the translator's FMA of one number (2026-12-11)
 - R249: the translator's store of MXCSR, scalar comparison, and blend by a register (2026-12-11)
 - R250: why the Python of R246 is faster as a Haswell (2026-12-11)
+
+### [R251 to R300](experiments/R251-R300.md)
+
+- R251: where the Python's time as a Haswell differs on the Graviton (2026-12-11)
