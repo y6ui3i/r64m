@@ -19,7 +19,7 @@
 //!   adds the block's to it, so that a block may go on to the next without Rust
 //!   between (R009).
 
-use super::a64::{self, Aes, Cond, Fp, FpSize, Lane, Logic, Mem as Op, Shift, Size, V3, VLogic, VShift};
+use super::a64::{self, Aes, Cond, Fcm, Fp, FpSize, Lane, Logic, Mem as Op, Shift, Size, V3, VLogic, VShift};
 use super::{BASE, CPU, HOST, KEPT_D8, LEFT_AT_END, LEFT_FOR_THE_INTERPRETER, RAN, REASON, TABLE, TABLE_BITS, XMM_LOADED};
 use crate::cpu::{Cpu, REC_ADC, REC_ADD, REC_ADD_BY_RESULT, REC_BLSI, REC_BLSMSK, REC_BLSR, REC_BSF, REC_BSR, REC_BZHI, REC_CARRY_GIVEN, REC_FLOAT, REC_IMUL, REC_KEEP, REC_LOGIC, REC_MUL, REC_SBB, REC_SHIFT, REC_SIGN_ZERO, REC_SUB, REC_SUB_BY_RESULT, REC_LZCNT, REC_TZCNT, REC_ZERO};
 use crate::mem::{Mem, PAGE};
@@ -424,6 +424,16 @@ struct Ins {
 /// flags, and the logic.
 fn is_vex(op: u16) -> bool {
     matches!(op, 0x16f | 0x17f | 0x1db | 0x1df | 0x1eb | 0x1ef | 0x12b | 0x1e7 | 0x112 | 0x114 | 0x115 | 0x116 | 0x1d7) || is_three(op) || is_packed(op) || is_vex_float(op)
+        // VSTMXCSR, VCMPSS and VCMPSD, and VBLENDVPS, VBLENDVPD and VPBLENDVB
+        // (R249).
+        || matches!(op, 0x1ae | 0x1c2 | 0x34a..=0x34c)
+}
+
+/// BLENDVPS, BLENDVPD and PBLENDVB (R249): the legacy three, which choose by XMM0.
+/// (Behind VEX these opcodes are no instructions of AVX's; its three are behind
+/// 0F 3Ah, with the register that chooses in a byte after.)
+fn is_blend_by_xmm0(op: u16) -> bool {
+    matches!(op, 0x210 | 0x214 | 0x215)
 }
 
 /// The FMAs of one number (R248): 9, Bh, Dh and Fh in the low half of the opcode
@@ -511,6 +521,8 @@ fn is_sse(op: u16) -> bool {
             | 0x12b | 0x1e7
             // UNPCKLPS, UNPCKLPD, UNPCKHPS, UNPCKHPD (R129).
             | 0x114 | 0x115
+            // STMXCSR; CMPSS and CMPSD (R249).
+            | 0x1ae | 0x1c2
     ) || is_packed(op)
 }
 
@@ -580,6 +592,10 @@ fn sse_with(op: u16, pre: u8) -> bool {
         // MMX registers', and PSHUFD is another shuffle with F3h and with F2h).
         // (And SHUFPD, with 66h: R204.)
         0x1c6 => pre <= 1,
+        // STMXCSR has no prefix; the comparisons of one number have F3h and F2h
+        // (the packed ones are the interpreter's).
+        0x1ae => pre == 0,
+        0x1c2 => pre == 2 || pre == 3,
         op if is_packed(op) => pre == 1,
         _ => false,
     }
@@ -714,7 +730,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             // `--cpu=v1`, and only those that are translated.
             (0x0f, map @ (0x38 | 0x3a)) => {
                 let op = (if map == 0x38 { 0x200 } else { 0x300 }) | next(1)? as u16;
-                if crate::cpu::v1() || !is_three(op) {
+                if crate::cpu::v1() || !(is_three(op) || is_blend_by_xmm0(op)) {
                     return None;
                 }
                 op
@@ -759,7 +775,9 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
     };
     let (modrm, mut imm) = match op {
         // The shuffles and the shifts by a constant have a byte after the operand.
-        0x170..=0x173 | 0x1c6 | 0x30f | 0x322 | 0x344 => (true, 1),
+        // (And the comparisons, which one; and the blends behind VEX, by which
+        // register: R249.)
+        0x170..=0x173 | 0x1c2 | 0x1c6 | 0x30f | 0x322 | 0x344 | 0x34a..=0x34c => (true, 1),
         _ if sse => (true, 0),
         // BMI (R247); RORX has its count in a byte.
         0x4f2 | 0x4f3 | 0x4f5 | 0x4f6 | 0x4f7 => (true, 0),
@@ -867,6 +885,11 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             0x112 => pre == 0 || matches!(ins.rm, Rm::Mem { .. }),
             0x12b | 0x1e7 => matches!(ins.rm, Rm::Mem { .. }),
             0x1d7 => matches!(ins.rm, Rm::Reg(_)),
+            // STMXCSR is field 3 of its group, to memory (R249).
+            0x1ae => matches!(ins.rm, Rm::Mem { .. }) && ins.reg & 7 == 3,
+            // The eight comparisons of SSE; the 24 more behind VEX are the
+            // interpreter's.
+            0x1c2 => (0..8).contains(&ins.imm),
             _ => true,
         };
         // Behind VEX: 66h for all but the two moves; a register in vvvv only where
@@ -875,7 +898,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             let scalar_of_registers = matches!(op, 0x110 | 0x111) && pre >= 2 && matches!(ins.rm, Rm::Reg(_));
             let named = match op {
                 0x110 | 0x111 => scalar_of_registers,
-                0x128 | 0x129 | 0x12b | 0x12c | 0x12e | 0x12f | 0x16e | 0x16f | 0x170 | 0x17e | 0x17f | 0x1d6 | 0x1d7 | 0x1e7 | 0x21c..=0x21e => false,
+                0x128 | 0x129 | 0x12b | 0x12c | 0x12e | 0x12f | 0x16e | 0x16f | 0x170 | 0x17e | 0x17f | 0x1d6 | 0x1d7 | 0x1e7 | 0x21c..=0x21e | 0x1ae => false,
                 op if is_broadcast(op) => false,
                 _ => true,
             };
@@ -2509,6 +2532,62 @@ impl Emit<'_> {
                 self.put(a64::fcmp(double, V0, V0));
                 self.bail_if_unordered(at, n);
                 self.merge_low(double, reg, reg, V0);
+            }
+            // STMXCSR (R249): MXCSR as the CPU's record has it, and what the blocks
+            // have raised in the host's flags since the way in, as the way out adds
+            // them (an invalid operation as it is, the four above it one place up).
+            0x1ae => {
+                written = None;
+                let Rm::Mem { base, index, disp } = ins.rm else { unreachable!("STMXCSR of a register is not read") };
+                self.put(a64::mrs_fpsr(T0));
+                self.put(a64::ubfx(T4, T0, 1, 4));
+                self.put(a64::ubfx(T0, T0, 0, 1));
+                self.put(a64::arith(true, false, false, T0, T0, T4, 2));
+                self.put(a64::mem_imm(Size::W, Op::Load, T4, CPU, offset_of!(Cpu, mxcsr) as u32));
+                self.put(a64::logic(false, Logic::Orr, T0, T0, T4));
+                self.put(a64::fmov_to_fp(false, V0, T0));
+                let a = self.fplace(base, index, disp, FpSize::S);
+                self.fmem_at(FpSize::S, false, V0, a);
+            }
+            // CMPSS and CMPSD (R249): the low element all ones where the comparison
+            // holds. The host's three say an invalid operation as x86's eight do:
+            // EQ, UNORD, NEQ and ORD of a signalling "not a number" alone (FCMEQ),
+            // LT, LE, NLT and NLE of any (FCMGT and FCMGE, the operands changed
+            // round); and of what is not a number they say no, which turned is the
+            // yes of NEQ, NLT and NLE.
+            0x1c2 => {
+                let b = self.fsrc(ins.rm, low);
+                match ins.imm & 3 {
+                    0 => self.put(a64::fcm(Fcm::Eq, double, V0, v, b)),
+                    1 => self.put(a64::fcm(Fcm::Gt, double, V0, b, v)),
+                    2 => self.put(a64::fcm(Fcm::Ge, double, V0, b, v)),
+                    // ORD: each is equal to itself.
+                    _ => {
+                        self.put(a64::fcm(Fcm::Eq, double, V0, v, v));
+                        self.put(a64::fcm(Fcm::Eq, double, V2, b, b));
+                        self.put(a64::vlogic(VLogic::And, V0, V0, V2));
+                    }
+                }
+                if matches!(ins.imm, 3..=6) {
+                    self.put(a64::vnot(V0, V0));
+                }
+                self.merge_low(double, reg, v, V0);
+            }
+            // The blends by a register (R249): each element the operand's where
+            // the sign of the same element of the register that chooses is set,
+            // else the first source's. That register is XMM0 for the legacy three
+            // and in the byte after for those behind VEX.
+            0x210 | 0x214 | 0x215 | 0x34a..=0x34c => {
+                let lane = match ins.op {
+                    0x210 | 0x34c => Lane::B,
+                    0x214 | 0x34a => Lane::S,
+                    _ => Lane::D,
+                };
+                let by = if ins.op < 0x300 { 0 } else { ins.imm as u8 >> 4 };
+                let b = self.fsrc(ins.rm, FpSize::Q);
+                self.put(a64::vshift(VShift::Sshr, lane, V0, by, (8 << lane as u32) - 1));
+                self.put(a64::bsl(V0, b, v));
+                self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
             }
             // The smaller and the larger: a comparison and a choice, which is x86's
             // rule for numbers (R019).

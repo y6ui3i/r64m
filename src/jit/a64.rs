@@ -428,6 +428,36 @@ pub fn fmadd(double: bool, negated: bool, minus: bool, rd: u8, rn: u8, rm: u8, r
     0x1f00_0000 | ty(double) | (negated as u32) << 21 | r(rm) << 16 | (minus as u32) << 15 | r(ra) << 10 | r(rn) << 5 | r(rd)
 }
 
+/// A comparison of one number that makes its answer every bit of the element (the
+/// rest of `rd` zero): equal, at least, greater. Of what is not a number the answer
+/// is no; FCMEQ says an invalid operation of a signalling one alone, the other two
+/// of any (as x86's quiet and signalling comparisons do: R249).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Fcm {
+    Eq = 0x5e20_e400,
+    Ge = 0x7e20_e400,
+    Gt = 0x7ea0_e400,
+}
+
+pub fn fcm(op: Fcm, double: bool, rd: u8, rn: u8, rm: u8) -> u32 {
+    op as u32 | ty(double) | r(rm) << 16 | r(rn) << 5 | r(rd)
+}
+
+/// Every bit of a vector register turned.
+pub fn vnot(rd: u8, rn: u8) -> u32 {
+    0x6e20_5800 | r(rn) << 5 | r(rd)
+}
+
+/// Each bit of `rd` from `rn` where `rd`'s was set, else from `rm` (BSL).
+pub fn bsl(rd: u8, rn: u8, rm: u8) -> u32 {
+    0x6e60_1c00 | r(rm) << 16 | r(rn) << 5 | r(rd)
+}
+
+/// The host's flags of floats to a general register.
+pub fn mrs_fpsr(rt: u8) -> u32 {
+    0xd53b_4420 | r(rt)
+}
+
 pub fn fsqrt(double: bool, rd: u8, rn: u8) -> u32 {
     0x1e21_c000 | ty(double) | r(rn) << 5 | r(rd)
 }
@@ -1074,11 +1104,21 @@ mod tests {
             (ldp_q(14, 15, 16, 224), 0xad473e0e, "ldp q14, q15, [x16, #224]"),
             (mem_imm(Size::X, Mem::Load, 16, 31, 160), 0xf94053f0, "ldr x16, [sp, #160]"),
             (mem_imm(Size::X, Mem::Store, 17, 31, 160), 0xf90053f1, "str x17, [sp, #160]"),
+            (fcm(Fcm::Eq, true, 16, 1, 2), 0x5e62e430, "fcmeq d16, d1, d2"),
+            (fcm(Fcm::Eq, false, 16, 1, 2), 0x5e22e430, "fcmeq s16, s1, s2"),
+            (fcm(Fcm::Ge, true, 16, 17, 3), 0x7e63e630, "fcmge d16, d17, d3"),
+            (fcm(Fcm::Gt, false, 16, 17, 3), 0x7ea3e630, "fcmgt s16, s17, s3"),
+            (fcm(Fcm::Gt, true, 16, 2, 1), 0x7ee1e450, "fcmgt d16, d2, d1"),
+            (vnot(16, 16), 0x6e205a10, "mvn v16.16b, v16.16b"),
+            (bsl(16, 17, 3), 0x6e631e30, "bsl v16.16b, v17.16b, v3.16b"),
+            (mrs_fpsr(16), 0xd53b4430, "mrs x16, fpsr"),
+            (vshift(VShift::Sshr, Lane::D, 16, 5, 63), 0x4f4104b0, "sshr v16.2d, v5.2d, #63"),
+            (vshift(VShift::Sshr, Lane::B, 16, 0, 7), 0x4f090410, "sshr v16.16b, v0.16b, #7"),
         ];
         for (ours, theirs, name) in cases {
             assert_eq!(ours, theirs, "{name}: {ours:08x}, the assembler {theirs:08x}");
         }
-        assert_eq!(cases.len(), 308);
+        assert_eq!(cases.len(), 318);
     }
 
     #[test]
