@@ -282,3 +282,4 @@ number passes the file's last, a new file is begun.
 
 - R251: where the Python's time as a Haswell differs on the Graviton (2026-12-11)
 - R252: where the data TLB's misses come from (2026-12-11)
+- R253: a grown table of blocks on huge pages (2026-12-11)
