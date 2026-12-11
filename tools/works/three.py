@@ -7,7 +7,7 @@ digest of its bytes, and for numbers a rounded sum.
 
 Compression's and cryptography's lines are the same on any processor. Numbers' digests
 are the same wherever the same code is picked (r64m's translator and its interpreter);
-their sums are the same to nine digits anywhere.
+their sums are the same to nine digits anywhere (six in single precision).
 """
 import hashlib
 import subprocess
@@ -97,7 +97,8 @@ elif work == "numbers":
     def num(name, a):
         a = np.ascontiguousarray(a)
         total = float(np.abs(a).astype(np.float64).sum()) if a.dtype.kind in "fc" else int(a.sum())
-        out(name, a.tobytes(), f"{total:.9g}" if isinstance(total, float) else str(total))
+        digits = 6 if a.dtype in (np.float32, np.complex64) else 9
+        out(name, a.tobytes(), f"{total:.{digits}g}" if isinstance(total, float) else str(total))
 
     n = 400
     a, b = rng.random((n, n)), rng.random((n, n))
