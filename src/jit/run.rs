@@ -232,7 +232,7 @@ pub struct Jit {
     /// What generated code looks in when where it goes is not a constant: for a place
     /// chosen by an address's low bits, the address and where its block's code is. A
     /// place with no block holds an address no place is chosen by and `miss`.
-    table: Box<[[u64; 2]]>,
+    table: Table,
     /// A table of the same size with every place empty: the thread's table while a
     /// signal waits for it (R224).
     none: Box<[[u64; 2]]>,
@@ -260,6 +260,91 @@ pub enum Event {
     Stop(Stop),
     /// A block and the interpreter did not agree (`--jit-check`): what differed.
     Differs(String),
+}
+
+/// The memory of a table of blocks. Generated code looks in it at every return and
+/// every jump through an operand, at a place the address's low bits choose, so the
+/// places a program uses lie over all of its pages: of a table of 256 KB, 64 pages,
+/// more than the first level of the host's data TLB holds, and the lookups were 98%
+/// of that level's misses and 1.5% of the cycles (R252). On Linux a table that has
+/// grown past its first size is therefore mapped here, 2 MB aligned and advised as
+/// huge pages, so that one or two places of the TLB cover it (R253). The first table
+/// is the allocator's: a thread that only waits keeps 64 KB (R073).
+struct Table {
+    at: *mut [u64; 2],
+    len: usize,
+    /// The bytes mapped for it; zero if it is the allocator's.
+    mapped: usize,
+}
+
+// The memory is the table's alone, as a box's is.
+unsafe impl Send for Table {}
+
+impl Table {
+    /// A table of `len` places, each holding `with`.
+    fn new(len: usize, with: [u64; 2]) -> Table {
+        #[cfg(target_os = "linux")]
+        if len > 1 << TABLE_BITS {
+            if let Some(table) = Self::huge(len, with) {
+                return table;
+            }
+        }
+        let places = Box::leak(vec![with; len].into_boxed_slice());
+        Table { at: places.as_mut_ptr(), len, mapped: 0 }
+    }
+
+    /// The table on huge pages, or none if the kernel gives no room.
+    #[cfg(target_os = "linux")]
+    fn huge(len: usize, with: [u64; 2]) -> Option<Table> {
+        const HUGE: usize = 2 << 20;
+        let size = (len * size_of::<[u64; 2]>()).next_multiple_of(HUGE);
+        unsafe {
+            // Room for the table wherever 2 MB begins in it; what is before and after
+            // is given back.
+            let got = libc::mmap(std::ptr::null_mut(), size + HUGE, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+            if got == libc::MAP_FAILED {
+                return None;
+            }
+            let (got, top) = (got as usize, got as usize + size + HUGE);
+            let at = got.next_multiple_of(HUGE);
+            if at > got {
+                libc::munmap(got as *mut libc::c_void, at - got);
+            }
+            if top > at + size {
+                libc::munmap((at + size) as *mut libc::c_void, top - at - size);
+            }
+            // Advice: where the kernel gives no huge pages the table is as before.
+            libc::madvise(at as *mut libc::c_void, size, libc::MADV_HUGEPAGE);
+            let mut table = Table { at: at as *mut [u64; 2], len, mapped: size };
+            table.fill(with);
+            Some(table)
+        }
+    }
+}
+
+impl std::ops::Deref for Table {
+    type Target = [[u64; 2]];
+    fn deref(&self) -> &[[u64; 2]] {
+        unsafe { std::slice::from_raw_parts(self.at, self.len) }
+    }
+}
+
+impl std::ops::DerefMut for Table {
+    fn deref_mut(&mut self) -> &mut [[u64; 2]] {
+        unsafe { std::slice::from_raw_parts_mut(self.at, self.len) }
+    }
+}
+
+impl Drop for Table {
+    fn drop(&mut self) {
+        unsafe {
+            if self.mapped == 0 {
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)));
+            } else {
+                libc::munmap(self.at as *mut libc::c_void, self.mapped);
+            }
+        }
+    }
 }
 
 impl Jit {
@@ -299,10 +384,11 @@ impl Jit {
             return;
         }
         let bits = (bits + 2).min(TABLE_BITS_MOST);
-        let mut table = vec![[u64::MAX, self.miss]; 1 << bits].into_boxed_slice();
+        let mut table = Table::new(1 << bits, [u64::MAX, self.miss]);
         for &[rip, to] in self.table.iter() {
             if rip != u64::MAX {
-                table[Self::place(table.len(), rip)] = [rip, to];
+                let at = Self::place(table.len(), rip);
+                table[at] = [rip, to];
             }
         }
         self.none = vec![[u64::MAX, self.miss]; table.len()].into_boxed_slice();
@@ -342,7 +428,7 @@ impl Jit {
             hot: hot.max(1),
             long: u64::MAX,
             from: 0,
-            table: vec![[0, 0]; 1 << TABLE_BITS].into_boxed_slice(),
+            table: Table::new(1 << TABLE_BITS, [0, 0]),
             none: Box::default(),
             lookups: Vec::new(),
             put_out: 0,
@@ -422,7 +508,8 @@ impl Jit {
                         if !self.check {
                             // (The block's second way in: a lookup needs no look, R224.)
                             let to = self.pads.get(&c.rip).copied().unwrap_or(self.blocks[id].code as u64 + 4);
-                            let place = &mut self.table[Self::place(self.table.len(), c.rip)];
+                            let at = Self::place(self.table.len(), c.rip);
+                            let place = &mut self.table[at];
                             let put_out = self.from == 0 && place[0] != c.rip && place[0] != u64::MAX;
                             *place = [c.rip, to];
                             if put_out {
@@ -894,7 +981,8 @@ impl Jit {
                 None => {
                     self.pads.insert(next, bl + 4);
                     own.push((next, bl + 4));
-                    let place = &mut self.table[Self::place(self.table.len(), next)];
+                    let at = Self::place(self.table.len(), next);
+                    let place = &mut self.table[at];
                     if place[0] == next && !self.check {
                         place[1] = bl + 4;
                     }
@@ -1009,7 +1097,8 @@ impl Jit {
                     dropped.push(id);
                     // (Gone from the map: to be arrived at as often again before it is
                     // made again.) And not to be found by generated code.
-                    let place = &mut table[Self::place(table.len(), *rip)];
+                    let at = Self::place(table.len(), *rip);
+                    let place = &mut table[at];
                     if place[0] == *rip {
                         *place = [u64::MAX, miss];
                     }
@@ -1034,7 +1123,8 @@ impl Jit {
                 if self.pads.get(&next) == Some(&pad) {
                     self.pads.remove(&next);
                 }
-                let place = &mut self.table[Self::place(self.table.len(), next)];
+                let at = Self::place(self.table.len(), next);
+                let place = &mut self.table[at];
                 if *place == [next, pad] {
                     *place = [u64::MAX, self.miss];
                 }
@@ -2215,6 +2305,9 @@ mod tests {
         // missed on the way, and none after. (A lookup still taking the first
         // table's bits would miss at every one of the 96,000.)
         assert_eq!(jit.table.len(), 1 << (TABLE_BITS + 4));
+        // And on Linux a grown table is on 2 MB of its own (R253).
+        assert_eq!(jit.table.mapped, if cfg!(target_os = "linux") { 2 << 20 } else { 0 });
+        assert!(!cfg!(target_os = "linux") || (jit.table.as_ptr() as usize).is_multiple_of(2 << 20));
         assert!(jit.stats.left_missed < 30_000, "{} returns not found in the table", jit.stats.left_missed);
     }
 
