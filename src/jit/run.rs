@@ -3057,6 +3057,229 @@ mod tests {
     }
 
     #[test]
+    fn mxcsr_stored_by_a_block() {
+        // R249. STMXCSR and VSTMXCSR, to [rsi+8] and below RSP: after nothing; after
+        // arithmetic in the same block that is not exact and that divides by zero;
+        // and with a flag in MXCSR before. Held to the interpreter, memory too.
+        let programs: [&[u8]; 5] = [
+            // stmxcsr [rsi+8]
+            &[0x0f, 0xae, 0x5e, 0x08, 0x0f, 0x05],
+            // vstmxcsr [rsi+8]
+            &[0xc5, 0xf8, 0xae, 0x5e, 0x08, 0x0f, 0x05],
+            // divsd xmm1, xmm2; stmxcsr [rsi+8]
+            &[0xf2, 0x0f, 0x5e, 0xca, 0x0f, 0xae, 0x5e, 0x08, 0x0f, 0x05],
+            // divsd xmm1, xmm2; divsd xmm3, xmm4; vstmxcsr [rsi+8]; addsd xmm1, xmm3
+            &[0xf2, 0x0f, 0x5e, 0xca, 0xf2, 0x0f, 0x5e, 0xdc, 0xc5, 0xf8, 0xae, 0x5e, 0x08, 0xf2, 0x0f, 0x58, 0xcb, 0x0f, 0x05],
+            // divsd xmm3, xmm4; stmxcsr [rsp-16]; mov eax, [rsp-16]
+            &[0xf2, 0x0f, 0x5e, 0xdc, 0x0f, 0xae, 0x5c, 0x24, 0xf0, 0x8b, 0x44, 0x24, 0xf0, 0x0f, 0x05],
+        ];
+        let set = |before: u32| {
+            move |c: &mut Cpu| {
+                (c.xmm[2], c.xmm[4], c.xmm[6], c.xmm[8]) = (1.0f64.to_bits(), 3.0f64.to_bits(), 1.0f64.to_bits(), 0);
+                c.reg[RSI] = DATA;
+                c.mxcsr = before;
+            }
+        };
+        for before in [0x1f80, 0x1f81, 0x1fa0] {
+            for code in programs {
+                checked(code, &[0x55; 32], &set(before));
+            }
+        }
+        // Said outright: one third is not exact (20h), one by nothing is a division
+        // by zero (4), and the store has both with what was there.
+        let (c, m) = checked(programs[3], &[0x55; 32], &set(0x1f81));
+        let mut stored = [0; 8];
+        m.read_bytes(DATA + 8, &mut stored).unwrap();
+        assert_eq!(stored, [0xa5, 0x1f, 0, 0, 0x55, 0x55, 0x55, 0x55]);
+        assert_eq!(c.mxcsr, 0x1fa5);
+        let (c, _) = checked(programs[4], &[], &set(0x1f80));
+        assert_eq!(c.reg[RAX], 0x1f84);
+    }
+
+    #[test]
+    fn comparisons_of_one_number() {
+        // R249. CMPSS and CMPSD and behind VEX, the eight comparisons: of registers
+        // every way they can be one, of the upper eight, and with the operand in
+        // memory; over numbers, zeros of both signs, infinities, a denormal, and
+        // quiet and signalling "not a number". Held to the interpreter (the
+        // registers whole, MXCSR).
+        let doubles = [0.0, -0.0, 1.0, -1.0, 1.5, 5e-324, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, f64::from_bits(0x7ff0_0000_0000_0001)];
+        let singles = [0.0, -0.0, 1.0, -1.0, 1.5, 1e-45, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::from_bits(0x7f80_0001)];
+        let above = 0x5a5a_a5a5u64 << 32;
+        let word = |double: bool, i: usize| if double { doubles[i].to_bits() } else { above | singles[i].to_bits() as u64 };
+        for double in [true, false] {
+            let mut code = Vec::new();
+            let mut programs = Vec::new();
+            for which in 0..8u8 {
+                // cmpsd xmm1, xmm2; xmm1, xmm1; xmm9, xmm10; xmm1, [rsi+8]
+                let legacy: [&[u8]; 4] = [&[0x0f, 0xc2, 0xca], &[0x0f, 0xc2, 0xc9], &[0x45, 0x0f, 0xc2, 0xca], &[0x0f, 0xc2, 0x4e, 0x08]];
+                for form in legacy {
+                    programs.push(CODE + code.len() as u64);
+                    code.push(if double { 0xf2 } else { 0xf3 });
+                    code.extend(form);
+                    code.extend([which, 0x0f, 0x05]);
+                }
+                for (reg, v, rm) in [(1, 2, Ok(3)), (1, 1, Ok(3)), (1, 2, Ok(1)), (1, 2, Ok(2)), (1, 1, Ok(1)), (9, 10, Ok(11)), (1, 2, Err(8))] {
+                    programs.push(CODE + code.len() as u64);
+                    code.extend(vexg(1, if double { 3 } else { 2 }, false, 0xc2, reg, v, rm));
+                    code.extend([which, 0x0f, 0x05]);
+                }
+            }
+            for check in [true, false] {
+                let mut m = guest(&code, &[0; 16]);
+                let mut jit = Jit::new(check, 1).unwrap();
+                for a in 0..doubles.len() {
+                    for b in 0..doubles.len() {
+                        m.write_bytes(DATA + 8, &word(double, b).to_le_bytes()).unwrap();
+                        for &rip in &programs {
+                            both(&mut jit, &mut m, rip, &|cpu| {
+                                for (r, i) in [(1, a), (2, b), (3, b), (9, a), (10, b), (11, a)] {
+                                    (cpu.xmm[2 * r], cpu.xmm[2 * r + 1]) = (word(double, i), 0x1111_2222_3333_4444 * r as u64);
+                                    (cpu.ymm[2 * r], cpu.ymm[2 * r + 1]) = (7, 8);
+                                }
+                                cpu.reg[RSI] = DATA;
+                            });
+                        }
+                    }
+                }
+                assert!(jit.stats.entered as usize >= programs.len());
+            }
+        }
+        // Said outright: cmpltsd xmm1, xmm2 of one and two is all ones below what
+        // was above; cmpnlesd xmm3, xmm4 of a number and what is not one is yes;
+        // vcmpeqss xmm5, xmm6, xmm7 of two that differ is nothing, with xmm6's rest.
+        let code = [0xf2, 0x0f, 0xc2, 0xca, 1, 0xf2, 0x0f, 0xc2, 0xdc, 6, 0xc5, 0xca, 0xc2, 0xef, 0, 0x0f, 0x05];
+        let (c, _) = checked(&code, &[], &|c| {
+            (c.xmm[2], c.xmm[3], c.xmm[4]) = (1.0f64.to_bits(), 77, 2.0f64.to_bits());
+            (c.xmm[6], c.xmm[8]) = (1.0f64.to_bits(), f64::NAN.to_bits());
+            (c.xmm[12], c.xmm[13], c.xmm[14]) = (0x99_3f80_0000, 88, 0x4000_0000);
+            c.ymm[10] = 5;
+        });
+        assert_eq!((c.xmm[2], c.xmm[3]), (u64::MAX, 77));
+        assert_eq!(c.xmm[6], u64::MAX);
+        assert_eq!((c.xmm[10], c.xmm[11], c.ymm[10]), (0x99_0000_0000, 88, 0));
+    }
+
+    #[test]
+    fn blends_by_a_register() {
+        // R249. BLENDVPS, BLENDVPD and PBLENDVB, which choose by XMM0, and the three
+        // behind VEX, which name the register that chooses: of registers every way
+        // they can be one (the one that chooses too), of the upper eight, and with
+        // the operand in memory. Held to the interpreter.
+        let mut code = Vec::new();
+        let mut programs = Vec::new();
+        for op in [0x10u8, 0x14, 0x15] {
+            // xmm1, xmm2; xmm1, xmm1; xmm0, xmm2; xmm1, xmm0; xmm9, xmm10;
+            // xmm1, [rsi+16]
+            let forms: [&[u8]; 6] = [&[0xca], &[0xc9], &[0xc2], &[0xc8], &[0xca], &[0x4e, 0x10]];
+            for (i, form) in forms.into_iter().enumerate() {
+                programs.push(CODE + code.len() as u64);
+                code.push(0x66);
+                if i == 4 {
+                    code.push(0x45);
+                }
+                code.extend([0x0f, 0x38, op]);
+                code.extend(form);
+                code.extend([0x0f, 0x05]);
+            }
+        }
+        for op in [0x4au8, 0x4b, 0x4c] {
+            for (reg, v, rm, by) in
+                [(1, 2, Ok(3), 4u8), (1, 1, Ok(3), 4), (1, 2, Ok(1), 4), (1, 2, Ok(3), 1), (1, 2, Ok(3), 2), (1, 2, Ok(3), 3), (1, 1, Ok(1), 1), (9, 10, Ok(11), 12), (1, 2, Err(1), 4)]
+            {
+                programs.push(CODE + code.len() as u64);
+                code.extend(vexg(3, 1, false, op, reg, v, rm));
+                code.extend([by << 4, 0x0f, 0x05]);
+            }
+        }
+        let mix = |r: u64, k: u64| (r + 1).wrapping_mul(k).rotate_left(r as u32 * 5);
+        let data: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(37) ^ 0x5a).collect();
+        for check in [true, false] {
+            let mut m = guest(&code, &data);
+            let mut jit = Jit::new(check, 1).unwrap();
+            for turn in 0..4u64 {
+                for &rip in &programs {
+                    both(&mut jit, &mut m, rip, &|cpu| {
+                        for r in 0..16 {
+                            (cpu.xmm[2 * r], cpu.xmm[2 * r + 1]) = (mix(r as u64 + 16 * turn, 0x9e37_79b9_7f4a_7c15), mix(r as u64 + 16 * turn, 0xc2b2_ae3d_27d4_eb4f));
+                            (cpu.ymm[2 * r], cpu.ymm[2 * r + 1]) = (7, 8);
+                        }
+                        cpu.reg[RSI] = DATA;
+                    });
+                }
+            }
+            assert!(jit.stats.entered as usize >= programs.len());
+        }
+        // Said outright: vblendvpd xmm1, xmm2, xmm3, xmm4 with the sign of xmm4's
+        // low element set and its high one's clear is xmm3's low and xmm2's high,
+        // and nothing above; pblendvb xmm5, xmm6 chooses by XMM0's bytes.
+        let code = [0xc4, 0xe3, 0x69, 0x4b, 0xcb, 0x40, 0x66, 0x0f, 0x38, 0x10, 0xee, 0x0f, 0x05];
+        let (c, _) = checked(&code, &[], &|c| {
+            (c.xmm[4], c.xmm[5], c.xmm[6], c.xmm[7]) = (1, 2, 3, 4);
+            (c.xmm[8], c.xmm[9], c.ymm[2]) = (1 << 63, u64::MAX >> 1, 9);
+            (c.xmm[0], c.xmm[1]) = (0x80_00_7f_ff_80_01_00_80, 0);
+            (c.xmm[10], c.xmm[11], c.xmm[12], c.xmm[13]) = (0x1111_1111_1111_1111, 5, 0x2222_2222_2222_2222, 6);
+        });
+        assert_eq!((c.xmm[2], c.xmm[3], c.ymm[2]), (3, 2, 0));
+        assert_eq!((c.xmm[10], c.xmm[11]), (0x22_11_11_22_22_11_11_22, 5));
+    }
+
+    #[test]
+    fn of_r249_what_is_not_translated_and_what_faults() {
+        // R249. LDMXCSR, STMXCSR's field with a register, the packed comparisons,
+        // the 24 more behind VEX, the blends of 256 bits and the legacy three's
+        // opcodes behind VEX begin no block. Each that reads or writes memory, at
+        // memory neither the guest nor the host has: the fault is the guest's at
+        // the instruction, the registers as they were.
+        use crate::jit::translate::translate;
+        let begun = |code: &[u8]| translate(&guest(code, &[]), CODE, false).is_some();
+        assert!(begun(&[0x0f, 0xae, 0x5e, 0x08]));
+        assert!(begun(&[0xf2, 0x0f, 0xc2, 0xca, 7]));
+        assert!(begun(&[0xc4, 0xe3, 0x69, 0x4b, 0xcb, 0x40]));
+        let not: [&[u8]; 10] = [
+            &[0x0f, 0xae, 0x56, 0x08],
+            &[0xc5, 0xf8, 0xae, 0x56, 0x08],
+            &[0x0f, 0xae, 0xd8],
+            &[0x66, 0x0f, 0xae, 0x5e, 0x08],
+            &[0x0f, 0xc2, 0xca, 0],
+            &[0x66, 0x0f, 0xc2, 0xca, 0],
+            &[0xf2, 0x0f, 0xc2, 0xca, 8],
+            &[0xc5, 0xeb, 0xc2, 0xcb, 8],
+            &[0xc4, 0xe3, 0x6d, 0x4b, 0xcb, 0x40],
+            &[0xc4, 0xe2, 0x69, 0x15, 0xcb],
+        ];
+        for code in not {
+            assert!(!begun(code), "{code:02x?}");
+        }
+        let at = DATA + 16384;
+        // stmxcsr [rsi]; vstmxcsr [rsi]; cmpsd xmm1, [rsi], 1; vcmpss xmm1, xmm2,
+        // [rsi], 2; blendvpd xmm1, [rsi]; vpblendvb xmm1, xmm2, [rsi], xmm4
+        let cases: [(&[u8], Access); 6] = [
+            (&[0x0f, 0xae, 0x1e], Access::Write),
+            (&[0xc5, 0xf8, 0xae, 0x1e], Access::Write),
+            (&[0xf2, 0x0f, 0xc2, 0x0e, 1], Access::Read),
+            (&[0xc5, 0xea, 0xc2, 0x0e, 2], Access::Read),
+            (&[0x66, 0x0f, 0x38, 0x15, 0x0e], Access::Read),
+            (&[0xc4, 0xe3, 0x69, 0x4c, 0x0e, 0x40], Access::Read),
+        ];
+        for (one, access) in cases {
+            let mut code = one.to_vec();
+            code.extend([0x0f, 0x05]);
+            for exact in [true, false] {
+                let mut m = guest(&code, &[0xaa; 4096]);
+                let mut jit = Jit::new(exact, 1).unwrap();
+                let mut c = Cpu::new(CODE, DATA + 4096);
+                c.reg[RSI] = at;
+                (c.xmm[2], c.xmm[3], c.xmm[4], c.ymm[2]) = (1, 2, 3, 4);
+                let Event::Stop(stop) = jit.run(&mut c, &mut m) else { panic!("it went on") };
+                assert_eq!(stop, Stop::Fault(crate::mem::Fault::at(at, access)), "{one:02x?}");
+                assert_eq!((c.rip, c.xmm[2], c.xmm[3], c.xmm[4], c.ymm[2]), (CODE, 1, 2, 3, 4), "{one:02x?}");
+                assert_eq!(jit.stats.faults, 1, "{one:02x?}: the block ran into it");
+            }
+        }
+    }
+
+    #[test]
     fn moves_of_256_bits_as_a_haswell() {
         // R241. vmovdqu ymm0, [rsi]; vmovdqa ymm1, ymm0; vmovdqu [rsi+32], ymm1;
         // vmovups ymm9, [rsi+1]; vmovaps [rsi+64], ymm9; vmovdqa ymm2, ymm9 (the
