@@ -276,3 +276,4 @@ number passes the file's last, a new file is begun.
 - R247: the translator's BMI: a general register behind VEX (2026-12-10)
 - R248: the translator's FMA of one number (2026-12-11)
 - R249: the translator's store of MXCSR, scalar comparison, and blend by a register (2026-12-11)
+- R250: why the Python of R246 is faster as a Haswell (2026-12-11)
