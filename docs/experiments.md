@@ -284,3 +284,4 @@ number passes the file's last, a new file is begun.
 - R252: where the data TLB's misses come from (2026-12-11)
 - R253: a grown table of blocks on huge pages (2026-12-11)
 - R254: compression, cryptography and numbers as a Haswell (2026-12-11)
+- R255: the translator's packed arithmetic of floats (2026-12-11)
