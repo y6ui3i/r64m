@@ -443,6 +443,34 @@ pub fn fcm(op: Fcm, double: bool, rd: u8, rn: u8, rm: u8) -> u32 {
     op as u32 | ty(double) | r(rm) << 16 | r(rn) << 5 | r(rd)
 }
 
+/// The same comparisons of every element of a vector register.
+pub fn vfcm(op: Fcm, double: bool, rd: u8, rn: u8, rm: u8) -> u32 {
+    fcm(op, double, rd, rn, rm) & !0x1000_0000
+}
+
+/// The four of arithmetic on every element of a vector register (R255).
+pub fn vfp(double: bool, op: Fp, rd: u8, rn: u8, rm: u8) -> u32 {
+    let base = match op {
+        Fp::Add => 0x4e20_d400,
+        Fp::Sub => 0x4ea0_d400,
+        Fp::Mul => 0x6e20_dc00,
+        Fp::Div => 0x6e20_fc00,
+    };
+    base | ty(double) | r(rm) << 16 | r(rn) << 5 | r(rd)
+}
+
+/// The square root of every element.
+pub fn vfsqrt(double: bool, rd: u8, rn: u8) -> u32 {
+    0x6ea1_f800 | ty(double) | r(rn) << 5 | r(rd)
+}
+
+/// The largest of a vector register's elements, two doubles or four singles, as a
+/// scalar: not a number if any of them is not (FMAXP, FMAXV), and nothing said of a
+/// quiet one.
+pub fn fmax_across(double: bool, rd: u8, rn: u8) -> u32 {
+    (if double { 0x7e70_f800 } else { 0x6e30_f800 }) | r(rn) << 5 | r(rd)
+}
+
 /// Every bit of a vector register turned.
 pub fn vnot(rd: u8, rn: u8) -> u32 {
     0x6e20_5800 | r(rn) << 5 | r(rd)
@@ -1112,13 +1140,29 @@ mod tests {
             (vnot(16, 16), 0x6e205a10, "mvn v16.16b, v16.16b"),
             (bsl(16, 17, 3), 0x6e631e30, "bsl v16.16b, v17.16b, v3.16b"),
             (mrs_fpsr(16), 0xd53b4430, "mrs x16, fpsr"),
+            // R255 (Apple clang, 2026-12-11).
+            (vfp(true, Fp::Add, 16, 1, 17), 0x4e71d430, "fadd v16.2d, v1.2d, v17.2d"),
+            (vfp(false, Fp::Add, 16, 1, 17), 0x4e31d430, "fadd v16.4s, v1.4s, v17.4s"),
+            (vfp(true, Fp::Sub, 16, 1, 17), 0x4ef1d430, "fsub v16.2d, v1.2d, v17.2d"),
+            (vfp(false, Fp::Mul, 16, 1, 17), 0x6e31dc30, "fmul v16.4s, v1.4s, v17.4s"),
+            (vfp(true, Fp::Mul, 16, 1, 17), 0x6e71dc30, "fmul v16.2d, v1.2d, v17.2d"),
+            (vfp(true, Fp::Div, 16, 1, 17), 0x6e71fc30, "fdiv v16.2d, v1.2d, v17.2d"),
+            (vfp(false, Fp::Div, 16, 1, 17), 0x6e31fc30, "fdiv v16.4s, v1.4s, v17.4s"),
+            (vfsqrt(true, 16, 17), 0x6ee1fa30, "fsqrt v16.2d, v17.2d"),
+            (vfsqrt(false, 16, 17), 0x6ea1fa30, "fsqrt v16.4s, v17.4s"),
+            (vfcm(Fcm::Eq, true, 16, 1, 17), 0x4e71e430, "fcmeq v16.2d, v1.2d, v17.2d"),
+            (vfcm(Fcm::Ge, false, 16, 1, 17), 0x6e31e430, "fcmge v16.4s, v1.4s, v17.4s"),
+            (vfcm(Fcm::Gt, true, 16, 1, 17), 0x6ef1e430, "fcmgt v16.2d, v1.2d, v17.2d"),
+            (vfcm(Fcm::Gt, false, 16, 17, 1), 0x6ea1e630, "fcmgt v16.4s, v17.4s, v1.4s"),
+            (fmax_across(true, 18, 16), 0x7e70fa12, "fmaxp d18, v16.2d"),
+            (fmax_across(false, 18, 16), 0x6e30fa12, "fmaxv s18, v16.4s"),
             (vshift(VShift::Sshr, Lane::D, 16, 5, 63), 0x4f4104b0, "sshr v16.2d, v5.2d, #63"),
             (vshift(VShift::Sshr, Lane::B, 16, 0, 7), 0x4f090410, "sshr v16.16b, v0.16b, #7"),
         ];
         for (ours, theirs, name) in cases {
             assert_eq!(ours, theirs, "{name}: {ours:08x}, the assembler {theirs:08x}");
         }
-        assert_eq!(cases.len(), 318);
+        assert_eq!(cases.len(), 333);
     }
 
     #[test]

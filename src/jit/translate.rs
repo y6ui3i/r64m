@@ -586,16 +586,17 @@ fn sse_with(op: u16, pre: u8) -> bool {
         // PMOVMSKB; MOVLPS and MOVLPD from memory.
         0x1d7 => pre == 1,
         0x112 => pre < 2,
-        // The scalar arithmetic and the conversions.
-        0x12a | 0x12c | 0x151 | 0x158..=0x15a | 0x15c..=0x15f => pre == 2 || pre == 3,
+        // The scalar conversions; the arithmetic, scalar and packed (R255).
+        0x12a | 0x12c | 0x15a => pre == 2 || pre == 3,
+        0x151 | 0x158 | 0x159 | 0x15c..=0x15f => true,
         // SHUFPS has no prefix; the packed integers have 66h (without it they are the
         // MMX registers', and PSHUFD is another shuffle with F3h and with F2h).
         // (And SHUFPD, with 66h: R204.)
         0x1c6 => pre <= 1,
-        // STMXCSR has no prefix; the comparisons of one number have F3h and F2h
-        // (the packed ones are the interpreter's).
+        // STMXCSR has no prefix; the comparisons are of one number with F3h and
+        // F2h, and packed without and with 66h (R255).
         0x1ae => pre == 0,
-        0x1c2 => pre == 2 || pre == 3,
+        0x1c2 => true,
         op if is_packed(op) => pre == 1,
         _ => false,
     }
@@ -900,6 +901,9 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
                 0x110 | 0x111 => scalar_of_registers,
                 0x128 | 0x129 | 0x12b | 0x12c | 0x12e | 0x12f | 0x16e | 0x16f | 0x170 | 0x17e | 0x17f | 0x1d6 | 0x1d7 | 0x1e7 | 0x21c..=0x21e | 0x1ae => false,
                 op if is_broadcast(op) => false,
+                // The packed square root has one source; the scalar one keeps the
+                // rest of another.
+                0x151 => pre >= 2,
                 _ => true,
             };
             let pre_ok = if op >= 0x200 { pre == 1 } else { sse_with(op, pre) };
@@ -2486,6 +2490,36 @@ impl Emit<'_> {
             }
             // VPBROADCASTB, W, D and Q (R242).
             op if is_broadcast(op) => self.broadcast(ins),
+            // The packed arithmetic (R255): the host's on the whole register, where
+            // every element of what it makes is a number; the largest of them is
+            // not one if any is not.
+            0x151 | 0x158 | 0x159 | 0x15c | 0x15e if pre < 2 => {
+                let double = pre == 1;
+                let b = self.fsrc(ins.rm, FpSize::Q);
+                self.put(match ins.op {
+                    0x151 => a64::vfsqrt(double, V0, b),
+                    0x158 => a64::vfp(double, Fp::Add, V0, v, b),
+                    0x159 => a64::vfp(double, Fp::Mul, V0, v, b),
+                    0x15c => a64::vfp(double, Fp::Sub, V0, v, b),
+                    _ => a64::vfp(double, Fp::Div, V0, v, b),
+                });
+                self.put(a64::fmax_across(double, V2, V0));
+                self.put(a64::fcmp(double, V2, V2));
+                self.bail_if_unordered(at, n);
+                self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+            }
+            // The packed smaller and larger (R255): where the first is smaller
+            // (larger) it is taken, else the second, x86's rule for zeros and for
+            // what is not a number; and the host's comparison says an invalid
+            // operation of any that is not a number, as x86 does here.
+            0x15d | 0x15f if pre < 2 => {
+                let double = pre == 1;
+                let b = self.fsrc(ins.rm, FpSize::Q);
+                let (more, less) = if ins.op == 0x15d { (b, v) } else { (v, b) };
+                self.put(a64::vfcm(Fcm::Gt, double, V0, more, less));
+                self.put(a64::bsl(V0, v, b));
+                self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+            }
             // The arithmetic of the low element: the host's, where what it makes is
             // a number.
             0x151 | 0x158 | 0x159 | 0x15c | 0x15e => {
@@ -2556,22 +2590,30 @@ impl Emit<'_> {
             // round); and of what is not a number they say no, which turned is the
             // yes of NEQ, NLT and NLE.
             0x1c2 => {
-                let b = self.fsrc(ins.rm, low);
+                // Of one number, or packed (R255): the same on every element.
+                let packed = pre < 2;
+                let double = if packed { pre == 1 } else { double };
+                let fcm = if packed { a64::vfcm } else { a64::fcm };
+                let b = self.fsrc(ins.rm, if packed { FpSize::Q } else { low });
                 match ins.imm & 3 {
-                    0 => self.put(a64::fcm(Fcm::Eq, double, V0, v, b)),
-                    1 => self.put(a64::fcm(Fcm::Gt, double, V0, b, v)),
-                    2 => self.put(a64::fcm(Fcm::Ge, double, V0, b, v)),
+                    0 => self.put(fcm(Fcm::Eq, double, V0, v, b)),
+                    1 => self.put(fcm(Fcm::Gt, double, V0, b, v)),
+                    2 => self.put(fcm(Fcm::Ge, double, V0, b, v)),
                     // ORD: each is equal to itself.
                     _ => {
-                        self.put(a64::fcm(Fcm::Eq, double, V0, v, v));
-                        self.put(a64::fcm(Fcm::Eq, double, V2, b, b));
+                        self.put(fcm(Fcm::Eq, double, V0, v, v));
+                        self.put(fcm(Fcm::Eq, double, V2, b, b));
                         self.put(a64::vlogic(VLogic::And, V0, V0, V2));
                     }
                 }
                 if matches!(ins.imm, 3..=6) {
                     self.put(a64::vnot(V0, V0));
                 }
-                self.merge_low(double, reg, v, V0);
+                if packed {
+                    self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+                } else {
+                    self.merge_low(double, reg, v, V0);
+                }
             }
             // The blends by a register (R249): each element the operand's where
             // the sign of the same element of the register that chooses is set,
