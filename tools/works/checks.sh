@@ -33,7 +33,6 @@ say() { echo "$*" | tee -a "$OUT/summary.txt"; }
 work() {
     local limit=$1 cpu=$2 options=$3 kind=$4 as=()
     [ "$cpu" = haswell ] && as=(-e R64M_CPU=haswell)
-    # shellcheck disable=SC2086
     perl -e 'alarm shift; exec @ARGV' "$limit" docker run --rm --platform linux/amd64 \
         -v "$BIN":/r:ro -v "$ROOT/tools/works":/t:ro -v "$W":/w \
         -e R64M_CACHE=off -e OPENBLAS_NUM_THREADS=1 -e PYTHONHASHSEED=0 "${as[@]}" \
@@ -50,7 +49,7 @@ same() {
 # The works, timed, one at a time.
 for kind in compress crypto numbers; do
     for cpu in ivy haswell; do
-        t=$(date +%s.%N 2>/dev/null); t=$(python3 -c 'import time; print(time.time())')
+        t=$(python3 -c 'import time; print(time.time())')
         work 1200 $cpu --jit-stats $kind > "$OUT/$cpu-$kind.txt" 2> "$OUT/$cpu-$kind.err"; code=$?
         took=$(python3 -c "import time; print(round(time.time() - $t, 1))")
         same "$kind as $cpu, $took s" $code "$OUT/$cpu-$kind.txt" "$(reference $cpu $kind)"
