@@ -286,3 +286,4 @@ number passes the file's last, a new file is begun.
 - R254: compression, cryptography and numbers as a Haswell (2026-12-11)
 - R255: the translator's packed arithmetic of floats (2026-12-11)
 - R256: AVX's own of 256 bits, to an Ivy Bridge too (2026-12-12)
+- R257: a Haswell's shifts and shuffles of 256 bits (2026-12-12)
