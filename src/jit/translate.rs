@@ -476,6 +476,19 @@ fn is_ymm_own(op: u16) -> bool {
     matches!(op, 0x305 | 0x306 | 0x218 | 0x219)
 }
 
+/// Those that at 256 bits are their instruction of 128 bits on each half (R257):
+/// PSHUFD, the shifts of every element by a constant (and the two by bytes),
+/// PSHUFB, PALIGNR.
+fn is_ymm_lane(op: u16) -> bool {
+    matches!(op, 0x170..=0x173 | 0x200 | 0x30f)
+}
+
+/// A half of a YMM register put in or taken out, of 256 bits alone (R257):
+/// VINSERTF128 and VEXTRACTF128 (AVX's), VINSERTI128 and VEXTRACTI128 (AVX2's).
+fn is_ymm_half(op: u16) -> bool {
+    matches!(op, 0x318 | 0x319 | 0x338 | 0x339)
+}
+
 /// Is this opcode one that is element by element, two vectors into one by one
 /// instruction of the host's (`lanewise`)? The logic of a whole register, the
 /// comparisons, the sums and differences, the smaller and the larger, the layings
@@ -712,8 +725,14 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
                 0x16f | 0x17f => matches!(pp, 1 | 2),
                 _ => false,
             };
-            let avx = moves || matches!(op, 0x114 | 0x115 | 0x154..=0x157) || is_ymm_float(op) && pp < 2 || is_ymm_own(op) && pp == 1;
-            if !(avx || (is_lanewise(op) || op == 0x1d7 || is_broadcast(op)) && crate::cpu::haswell()) {
+            let avx = moves
+                || matches!(op, 0x114 | 0x115 | 0x154..=0x157)
+                || is_ymm_float(op) && pp < 2
+                || (is_ymm_own(op) || matches!(op, 0x318 | 0x319)) && pp == 1;
+            // (R257: those that are each half's, the halves of whole numbers and
+            // VPERM2I128.)
+            let avx2 = is_lanewise(op) || op == 0x1d7 || is_broadcast(op) || (is_ymm_lane(op) || matches!(op, 0x338 | 0x339 | 0x346)) && pp == 1;
+            if !(avx || avx2 && crate::cpu::haswell()) {
                 return None;
             }
             long = true;
@@ -728,7 +747,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             let len = at;
             return Some(Ins { op, len, size: 32, rex: false, reg: 0, rm: Rm::Reg(0), imm: 0, seg: 0, pre: 0, vex: false, v: 0, long: false });
         }
-        if !(general || is_vex(op) || (is_broadcast(op) || is_fma(op)) && crate::cpu::haswell() || long && is_ymm_own(op)) {
+        if !(general || is_vex(op) || (is_broadcast(op) || is_fma(op)) && crate::cpu::haswell() || long && (is_ymm_own(op) || is_ymm_half(op) || op == 0x346)) {
             return None;
         }
         // W: 64 bits for the four with a general register or an integer in
@@ -803,6 +822,8 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
         // register: R249.)
         // (And the two permutes of 256 bits, by which elements or halves: R256.)
         0x170..=0x173 | 0x1c2 | 0x1c6 | 0x30f | 0x322 | 0x344 | 0x34a..=0x34c | 0x305 | 0x306 => (true, 1),
+        // (And the halves of 256 bits, by which half: R257.)
+        0x318 | 0x319 | 0x338 | 0x339 | 0x346 => (true, 1),
         _ if sse => (true, 0),
         // BMI (R247); RORX has its count in a byte.
         0x4f2 | 0x4f3 | 0x4f5 | 0x4f6 | 0x4f7 => (true, 0),
@@ -929,6 +950,8 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
                 op if is_broadcast(op) => false,
                 // VPERMILPD by a byte, VBROADCASTSS and VBROADCASTSD (R256).
                 0x305 | 0x218 | 0x219 => false,
+                // VEXTRACTF128 and VEXTRACTI128 (R257).
+                0x319 | 0x339 => false,
                 // The packed square root has one source; the scalar one keeps the
                 // rest of another.
                 0x151 => pre >= 2,
@@ -2366,6 +2389,148 @@ impl Emit<'_> {
         self.mark_upper(true);
     }
 
+    /// One of `is_ymm_lane` on 128 bits (R257; before it, written where each is
+    /// read): `d` from the first source `a` and the operand `b`, with the host's
+    /// `t` to work in. `d` may be `a` or `b`; `t` is none of them.
+    fn lane(&mut self, ins: &Ins, d: u8, a: u8, b: u8, t: u8) {
+        let by = ins.imm as u8 as u32;
+        match ins.op {
+            // PSHUFD: each element is the operand's element that two bits of the
+            // constant name.
+            0x170 => {
+                let pick = |i: u32| by >> (2 * i) & 3;
+                if (1..4).all(|i| pick(i) == pick(0)) {
+                    self.put(a64::dup_s(d, b, pick(0)));
+                } else {
+                    // Into another register if the operand is the one written.
+                    let to = if b == d { t } else { d };
+                    for i in 0..4 {
+                        self.put(a64::ins_s(to, i, b, pick(i)));
+                    }
+                    if to != d {
+                        self.put(a64::vlogic(VLogic::Orr, d, to, to));
+                    }
+                }
+            }
+            // The shifts of every element by a constant. By the element's width or
+            // more, x86 gives nothing (or, with the sign, the sign everywhere); the
+            // host's instruction has no such count.
+            0x171..=0x173 => {
+                let lane = lane_of(ins.op - 0x170);
+                let bits = 8u32 << lane as u32;
+                match (ins.reg & 7, by) {
+                    (_, 0) if d == b => {}
+                    (_, 0) => self.put(a64::vlogic(VLogic::Orr, d, b, b)),
+                    // The whole register by bytes: to the right (3) what comes in
+                    // at the top is nothing, to the left (7) at the bottom.
+                    (3 | 7, 16..) => self.put(a64::vlogic(VLogic::Eor, d, d, d)),
+                    (3, _) => {
+                        self.put(a64::vlogic(VLogic::Eor, t, t, t));
+                        self.put(a64::ext(d, b, t, by));
+                    }
+                    (7, _) => {
+                        self.put(a64::vlogic(VLogic::Eor, t, t, t));
+                        self.put(a64::ext(d, t, b, 16 - by));
+                    }
+                    (4, _) => self.put(a64::vshift(VShift::Sshr, lane, d, b, by.min(bits - 1))),
+                    (_, _) if by >= bits => self.put(a64::vlogic(VLogic::Eor, d, d, d)),
+                    (2, _) => self.put(a64::vshift(VShift::Ushr, lane, d, b, by)),
+                    _ => self.put(a64::vshift(VShift::Shl, lane, d, b, by)),
+                }
+            }
+            // PSHUFB (R123): each byte is the first source's byte that the low four
+            // bits of the operand's byte name, or nothing if that byte's top bit
+            // is set. The host's table gives nothing for a number of 16 or more:
+            // the bits between are taken out, and the top bit left makes it one.
+            0x200 => {
+                self.put(a64::movi_16b(t, 0x8f));
+                self.put(a64::vlogic(VLogic::And, t, t, b));
+                self.put(a64::tbl(d, a, t));
+            }
+            // PALIGNR (R123): the first source above the operand, as 32 bytes, moved
+            // right by the constant's count of bytes; the lowest 16 are the result.
+            _ => match by {
+                0 if d == b => {}
+                0 => self.put(a64::vlogic(VLogic::Orr, d, b, b)),
+                1..=15 => self.put(a64::ext(d, b, a, by)),
+                16 if d == a => {}
+                16 => self.put(a64::vlogic(VLogic::Orr, d, a, a)),
+                17..=31 => {
+                    self.put(a64::vlogic(VLogic::Eor, t, t, t));
+                    self.put(a64::ext(d, a, t, by - 16));
+                }
+                _ => self.put(a64::vlogic(VLogic::Eor, d, d, d)),
+            },
+        }
+    }
+
+    /// One of `is_ymm_lane` at 256 bits (R257): `lane` on the upper halves, in the
+    /// host's own registers, and on the lower. The operand is all read before
+    /// anything is written; the shifts write the register vvvv names.
+    fn ymm_lane(&mut self, ins: &Ins) {
+        let d = if matches!(ins.op, 0x171..=0x173) { ins.v } else { ins.reg };
+        let b = self.ymm_operand(ins.rm);
+        // (PSHUFB and PALIGNR have a first source.)
+        if matches!(ins.op, 0x200 | 0x30f) {
+            self.upper(true, V0, ins.v);
+        }
+        self.lane(ins, V0, V0, V2, VX);
+        self.upper(false, V0, d);
+        self.lane(ins, d, ins.v, b, V0);
+        self.mark_upper(true);
+    }
+
+    /// VINSERTF128 and VINSERTI128, VEXTRACTF128 and VEXTRACTI128 (R257): the
+    /// half the byte's bit 0 names. What is read is read before anything is
+    /// written.
+    fn ymm_half(&mut self, ins: &Ins) {
+        let (reg, v, high) = (ins.reg, ins.v, ins.imm & 1 == 1);
+        if ins.op & 1 == 0 {
+            // Into the register: the first source with that half the operand's
+            // 128 bits (which behind VEX may be anywhere in memory).
+            self.vex = true;
+            let b = self.fsrc(ins.rm, FpSize::Q);
+            self.vex = false;
+            if high {
+                self.upper(false, b, reg);
+                if reg != v {
+                    self.put(a64::vlogic(VLogic::Orr, reg, v, v));
+                }
+            } else {
+                if reg != v {
+                    self.upper(true, V0, v);
+                    self.upper(false, V0, reg);
+                }
+                if reg != b {
+                    self.put(a64::vlogic(VLogic::Orr, reg, b, b));
+                }
+            }
+        } else {
+            // Out of it: to an XMM register, whose upper half is then nothing, or
+            // to 128 bits of memory.
+            let half = if high {
+                self.upper(true, V0, reg);
+                V0
+            } else {
+                reg
+            };
+            match ins.rm {
+                Rm::Reg(s) => {
+                    if s != half {
+                        self.put(a64::vlogic(VLogic::Orr, s, half, half));
+                    }
+                    self.put(a64::movi_16b(VX, 0));
+                    self.upper(false, VX, s);
+                }
+                Rm::Mem { base, index, disp } => {
+                    let a = self.fplace(base, index, disp, FpSize::Q);
+                    self.fmem_at(FpSize::Q, false, half, a);
+                }
+            }
+        }
+        self.mark_upper(true);
+    }
+
     /// VPERMILPD by a byte and VPERM2F128, of 256 bits (R256). What is read is all
     /// read before anything is written.
     fn ymm_permute(&mut self, ins: &Ins) {
@@ -2539,7 +2704,9 @@ impl Emit<'_> {
             self.vex = false;
             match ins.op {
                 op if is_ymm_float(op) => self.ymm_float(ins, at, n),
-                0x305 | 0x306 => self.ymm_permute(ins),
+                op if is_ymm_lane(op) => self.ymm_lane(ins),
+                op if is_ymm_half(op) => self.ymm_half(ins),
+                0x305 | 0x306 | 0x346 => self.ymm_permute(ins),
                 op if is_lanewise(op) || op == 0x1d7 || is_broadcast(op) || matches!(op, 0x218 | 0x219) => self.ymm_op(ins),
                 _ => self.ymm_move(ins),
             }
@@ -2924,19 +3091,7 @@ impl Emit<'_> {
             // bits of the constant name.
             0x170 => {
                 let b = self.fsrc(ins.rm, FpSize::Q);
-                let pick = |i: u32| ins.imm as u32 >> (2 * i) & 3;
-                if (1..4).all(|i| pick(i) == pick(0)) {
-                    self.put(a64::dup_s(reg, b, pick(0)));
-                } else {
-                    // Into another register if the operand is the one written.
-                    let to = if b == reg { V0 } else { reg };
-                    for i in 0..4 {
-                        self.put(a64::ins_s(to, i, b, pick(i)));
-                    }
-                    if to != reg {
-                        self.put(a64::vlogic(VLogic::Orr, reg, to, to));
-                    }
-                }
+                self.lane(ins, reg, v, b, V0);
             }
             // SHUFPS: two elements of the register named by the constant, then two
             // of the operand. The odd ones of both and the even ones of both are one
@@ -2973,28 +3128,7 @@ impl Emit<'_> {
                 let Rm::Reg(s) = ins.rm else { unreachable!("a shift of memory was read") };
                 let d = if ins.vex { v } else { s };
                 written = Some(d);
-                let lane = lane_of(ins.op - 0x170);
-                let bits = 8u32 << lane as u32;
-                let by = ins.imm as u8 as u32;
-                match (ins.reg & 7, by) {
-                    (_, 0) if d == s => {}
-                    (_, 0) => self.put(a64::vlogic(VLogic::Orr, d, s, s)),
-                    // The whole register by bytes: to the right (3) what comes in
-                    // at the top is nothing, to the left (7) at the bottom.
-                    (3 | 7, 16..) => self.put(a64::vlogic(VLogic::Eor, d, d, d)),
-                    (3, _) => {
-                        self.put(a64::vlogic(VLogic::Eor, V0, V0, V0));
-                        self.put(a64::ext(d, s, V0, by));
-                    }
-                    (7, _) => {
-                        self.put(a64::vlogic(VLogic::Eor, V0, V0, V0));
-                        self.put(a64::ext(d, V0, s, 16 - by));
-                    }
-                    (4, _) => self.put(a64::vshift(VShift::Sshr, lane, d, s, by.min(bits - 1))),
-                    (_, _) if by >= bits => self.put(a64::vlogic(VLogic::Eor, d, d, d)),
-                    (2, _) => self.put(a64::vshift(VShift::Ushr, lane, d, s, by)),
-                    _ => self.put(a64::vshift(VShift::Shl, lane, d, s, by)),
-                }
+                self.lane(ins, d, d, s, V0);
             }
             // PSHUFB (R123): each byte of the register is the first source's byte
             // that the low four bits of the operand's byte name, or nothing if that
@@ -3003,9 +3137,7 @@ impl Emit<'_> {
             // it one.
             0x200 => {
                 let b = self.fsrc(ins.rm, FpSize::Q);
-                self.put(a64::movi_16b(V0, 0x8f));
-                self.put(a64::vlogic(VLogic::And, V0, V0, b));
-                self.put(a64::tbl(reg, v, V0));
+                self.lane(ins, reg, v, b, V0);
             }
             // PINSRD and PINSRQ (R204): a general register or an integer in memory
             // into the element the constant names, the rest the first source's.
@@ -3020,16 +3152,7 @@ impl Emit<'_> {
             // right by the constant's count of bytes; the lowest 16 are the result.
             0x30f => {
                 let b = self.fsrc(ins.rm, FpSize::Q);
-                match ins.imm as u8 as u32 {
-                    0 => self.put(a64::vlogic(VLogic::Orr, reg, b, b)),
-                    by @ 1..=15 => self.put(a64::ext(reg, b, v, by)),
-                    16 => self.put(a64::vlogic(VLogic::Orr, reg, v, v)),
-                    by @ 17..=31 => {
-                        self.put(a64::vlogic(VLogic::Eor, V0, V0, V0));
-                        self.put(a64::ext(reg, v, V0, by - 16));
-                    }
-                    _ => self.put(a64::vlogic(VLogic::Eor, reg, reg, reg)),
-                }
+                self.lane(ins, reg, v, b, V0);
             }
             // AES's four (R125). A round of x86's is the rows moved, the bytes
             // changed, the columns mixed, then the key; the host's instruction is

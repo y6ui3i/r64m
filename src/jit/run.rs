@@ -3482,13 +3482,199 @@ mod tests {
     }
 
     #[test]
+    fn shifts_and_shuffles_of_256_bits() {
+        // R257. Of 256 bits, held to the interpreter: the shifts by a constant
+        // (every field translated, at counts below, at and above each width),
+        // VPSHUFD, VPSHUFB, VPALIGNR, the halves put in and taken out, and
+        // VPERM2I128; of registers every way they can be one, of the upper eight,
+        // and with the operand in memory. As an Ivy Bridge the two of AVX's own.
+        use crate::jit::translate::translate;
+        let data: Vec<u8> = (0..64u8).map(|i| 0x35 ^ i.wrapping_mul(29)).collect();
+        let set = |c: &mut Cpu| {
+            c.reg[RSI] = DATA;
+            for i in 0..32 {
+                c.xmm[i] = telling(i as u64 + 1);
+                c.ymm[i] = telling(i as u64 + 101);
+            }
+        };
+        let forms3 = [(1, 2, Ok(3)), (1, 1, Ok(3)), (1, 2, Ok(1)), (1, 1, Ok(1)), (1, 2, Ok(2)), (9, 10, Ok(11)), (1, 2, Err(8))];
+        let forms2 = [(1, Ok(2)), (1, Ok(1)), (9, Ok(12)), (3, Err(8))];
+        for haswell in [false, true] {
+            crate::cpu::HASWELL_HERE.with(|h| h.set(haswell));
+            let mut code = Vec::new();
+            let mut programs = Vec::new();
+            let mut add = |form: Vec<u8>, byte: Option<u8>| {
+                programs.push(CODE + code.len() as u64);
+                code.extend(form);
+                code.extend(byte);
+                code.extend([0x0f, 0x05]);
+            };
+            if haswell {
+                for (op, fields) in [(0x71, &[2, 4, 6][..]), (0x72, &[2, 4, 6]), (0x73, &[2, 3, 6, 7])] {
+                    for &field in fields {
+                        for by in [0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255] {
+                            for (v, rm) in [(1, Ok(2)), (1, Ok(1)), (9, Ok(12))] {
+                                add(vex3(1, 1, true, op, field, v, rm), Some(by));
+                            }
+                        }
+                    }
+                }
+                for byte in [0x00, 0x55, 0xaa, 0xff, 0x1b, 0xe4, 0x4e, 0xb1, 0x93, 0x39, 0xc6] {
+                    for (reg, rm) in forms2 {
+                        add(vex3(1, 1, true, 0x70, reg, 0, rm), Some(byte));
+                    }
+                }
+                for (reg, v, rm) in forms3 {
+                    add(vex3(2, 1, true, 0x00, reg, v, rm), None);
+                }
+                for byte in [0, 1, 5, 8, 15, 16, 17, 24, 31, 32, 33, 255] {
+                    for (reg, v, rm) in forms3 {
+                        add(vex3(3, 1, true, 0x0f, reg, v, rm), Some(byte));
+                    }
+                }
+                for byte in [0x00, 0x01, 0x02, 0x03, 0x20, 0x31, 0x13, 0x08, 0x80, 0x88, 0xf5] {
+                    for (reg, v, rm) in forms3 {
+                        add(vex3(3, 1, true, 0x46, reg, v, rm), Some(byte));
+                    }
+                }
+            }
+            for (put, take) in if haswell { vec![(0x18, 0x19), (0x38, 0x39)] } else { vec![(0x18, 0x19)] } {
+                for byte in [0, 1, 2, 3, 0xfe] {
+                    for (reg, v, rm) in forms3 {
+                        add(vex3(3, 1, true, put, reg, v, rm), Some(byte));
+                    }
+                    for (reg, rm) in forms2 {
+                        add(vex3(3, 1, true, take, reg, 0, rm), Some(byte));
+                    }
+                }
+            }
+            for check in [true, false] {
+                let mut m = guest(&code, &data);
+                let mut jit = Jit::new(check, 1).unwrap();
+                for &rip in &programs {
+                    assert_eq!(translate(&m, rip, false).map(|b| b.starts.len()), Some(1), "at {:#x}", rip - CODE);
+                    both(&mut jit, &mut m, rip, &set);
+                }
+                assert!(jit.stats.entered as usize >= programs.len());
+            }
+        }
+        // Said outright, as a Haswell. vpshufd ymm1, ymm2, 0x1b: each half's four
+        // turned round. vpsrldq ymm3, ymm2, 4: each half four bytes down.
+        // vpslld ymm4, ymm2, 8. vextracti128 xmm5, ymm2, 1. vinserti128 ymm6,
+        // ymm2, xmm7, 0. vpalignr ymm8, ymm2, ymm7, 8: the operand's upper eight
+        // bytes of each half, then the first source's lower.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let code = [
+            &[0xc5, 0xfd, 0x70, 0xca, 0x1b][..],
+            &[0xc5, 0xe5, 0x73, 0xda, 0x04],
+            &[0xc5, 0xdd, 0x72, 0xf2, 0x08],
+            &[0xc4, 0xe3, 0x7d, 0x39, 0xd5, 0x01],
+            &[0xc4, 0xe3, 0x6d, 0x38, 0xf7, 0x00],
+            &[0xc4, 0x63, 0x6d, 0x0f, 0xc7, 0x08],
+            &[0x0f, 0x05],
+        ]
+        .concat();
+        let (c, _) = checked(&code, &[], &|c| {
+            (c.xmm[4], c.xmm[5], c.ymm[4], c.ymm[5]) = (0x2222_2222_1111_1111, 0x4444_4444_3333_3333, 0x6666_6666_5555_5555, 0x8888_8888_7777_7777);
+            (c.xmm[14], c.xmm[15], c.ymm[14], c.ymm[15]) = (0xa1a1_a1a1_a0a0_a0a0, 0xa3a3_a3a3_a2a2_a2a2, 0xa5a5_a5a5_a4a4_a4a4, 0xa7a7_a7a7_a6a6_a6a6);
+            (c.xmm[10], c.xmm[11], c.ymm[10], c.ymm[11]) = (9, 9, 9, 9);
+        });
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+        assert_eq!([c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3]], [0x3333_3333_4444_4444, 0x1111_1111_2222_2222, 0x7777_7777_8888_8888, 0x5555_5555_6666_6666]);
+        assert_eq!([c.xmm[6], c.xmm[7], c.ymm[6], c.ymm[7]], [0x3333_3333_2222_2222, 0x0000_0000_4444_4444, 0x7777_7777_6666_6666, 0x0000_0000_8888_8888]);
+        assert_eq!([c.xmm[8], c.xmm[9], c.ymm[8], c.ymm[9]], [0x2222_2200_1111_1100, 0x4444_4400_3333_3300, 0x6666_6600_5555_5500, 0x8888_8800_7777_7700]);
+        assert_eq!([c.xmm[10], c.xmm[11], c.ymm[10], c.ymm[11]], [0x6666_6666_5555_5555, 0x8888_8888_7777_7777, 0, 0]);
+        assert_eq!([c.xmm[12], c.xmm[13], c.ymm[12], c.ymm[13]], [0xa1a1_a1a1_a0a0_a0a0, 0xa3a3_a3a3_a2a2_a2a2, 0x6666_6666_5555_5555, 0x8888_8888_7777_7777]);
+        assert_eq!([c.xmm[16], c.xmm[17], c.ymm[16], c.ymm[17]], [0xa3a3_a3a3_a2a2_a2a2, 0x2222_2222_1111_1111, 0xa7a7_a7a7_a6a6_a6a6, 0x6666_6666_5555_5555]);
+        assert_eq!(c.in_use, 6);
+    }
+
+    #[test]
+    fn of_r257_what_is_a_haswells_what_is_not_translated_and_what_faults() {
+        // R257. VINSERTF128 and VEXTRACTF128 begin a block for an Ivy Bridge;
+        // the shifts and the shuffles of 256 bits, the halves of whole numbers
+        // and VPERM2I128 for a Haswell alone. To neither: the halves at 128 bits
+        // or with W, VEXTRACTF128 with a first source named, a field of the
+        // shifts that is no instruction, a shift of memory, VPSHUFHW of 256 bits,
+        // VPSHUFD with a first source named.
+        use crate::jit::translate::translate;
+        let begun = |code: &[u8]| translate(&guest(code, &[]), CODE, false).is_some();
+        let avx: [&[u8]; 3] = [&[0xc4, 0xe3, 0x6d, 0x18, 0xcb, 0x01], &[0xc4, 0xe3, 0x7d, 0x19, 0xca, 0x01], &[0xc4, 0xe3, 0x7d, 0x19, 0x0e, 0x01]];
+        let haswells: [&[u8]; 9] = [
+            &[0xc5, 0xf5, 0x72, 0xd2, 0x03],
+            &[0xc5, 0xf5, 0x73, 0xda, 0x03],
+            &[0xc5, 0xf5, 0x71, 0xe2, 0x03],
+            &[0xc5, 0xfd, 0x70, 0xca, 0x1b],
+            &[0xc4, 0xe2, 0x6d, 0x00, 0xcb],
+            &[0xc4, 0xe3, 0x6d, 0x0f, 0xcb, 0x04],
+            &[0xc4, 0xe3, 0x6d, 0x38, 0xcb, 0x01],
+            &[0xc4, 0xe3, 0x7d, 0x39, 0xca, 0x01],
+            &[0xc4, 0xe3, 0x6d, 0x46, 0xcb, 0x20],
+        ];
+        let neither: [&[u8]; 9] = [
+            &[0xc4, 0xe3, 0x69, 0x18, 0xcb, 0x01],
+            &[0xc4, 0xe3, 0x79, 0x19, 0xca, 0x01],
+            &[0xc4, 0xe3, 0x69, 0x38, 0xcb, 0x01],
+            &[0xc4, 0xe3, 0xed, 0x38, 0xcb, 0x01],
+            &[0xc4, 0xe3, 0x6d, 0x19, 0xca, 0x01],
+            &[0xc5, 0xf5, 0x72, 0xca, 0x03],
+            &[0xc5, 0xf5, 0x72, 0x16, 0x03],
+            &[0xc5, 0xfe, 0x70, 0xca, 0x1b],
+            &[0xc5, 0xf5, 0x70, 0xca, 0x1b],
+        ];
+        for haswell in [false, true] {
+            crate::cpu::HASWELL_HERE.with(|h| h.set(haswell));
+            for code in avx {
+                assert!(begun(code), "{code:02x?}");
+            }
+            for code in haswells {
+                assert_eq!(begun(code), haswell, "{code:02x?}");
+            }
+            for code in neither {
+                assert!(!begun(code), "{code:02x?}");
+            }
+        }
+        // Each that reads memory, at memory the guest has not: the fault is the
+        // guest's at the instruction, the registers and their upper halves as they
+        // were. vpshufd ymm1, [rsi], 0x1b; vpshufb ymm1, ymm2, [rsi]; vpalignr
+        // ymm1, ymm2, [rsi], 4; vinserti128 ymm1, ymm2, [rsi], 1; vinsertf128
+        // ymm1, ymm2, [rsi], 0; and the store of vextracti128 [rsi], ymm1, 1.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let cases: [(&[u8], u64, Access); 6] = [
+            (&[0xc5, 0xfd, 0x70, 0x0e, 0x1b], 16, Access::Read),
+            (&[0xc4, 0xe2, 0x6d, 0x00, 0x0e], 16, Access::Read),
+            (&[0xc4, 0xe3, 0x6d, 0x0f, 0x0e, 0x04], 16, Access::Read),
+            (&[0xc4, 0xe3, 0x6d, 0x38, 0x0e, 0x01], 0, Access::Read),
+            (&[0xc4, 0xe3, 0x6d, 0x18, 0x0e, 0x00], 0, Access::Read),
+            (&[0xc4, 0xe3, 0x7d, 0x39, 0x0e, 0x01], 0, Access::Write),
+        ];
+        for (one, before, access) in cases {
+            let mut code = one.to_vec();
+            code.extend([0x0f, 0x05]);
+            for exact in [true, false] {
+                let mut m = guest(&code, &[0xaa; 4096]);
+                let mut jit = Jit::new(exact, 1).unwrap();
+                let mut c = Cpu::new(CODE, DATA + 4096);
+                c.reg[RSI] = DATA + 16384 - before;
+                (c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3], c.xmm[4], c.ymm[4]) = (1, 2, 3, 4, 5, 6);
+                let Event::Stop(stop) = jit.run(&mut c, &mut m) else { panic!("it went on") };
+                assert_eq!(stop, Stop::Fault(crate::mem::Fault::at(c.reg[RSI], access)), "{one:02x?}");
+                assert_eq!((c.rip, c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3], c.xmm[4], c.ymm[4]), (CODE, 1, 2, 3, 4, 5, 6), "{one:02x?}");
+                assert_eq!(jit.stats.faults, 1, "{one:02x?}: the block ran into it");
+            }
+        }
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
+    #[test]
     fn of_r256_what_is_an_ivy_bridges_what_is_not_translated_and_what_faults() {
         // R256. AVX's own of 256 bits begin a block for an Ivy Bridge: the moves,
         // VZEROUPPER, the logic of floats, the arithmetic, the permutes, the
         // broadcasts from memory. Those of whole numbers do not, nor the broadcasts
         // from a register; and to either CPU not the comparisons of 256 bits, a
         // scalar one that says 256, VPERMILPD of 128 bits or with a first source
-        // named, VPERM2F128 of 128 bits, VPERM2I128, VBROADCASTSS of 128 bits.
+        // named, VPERM2F128 of 128 bits, VBROADCASTSS of 128 bits. (VPERM2I128
+        // is a Haswell's since R257.)
         use crate::jit::translate::translate;
         let begun = |code: &[u8]| translate(&guest(code, &[]), CODE, false).is_some();
         let avx: [&[u8]; 9] = [
@@ -3502,14 +3688,14 @@ mod tests {
             &[0xc4, 0xe3, 0x6d, 0x06, 0xcb, 0x20],
             &[0xc4, 0xe2, 0x7d, 0x19, 0x0e],
         ];
-        let haswells: [&[u8]; 4] = [&[0xc5, 0xed, 0xef, 0xcb], &[0xc5, 0xed, 0xfe, 0xcb], &[0xc4, 0xe2, 0x7d, 0x18, 0xca], &[0xc4, 0xe2, 0x7d, 0x19, 0xca]];
-        let neither: [&[u8]; 8] = [
+        let haswells: [&[u8]; 5] =
+            [&[0xc5, 0xed, 0xef, 0xcb], &[0xc5, 0xed, 0xfe, 0xcb], &[0xc4, 0xe2, 0x7d, 0x18, 0xca], &[0xc4, 0xe2, 0x7d, 0x19, 0xca], &[0xc4, 0xe3, 0x6d, 0x46, 0xcb, 0x20]];
+        let neither: [&[u8]; 7] = [
             &[0xc5, 0xed, 0xc2, 0xcb, 0x01],
             &[0xc5, 0xef, 0x59, 0xcb],
             &[0xc4, 0xe3, 0x79, 0x05, 0xca, 0x01],
             &[0xc4, 0xe3, 0x6d, 0x05, 0xca, 0x01],
             &[0xc4, 0xe3, 0x69, 0x06, 0xcb, 0x20],
-            &[0xc4, 0xe3, 0x6d, 0x46, 0xcb, 0x20],
             &[0xc4, 0xe2, 0x79, 0x18, 0x0e],
             &[0xc4, 0xe3, 0xfd, 0x05, 0xca, 0x01],
         ];
