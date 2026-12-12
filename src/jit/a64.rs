@@ -1180,7 +1180,7 @@ mod tests {
         for (ours, theirs, name) in cases {
             assert_eq!(ours, theirs, "{name}: {ours:08x}, the assembler {theirs:08x}");
         }
-        assert_eq!(cases.len(), 333);
+        assert_eq!(cases.len(), 339);
     }
 
     #[test]

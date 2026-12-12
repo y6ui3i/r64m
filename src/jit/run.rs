@@ -4042,7 +4042,7 @@ mod tests {
     #[test]
     fn of_r249_what_is_not_translated_and_what_faults() {
         // R249. LDMXCSR, STMXCSR's field with a register, a packed comparison past
-        // the eight (the packed eight are translated since R255), the 24 more behind VEX, the blends of 256 bits and the legacy three's
+        // the eight (the packed eight are translated since R255), the 24 more behind VEX and the legacy three's
         // opcodes behind VEX begin no block. Each that reads or writes memory, at
         // memory neither the guest nor the host has: the fault is the guest's at
         // the instruction, the registers as they were.
@@ -4051,7 +4051,8 @@ mod tests {
         assert!(begun(&[0x0f, 0xae, 0x5e, 0x08]));
         assert!(begun(&[0xf2, 0x0f, 0xc2, 0xca, 7]));
         assert!(begun(&[0xc4, 0xe3, 0x69, 0x4b, 0xcb, 0x40]));
-        let not: [&[u8]; 9] = [
+        // (VBLENDVPD of 256 bits was here until R258, which has it.)
+        let not: [&[u8]; 8] = [
             &[0x0f, 0xae, 0x56, 0x08],
             &[0xc5, 0xf8, 0xae, 0x56, 0x08],
             &[0x0f, 0xae, 0xd8],
@@ -4059,7 +4060,6 @@ mod tests {
             &[0x66, 0x0f, 0xc2, 0xca, 8],
             &[0xf2, 0x0f, 0xc2, 0xca, 8],
             &[0xc5, 0xeb, 0xc2, 0xcb, 8],
-            &[0xc4, 0xe3, 0x6d, 0x4b, 0xcb, 0x40],
             &[0xc4, 0xe2, 0x69, 0x15, 0xcb],
         ];
         for code in not {
