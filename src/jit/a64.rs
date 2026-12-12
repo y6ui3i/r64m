@@ -459,6 +459,17 @@ pub fn vfp(double: bool, op: Fp, rd: u8, rn: u8, rm: u8) -> u32 {
     base | ty(double) | r(rm) << 16 | r(rn) << 5 | r(rd)
 }
 
+/// FMLA and FMLS on every element (R258): `rd` and `rn` times `rm`, rounded once;
+/// with `minus`, `rd` less that product.
+pub fn vfmla(double: bool, minus: bool, rd: u8, rn: u8, rm: u8) -> u32 {
+    0x4e20_cc00 | (minus as u32) << 23 | ty(double) | r(rm) << 16 | r(rn) << 5 | r(rd)
+}
+
+/// The sign of every element turned.
+pub fn vfneg(double: bool, rd: u8, rn: u8) -> u32 {
+    0x6ea0_f800 | ty(double) | r(rn) << 5 | r(rd)
+}
+
 /// The square root of every element.
 pub fn vfsqrt(double: bool, rd: u8, rn: u8) -> u32 {
     0x6ea1_f800 | ty(double) | r(rn) << 5 | r(rd)
@@ -1150,6 +1161,13 @@ mod tests {
             (vfp(false, Fp::Div, 16, 1, 17), 0x6e31fc30, "fdiv v16.4s, v1.4s, v17.4s"),
             (vfsqrt(true, 16, 17), 0x6ee1fa30, "fsqrt v16.2d, v17.2d"),
             (vfsqrt(false, 16, 17), 0x6ea1fa30, "fsqrt v16.4s, v17.4s"),
+            // R258 (Apple clang, 2026-12-12).
+            (vfmla(true, false, 1, 2, 3), 0x4e63cc41, "fmla v1.2d, v2.2d, v3.2d"),
+            (vfmla(false, false, 1, 2, 3), 0x4e23cc41, "fmla v1.4s, v2.4s, v3.4s"),
+            (vfmla(true, true, 1, 2, 3), 0x4ee3cc41, "fmls v1.2d, v2.2d, v3.2d"),
+            (vfmla(false, true, 1, 2, 3), 0x4ea3cc41, "fmls v1.4s, v2.4s, v3.4s"),
+            (vfneg(true, 1, 2), 0x6ee0f841, "fneg v1.2d, v2.2d"),
+            (vfneg(false, 1, 2), 0x6ea0f841, "fneg v1.4s, v2.4s"),
             (vfcm(Fcm::Eq, true, 16, 1, 17), 0x4e71e430, "fcmeq v16.2d, v1.2d, v17.2d"),
             (vfcm(Fcm::Ge, false, 16, 1, 17), 0x6e31e430, "fcmge v16.4s, v1.4s, v17.4s"),
             (vfcm(Fcm::Gt, true, 16, 1, 17), 0x6ef1e430, "fcmgt v16.2d, v1.2d, v17.2d"),
@@ -1162,7 +1180,7 @@ mod tests {
         for (ours, theirs, name) in cases {
             assert_eq!(ours, theirs, "{name}: {ours:08x}, the assembler {theirs:08x}");
         }
-        assert_eq!(cases.len(), 333);
+        assert_eq!(cases.len(), 339);
     }
 
     #[test]

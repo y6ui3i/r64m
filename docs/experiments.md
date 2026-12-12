@@ -287,3 +287,4 @@ number passes the file's last, a new file is begun.
 - R255: the translator's packed arithmetic of floats (2026-12-11)
 - R256: AVX's own of 256 bits, to an Ivy Bridge too (2026-12-12)
 - R257: a Haswell's shifts and shuffles of 256 bits (2026-12-12)
+- R258: the packed FMAs, and the blends by a register of 256 bits (2026-12-12)

@@ -446,6 +446,15 @@ fn is_fma(op: u16) -> bool {
     matches!(op, 0x290..=0x2bf) && op & 9 == 9
 }
 
+/// The FMAs of every element (R258): 8, Ah, Ch and Eh in the low half of the
+/// opcode (as `is_fma`'s four, one less), and 6 and 7, which take the addend off
+/// in every other element and add it in the rest (VFMADDSUB: off in the even
+/// ones; VFMSUBADD: in the odd). A Haswell's, behind VEX alone, at 128 bits and
+/// at 256.
+fn is_fma_packed(op: u16) -> bool {
+    matches!(op, 0x290..=0x2bf) && matches!(op & 0xf, 6 | 7 | 8 | 0xa | 0xc | 0xe)
+}
+
 /// BMI1 and BMI2 as the translator has them (R247), by the opcode behind VEX and
 /// its pp: ANDN; BLSR, BLSMSK and BLSI; BZHI (PEXT and PDEP, with F3h and F2h,
 /// are the interpreter's); MULX; BEXTR, SHLX, SARX and SHRX; RORX.
@@ -634,7 +643,7 @@ fn sse_with(op: u16, pre: u8) -> bool {
 /// the arithmetic and the conversions, which test their result with them (ADR 0015,
 /// point 2), and the smaller and the larger, which are a comparison?
 fn sse_spends_flags(op: u16) -> bool {
-    matches!(op, 0x12c | 0x151 | 0x158..=0x15a | 0x15c..=0x15f) || is_fma(op)
+    matches!(op, 0x12c | 0x151 | 0x158..=0x15a | 0x15c..=0x15f) || is_fma(op) || is_fma_packed(op)
 }
 
 /// Reads the instruction at `rip` from its bytes, if it is one of those translated.
@@ -728,10 +737,16 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             let avx = moves
                 || matches!(op, 0x114 | 0x115 | 0x154..=0x157)
                 || is_ymm_float(op) && pp < 2
-                || (is_ymm_own(op) || matches!(op, 0x318 | 0x319)) && pp == 1;
+                || (is_ymm_own(op) || matches!(op, 0x318 | 0x319)) && pp == 1
+                // (R258: the blends of floats by a register.)
+                || matches!(op, 0x34a | 0x34b) && pp == 1;
             // (R257: those that are each half's, the halves of whole numbers and
             // VPERM2I128.)
-            let avx2 = is_lanewise(op) || op == 0x1d7 || is_broadcast(op) || (is_ymm_lane(op) || matches!(op, 0x338 | 0x339 | 0x346)) && pp == 1;
+            // (R258: the FMAs of every element, and the blend of bytes.)
+            let avx2 = is_lanewise(op)
+                || op == 0x1d7
+                || is_broadcast(op)
+                || (is_ymm_lane(op) || matches!(op, 0x338 | 0x339 | 0x346 | 0x34c) || is_fma_packed(op)) && pp == 1;
             if !(avx || avx2 && crate::cpu::haswell()) {
                 return None;
             }
@@ -747,7 +762,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             let len = at;
             return Some(Ins { op, len, size: 32, rex: false, reg: 0, rm: Rm::Reg(0), imm: 0, seg: 0, pre: 0, vex: false, v: 0, long: false });
         }
-        if !(general || is_vex(op) || (is_broadcast(op) || is_fma(op)) && crate::cpu::haswell() || long && (is_ymm_own(op) || is_ymm_half(op) || op == 0x346)) {
+        if !(general || is_vex(op) || (is_broadcast(op) || is_fma(op) || is_fma_packed(op)) && crate::cpu::haswell() || long && (is_ymm_own(op) || is_ymm_half(op) || op == 0x346)) {
             return None;
         }
         // W: 64 bits for the four with a general register or an integer in
@@ -755,7 +770,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
         // register); before any other it is the interpreter's.
         if !general && b == 0xc4 && last & 0x80 != 0 {
             // (And an FMA's, where it says doubles: R248.)
-            if !(matches!(op, 0x12a | 0x12c | 0x16e) || op == 0x17e && last & 3 == 1 || is_fma(op)) {
+            if !(matches!(op, 0x12a | 0x12c | 0x16e) || op == 0x17e && last & 3 == 1 || is_fma(op) || is_fma_packed(op)) {
                 return None;
             }
             rex |= 8;
@@ -2389,6 +2404,134 @@ impl Emit<'_> {
         self.mark_upper(true);
     }
 
+    /// The addend of an FMA of every element (R258), `z`, into the host's `acc`
+    /// (which may be `z`), with `t` to work in: as it is, or with its sign turned
+    /// in the elements whose bit of `turned` is set (bit 0 the even ones, bit 1
+    /// the odd), for the forms that take the addend off. Before it, as R248: an
+    /// addend that is not a number in any element is the interpreter's, before the
+    /// host is asked (of nothing times infinity and such an addend the host says
+    /// an invalid operation, and x86 does not: R234).
+    fn fma_addend(&mut self, double: bool, turned: u8, acc: u8, z: u8, t: u8, at: u64, n: usize) {
+        self.put(a64::fmax_across(double, t, z));
+        self.put(a64::fcmp(double, t, t));
+        self.bail_if_unordered(at, n);
+        match turned {
+            0 => {
+                if acc != z {
+                    self.put(a64::vlogic(VLogic::Orr, acc, z, z));
+                }
+            }
+            3 => self.put(a64::vfneg(double, acc, z)),
+            _ => {
+                self.put(a64::vfneg(double, t, z));
+                if acc != z {
+                    self.put(a64::vlogic(VLogic::Orr, acc, z, z));
+                }
+                let first = (turned == 2) as u32;
+                if double {
+                    self.put(a64::ins_d(acc, first, t, first));
+                } else {
+                    for i in [first, first + 2] {
+                        self.put(a64::ins_s(acc, i, t, i));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The product of `x` and `y` added to the addend in `acc`, or with `minus`
+    /// taken off it, rounded once in every element; and what is made is a number
+    /// in every element, or the instruction is the interpreter's.
+    fn fma_made(&mut self, double: bool, minus: bool, acc: u8, x: u8, y: u8, t: u8, at: u64, n: usize) {
+        self.put(a64::vfmla(double, minus, acc, x, y));
+        self.put(a64::fmax_across(double, t, acc));
+        self.put(a64::fcmp(double, t, t));
+        self.bail_if_unordered(at, n);
+    }
+
+    /// The FMAs of every element (R258), at 128 bits and at 256: the host's FMLA
+    /// and FMLS, which add a product to a register and take it off, rounding once
+    /// as x86's do. The opcode's high half says which two are multiplied and
+    /// which is the addend, as for one number (R248); its low half whether the
+    /// product is taken off (FMLS: the two "negated" ones) and where the addend's
+    /// sign is turned first. Everything is made in the host's own registers, and
+    /// is a number in every element, before anything of the guest's is written.
+    fn fma_packed(&mut self, ins: &Ins, at: u64, n: usize) {
+        let (reg, v, double) = (ins.reg, ins.v, ins.size == 64);
+        // 0, 1 and 2: the register written, vvvv's, the operand.
+        let (x, y, z) = match ins.op >> 4 & 0xf {
+            9 => (0, 2, 1),
+            0xa => (1, 0, 2),
+            _ => (1, 2, 0),
+        };
+        let (minus, turned) = match ins.op & 0xf {
+            6 => (false, 1),
+            7 => (false, 2),
+            8 => (false, 0),
+            0xa => (false, 3),
+            0xc => (true, 0),
+            _ => (true, 3),
+        };
+        if !ins.long {
+            let c = self.fsrc(ins.rm, FpSize::Q);
+            let of = [reg, v, c];
+            self.fma_addend(double, turned, V0, of[z], V2, at, n);
+            self.fma_made(double, minus, V0, of[x], of[y], V2, at, n);
+            self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+            return;
+        }
+        let b = self.ymm_operand(ins.rm);
+        let low = [reg, v, b];
+        // The upper halves: the operand's is in V2. Where it is the addend, the
+        // sum is made there, and the other two are read after the addend is
+        // ready (V0 is what it is worked in); else the addend is read into V0
+        // and the other of the two multiplied into VX.
+        let upper = if z == 2 {
+            self.fma_addend(double, turned, V2, V2, V0, at, n);
+            self.upper(true, V0, low[x]);
+            self.upper(true, VX, low[y]);
+            self.fma_made(double, minus, V2, V0, VX, V0, at, n);
+            V2
+        } else {
+            self.upper(true, V0, low[z]);
+            self.fma_addend(double, turned, V0, V0, VX, at, n);
+            let other = if x == 2 { y } else { x };
+            self.upper(true, VX, low[other]);
+            let (hx, hy) = if x == 2 { (V2, VX) } else { (VX, V2) };
+            self.fma_made(double, minus, V0, hx, hy, VX, at, n);
+            V0
+        };
+        // The lower halves, into the one of V0 and V2 that is free now.
+        let lower = if upper == V2 { V0 } else { V2 };
+        self.fma_addend(double, turned, lower, low[z], VX, at, n);
+        self.fma_made(double, minus, lower, low[x], low[y], VX, at, n);
+        self.put(a64::vlogic(VLogic::Orr, reg, lower, lower));
+        self.upper(false, upper, reg);
+        self.mark_upper(true);
+    }
+
+    /// The blends by a register at 256 bits (R258): R249's on each half. Both
+    /// halves are made before either is written.
+    fn ymm_blend(&mut self, ins: &Ins) {
+        let (reg, v, by) = (ins.reg, ins.v, ins.imm as u8 >> 4);
+        let lane = match ins.op {
+            0x34c => Lane::B,
+            0x34a => Lane::S,
+            _ => Lane::D,
+        };
+        let sign = (8 << lane as u32) - 1;
+        let b = self.ymm_operand(ins.rm);
+        self.upper(true, V0, by);
+        self.put(a64::vshift(VShift::Sshr, lane, V0, V0, sign));
+        self.upper(true, VX, v);
+        self.put(a64::bsl(V0, V2, VX));
+        self.put(a64::vshift(VShift::Sshr, lane, VX, by, sign));
+        self.put(a64::bsl(VX, b, v));
+        self.put(a64::vlogic(VLogic::Orr, reg, VX, VX));
+        self.upper(false, V0, reg);
+        self.mark_upper(true);
+    }
+
     /// One of `is_ymm_lane` on 128 bits (R257; before it, written where each is
     /// read): `d` from the first source `a` and the operand `b`, with the host's
     /// `t` to work in. `d` may be `a` or `b`; `t` is none of them.
@@ -2706,6 +2849,8 @@ impl Emit<'_> {
                 op if is_ymm_float(op) => self.ymm_float(ins, at, n),
                 op if is_ymm_lane(op) => self.ymm_lane(ins),
                 op if is_ymm_half(op) => self.ymm_half(ins),
+                op if is_fma_packed(op) => self.fma_packed(ins, at, n),
+                0x34a..=0x34c => self.ymm_blend(ins),
                 0x305 | 0x306 | 0x346 => self.ymm_permute(ins),
                 op if is_lanewise(op) || op == 0x1d7 || is_broadcast(op) || matches!(op, 0x218 | 0x219) => self.ymm_op(ins),
                 _ => self.ymm_move(ins),
@@ -2909,6 +3054,8 @@ impl Emit<'_> {
                 self.bail_if_unordered(at, n);
                 self.merge_low(double, reg, reg, V0);
             }
+            // The FMAs of every element (R258).
+            op if is_fma_packed(op) => self.fma_packed(ins, at, n),
             // STMXCSR (R249): MXCSR as the CPU's record has it, and what the blocks
             // have raised in the host's flags since the way in, as the way out adds
             // them (an invalid operation as it is, the four above it one place up).
