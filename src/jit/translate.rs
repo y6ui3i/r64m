@@ -2537,12 +2537,18 @@ impl Emit<'_> {
         // zero; none for a store to memory.
         if ins.long {
             self.vex = false;
-            return match ins.op {
+            match ins.op {
                 op if is_ymm_float(op) => self.ymm_float(ins, at, n),
                 0x305 | 0x306 => self.ymm_permute(ins),
                 op if is_lanewise(op) || op == 0x1d7 || is_broadcast(op) || matches!(op, 0x218 | 0x219) => self.ymm_op(ins),
                 _ => self.ymm_move(ins),
-            };
+            }
+            // (The arithmetic tested what it made with the host's flags, as that
+            // of 128 bits does below.)
+            if sse_spends_flags(ins.op) {
+                self.flags = None;
+            }
+            return;
         }
         let mut written = Some(reg);
         // The element of a scalar instruction: F2h is a double, F3h a single.

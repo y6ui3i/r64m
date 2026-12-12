@@ -5371,13 +5371,19 @@ mod tests {
         // cmp eax, ebx; <SSE>; then every condition. A move leaves the host's flags as
         // the compare made them; arithmetic, the smaller, and the conversions that
         // test their result do not, and the jump reads the record.
-        let list: [&[u8]; 6] = [
+        let list: [&[u8]; 10] = [
             &[0x39, 0xd8, 0xf2, 0x0f, 0x10, 0xca],       // movsd xmm1, xmm2
             &[0x39, 0xd8, 0xf2, 0x0f, 0x58, 0xca],       // addsd xmm1, xmm2
             &[0x39, 0xd8, 0xf2, 0x0f, 0x5d, 0xca],       // minsd xmm1, xmm2
             &[0x39, 0xd8, 0xf2, 0x0f, 0x2c, 0xca],       // cvttsd2si ecx, xmm2
             &[0x39, 0xd8, 0xf2, 0x48, 0x0f, 0x2c, 0xca], // cvttsd2si rcx, xmm2
             &[0x39, 0xd8, 0xf2, 0x0f, 0x5a, 0xca],       // cvtsd2ss xmm1, xmm2
+            // And the packed, of 128 bits and (R256, which `--jit-check` found
+            // asking the host's flags after) of 256.
+            &[0x39, 0xd8, 0x66, 0x0f, 0x58, 0xca], // addpd xmm1, xmm2
+            &[0x39, 0xd8, 0xc5, 0xed, 0x58, 0xcb], // vaddpd ymm1, ymm2, ymm3
+            &[0x39, 0xd8, 0xc5, 0xfc, 0x51, 0xca], // vsqrtps ymm1, ymm2
+            &[0x39, 0xd8, 0xc5, 0xec, 0x5f, 0xcb], // vmaxps ymm1, ymm2, ymm3
         ];
         for (a, b) in [(1u64, 2u64), (2, 1), (5, 5), (0x8000_0000, 1), (0x7fff_ffff, 0xffff_ffff)] {
             under_every_condition(&list, &[], &|c| {
