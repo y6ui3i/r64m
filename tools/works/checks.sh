@@ -35,7 +35,7 @@ work() {
     [ "$cpu" = haswell ] && as=(-e R64M_CPU=haswell)
     perl -e 'alarm shift; exec @ARGV' "$limit" docker run --rm --platform linux/amd64 \
         -v "$BIN":/r:ro -v "$ROOT/tools/works":/t:ro -v "$W":/w \
-        -e R64M_CACHE=off -e OPENBLAS_NUM_THREADS=1 -e PYTHONHASHSEED=0 "${as[@]}" \
+        -e R64M_CACHE=off -e OPENBLAS_NUM_THREADS=1 -e PYTHONHASHSEED=0 ${as[@]+"${as[@]}"} \
         --entrypoint /r/r64m r64m-numpy:amd64 $options /usr/local/bin/python3 /t/three.py "$kind" /w
 }
 reference() {
