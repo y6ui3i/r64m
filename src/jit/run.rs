@@ -1480,6 +1480,167 @@ mod tests {
     }
 
     #[test]
+    fn a_block_that_begins_with_a_cmov_or_a_setcc() {
+        // R260. As R203's, with what asks the flags a CMOVcc or a SETcc, in both
+        // orders (the second of the two is answered by the flags the first had made
+        // again):
+        //   op; jmp +0; cmovcc rdx, rcx; setcc r8b; syscall
+        //   op; jmp +0; setcc r8b; cmovcc rdx, rcx; syscall
+        use crate::cpu::RCX;
+        let pairs: &[(u64, u64)] = &[
+            (0, 0), (1, 2), (2, 1), (5, 5), (0x7f, 1), (0x80, 1), (0xff, 1), (0x80, 0x80), (0x7fff, 1), (0x8000, 1), (0xffff, 1),
+            (0x7fff_ffff, 1), (0x8000_0000, 1), (0xffff_ffff, 1), (0x8000_0000, 0x8000_0000), (1, 0xffff_ffff),
+            (0x7fff_ffff_ffff_ffff, 1), (1 << 63, 1), (u64::MAX, 1), (u64::MAX, u64::MAX), (3, 0x1_0000_0003), (0xf0, 0x0f),
+        ];
+        let ops = [0x01u8, 0x09, 0x21, 0x29, 0x31, 0x39, 0x85];
+        let mut code = Vec::new();
+        let mut programs = Vec::new();
+        for op in ops {
+            for bits in [8, 16, 32, 64] {
+                for cc in 0..16u8 {
+                    for cmov_first in [true, false] {
+                        programs.push(CODE + code.len() as u64);
+                        match bits {
+                            8 => code.push(op - 1),
+                            16 => code.extend([0x66, op]),
+                            32 => code.push(op),
+                            _ => code.extend([0x48, op]),
+                        }
+                        code.extend([0xd8, 0xeb, 0]);
+                        let (cmov, set) = ([0x48, 0x0f, 0x40 | cc, 0xd1], [0x41, 0x0f, 0x90 | cc, 0xc0]);
+                        if cmov_first {
+                            code.extend(cmov);
+                            code.extend(set);
+                        } else {
+                            code.extend(set);
+                            code.extend(cmov);
+                        }
+                        code.extend([0x0f, 0x05]);
+                    }
+                }
+            }
+        }
+        let mut m = guest(&code, &[]);
+        let mut jit = Jit::new(false, 1).unwrap();
+        jit.why = Some(Default::default());
+        let mut moved = 0;
+        for &(a, b) in pairs {
+            for &rip in &programs {
+                let c = both(&mut jit, &mut m, rip, &|c: &mut Cpu| {
+                    c.reg[RAX] = a;
+                    c.reg[RBX] = b;
+                    c.reg[RCX] = 0x1111_2222_3333_4444;
+                    c.reg[RDX] = 0x5555_6666_7777_8888;
+                    c.reg[8] = 0xaaaa_bbbb_cccc_dddd;
+                });
+                let set = c.reg[8] & 0xff;
+                assert!(set < 2 && c.reg[8] >> 8 == 0xaaaa_bbbb_cccc_dddd >> 8, "r8 {:#x}", c.reg[8]);
+                assert_eq!(c.reg[RDX] == 0x1111_2222_3333_4444, set == 1);
+                moved += set as u32;
+            }
+        }
+        assert_eq!(moved * 2, (pairs.len() * programs.len()) as u32);
+        // The interpreter ran them only where the host's flags cannot say what is
+        // asked (parity; "below or equal" after an addition): two instructions each
+        // time; and at each program's first arrival besides.
+        let (parity, add_be) = (7 * 4 * 2 * 2, 4 * 2 * 2);
+        let most = (parity + add_be) * pairs.len() + programs.len();
+        assert!(jit.stats.left_for_interpreter as usize <= most, "left for the interpreter {} times, {most} at the most", jit.stats.left_for_interpreter);
+        // And a block began with them everywhere else: the interpreter ran no more
+        // instructions than those (both where parity is asked; the first where
+        // "below or equal" is asked after an addition, the second then has its flags
+        // from RFLAGS) and each run's SYSCALL.
+        let ran: u64 = jit.why.as_ref().unwrap().values().sum();
+        let most = (programs.len() + 2 * parity + add_be) * pairs.len();
+        assert!(ran as usize <= most, "the interpreter ran {ran} instructions, {most} at the most");
+    }
+
+    #[test]
+    fn a_block_that_begins_with_the_flags_in_rflags() {
+        // R260. No record of the flags (the interpreter ran what set them): a block
+        // that begins with a conditional jump, a CMOVcc or a SETcc writes the host's
+        // flags from RFLAGS. Every condition with every setting of CF, PF, ZF, SF
+        // and OF:
+        //   jcc taken; mov edx, 1; jmp end; taken: mov edx, 2; end: syscall
+        //   cmovcc rdx, rcx; setcc r8b; syscall
+        //   setcc r8b; cmovcc rdx, rcx; syscall
+        use crate::cpu::RCX;
+        let mut code = Vec::new();
+        let mut programs = Vec::new();
+        for cc in 0..16u8 {
+            programs.push(CODE + code.len() as u64);
+            code.extend([0x70 | cc, 7, 0xba, 1, 0, 0, 0, 0xeb, 5, 0xba, 2, 0, 0, 0, 0x0f, 0x05]);
+            programs.push(CODE + code.len() as u64);
+            code.extend([0x48, 0x0f, 0x40 | cc, 0xd1, 0x41, 0x0f, 0x90 | cc, 0xc0, 0x0f, 0x05]);
+            programs.push(CODE + code.len() as u64);
+            code.extend([0x41, 0x0f, 0x90 | cc, 0xc0, 0x48, 0x0f, 0x40 | cc, 0xd1, 0x0f, 0x05]);
+        }
+        let mut m = guest(&code, &[]);
+        let mut jit = Jit::new(false, 1).unwrap();
+        let settings: Vec<u64> = (0..32u64).map(|i| i & 1 | (i & 2) << 1 | (i & 4) << 4 | (i & 8) << 4 | (i & 16) << 7).collect();
+        let mut yes = 0;
+        for &f in &settings {
+            for (i, &rip) in programs.iter().enumerate() {
+                let c = both(&mut jit, &mut m, rip, &|c: &mut Cpu| {
+                    c.rflags = c.rflags & !0x8d5 | f;
+                    c.flag_rec = [0; 3];
+                    c.reg[RCX] = 2;
+                    c.reg[RDX] = 0x5555_6666_7777_8888;
+                    c.reg[8] = 0xaaaa_bbbb_cccc_dddd;
+                });
+                yes += (c.reg[RDX] == 2) as u32;
+                if i % 3 != 0 {
+                    assert_eq!(c.reg[8] & 0xff == 1, c.reg[RDX] == 2);
+                }
+            }
+        }
+        assert_eq!(yes * 2, (settings.len() * programs.len()) as u32);
+        // The interpreter ran them only for parity (two conditions, three programs,
+        // two instructions in two of them), and at each program's first arrival.
+        let most = 2 * 5 * settings.len() + programs.len();
+        assert!(jit.stats.left_for_interpreter as usize <= most, "left for the interpreter {} times, {most} at the most", jit.stats.left_for_interpreter);
+        assert!(jit.stats.entered as usize >= 14 * 3 * (settings.len() - 1));
+
+        // One jump reached with no record and from a comparison, in turn: the block
+        // supposes the first, and with the other's record the jump is the
+        // interpreter's. Both as the interpreter has them.
+        //   a: cmp eax, ebx; jmp x
+        //   x: jbe taken; mov edx, 1; jmp end; taken: mov edx, 2; end: syscall
+        let code = [0x39, 0xd8, 0xeb, 0x00, 0x76, 7, 0xba, 1, 0, 0, 0, 0xeb, 5, 0xba, 2, 0, 0, 0, 0x0f, 0x05];
+        let mut m = guest(&code, &[]);
+        let mut jit = Jit::new(false, 1).unwrap();
+        let mut turns = 0;
+        for &f in &settings {
+            for (a, b) in [(1u64, 2u64), (2, 1), (5, 5)] {
+                for rip in [CODE + 4, CODE] {
+                    both(&mut jit, &mut m, rip, &|c: &mut Cpu| {
+                        c.rflags = c.rflags & !0x8d5 | f;
+                        c.flag_rec = [0; 3];
+                        c.reg[RAX] = a;
+                        c.reg[RBX] = b;
+                    });
+                }
+                turns += 1;
+            }
+        }
+        assert!(jit.stats.left_for_interpreter as usize >= turns - 1);
+
+        // A CMOVcc that a block begins with, its operand at memory the guest has
+        // not: the fault is the instruction's, and nothing is changed.
+        let code = [0x48, 0x0f, 0x46, 0x16, 0x0f, 0x05]; // cmovbe rdx, [rsi]
+        let mut m = guest(&code, &[]);
+        let mut jit = Jit::new(false, 1).unwrap();
+        let mut c = Cpu::new(CODE, DATA + 4096);
+        c.rflags |= 0x41;
+        c.reg[RSI] = DATA + 16384;
+        let before = c.reg;
+        let Event::Stop(stop) = jit.run(&mut c, &mut m) else { panic!("it went on") };
+        assert_eq!(stop, Stop::Fault(crate::mem::Fault::at(c.reg[RSI], Access::Read)));
+        assert_eq!((c.reg, c.rip), (before, CODE));
+        assert_eq!(jit.stats.faults, 1, "the block ran into it");
+    }
+
+    #[test]
     fn rsp_is_held_from_one_block_to_the_next() {
         // R208. How many checks of an address (R143) a block has.
         let checks = |code: &[u8]| {
@@ -5214,7 +5375,10 @@ mod tests {
         assert_eq!(block_of(&[0x39, 0xd8, 0x0f, 0x9a, 0xc2, 0x0f, 0x05]), Some(1));
         assert_eq!(block_of(&[0xc1, 0xe0, 0x03, 0x0f, 0x94, 0xc2, 0x0f, 0x05]), Some(2));
         assert_eq!(block_of(&[0xc1, 0xe0, 0x03, 0x0f, 0x92, 0xc2, 0x0f, 0x05]), Some(1));
-        assert_eq!(block_of(&[0x0f, 0x94, 0xc2, 0x0f, 0x05]), None);
+        // A block's first: with no record its flags are RFLAGS' (R260); parity is
+        // still not the host's.
+        assert_eq!(block_of(&[0x0f, 0x94, 0xc2, 0x0f, 0x05]), Some(1));
+        assert_eq!(block_of(&[0x0f, 0x9a, 0xc2, 0x0f, 0x05]), None);
         // Read by the interpreter, they read the record: so an instruction before
         // them must have written it, though one after them writes the flags again.
         //   add eax, ebx; setp dl (parity: the host has none); add esi, edi; syscall

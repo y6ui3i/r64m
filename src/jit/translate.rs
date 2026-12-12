@@ -1727,13 +1727,38 @@ impl Emit<'_> {
     }
 
     /// The host's flags made again from the record of the flags, for a conditional
-    /// jump of condition `cc` that a block begins with (R203). `record` is the
-    /// record's first word as it was when the block was asked for: if it is an
-    /// addition's, a subtraction's or a logical operation's (with nothing said of the
-    /// carry beside), the block supposes it is the same each time: where it is not,
-    /// the jump is the interpreter's, as it was before; where it is, the operation
-    /// is done again on the record's operands, which are in their registers.
+    /// jump, CMOVcc or SETcc of condition `cc` that a block begins with (R203, R260).
+    /// `record` is the record's first word as it was when the block was asked for: if
+    /// it is an addition's, a subtraction's or a logical operation's (with nothing
+    /// said of the carry beside), or there is none (RFLAGS has the flags), the block
+    /// supposes it is the same each time: where it is not, the instruction is the
+    /// interpreter's, as it was before; where it is, the operation is done again on
+    /// the record's operands, which are in their registers, or the host's flags are
+    /// written from RFLAGS.
     fn again(&mut self, record: u64, cc: u8) {
+        if record == 0 {
+            // No record: sign, zero and overflow as RFLAGS has them, the carry turned
+            // over, which is how a SUBS leaves the host's.
+            if condition(cc, HostFlags::Sub).is_none() {
+                return;
+            }
+            let (at, n) = self.now;
+            self.put(a64::arith(true, true, true, a64::ZR, REC_KIND, a64::ZR, 0));
+            self.bails.push((self.w.len(), at, n));
+            self.put(a64::b_cond(Cond::Ne, 0));
+            self.put(a64::mem_imm(Size::X, Op::Load, T4, CPU, offset_of!(Cpu, rflags) as u32));
+            // CF is bit 0, ZF 6, SF 7, OF 11; the host's are N 31, Z 30, C 29, V 28.
+            // What is left above bit 31 is not read.
+            self.put(a64::mvn(true, T0, T4));
+            self.put(a64::lsl(true, T0, T0, 29));
+            self.put(a64::lsr(true, T4, T4, 6));
+            self.put(a64::bfi(T0, T4, 30, 2));
+            self.put(a64::lsr(true, T4, T4, 5));
+            self.put(a64::bfi(T0, T4, 28, 1));
+            self.put(a64::msr_nzcv(T0));
+            self.flags = Some(HostFlags::Sub);
+            return;
+        }
         let (kind, bits) = (record >> 8, (record & 0xff) as u32);
         let host = match kind {
             REC_ADD | REC_ADD_BY_RESULT => HostFlags::Add,
@@ -3890,9 +3915,9 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
                 }
             }
         }
-        // A block that begins with a conditional jump: the flags it asks are in the
-        // record another block left (R203).
-        if starts.len() == 1 && !e.exact && matches!(ins.op, 0x70..=0x7f | 0x180..=0x18f) {
+        // A block that begins with a conditional jump, a CMOVcc or a SETcc: the flags
+        // it asks are in the record another block left, or in RFLAGS (R203, R260).
+        if starts.len() == 1 && !e.exact && matches!(ins.op, 0x70..=0x7f | 0x180..=0x18f | 0x140..=0x14f | 0x190..=0x19f) {
             e.again(spare.record, ins.op as u8 & 15);
         }
         let native = stack == Stack::Native;
