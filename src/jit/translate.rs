@@ -48,6 +48,9 @@ const RSP: u8 = 4;
 const V0: u8 = 16;
 const V1: u8 = 17;
 const V2: u8 = 18;
+// One more, for an instruction of 256 bits that makes both halves before it writes
+// either (R256). (Not `V3`: that is the host's instructions of three registers.)
+const VX: u8 = 19;
 
 /// Whether the host has Arm's AES instructions and its polynomial multiplication
 /// (one feature to Rust): asked once. Without them AES's four and PCLMULQDQ stay
@@ -461,6 +464,18 @@ fn is_broadcast(op: u16) -> bool {
     matches!(op, 0x258 | 0x259 | 0x278 | 0x279)
 }
 
+/// The packed arithmetic of floats that is translated at 256 bits (R256): SQRT,
+/// ADD, MUL, SUB, MIN, DIV and MAX. AVX's own.
+fn is_ymm_float(op: u16) -> bool {
+    matches!(op, 0x151 | 0x158 | 0x159 | 0x15c..=0x15f)
+}
+
+/// Those translated at 256 bits alone (R256), AVX's own, with 66h: VPERMILPD by a
+/// byte, VPERM2F128, and VBROADCASTSS and VBROADCASTSD.
+fn is_ymm_own(op: u16) -> bool {
+    matches!(op, 0x305 | 0x306 | 0x218 | 0x219)
+}
+
 /// Is this opcode one that is element by element, two vectors into one by one
 /// instruction of the host's (`lanewise`)? The logic of a whole register, the
 /// comparisons, the sums and differences, the smaller and the larger, the layings
@@ -682,30 +697,38 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
                 rex |= 8;
             }
         }
-        // Of 256 bits, to a Haswell: the moves of a whole register (R241), and
-        // (R242) those that are element by element, VPMOVMSKB and the four that
-        // make every element one. Any other is the interpreter's.
+        // Of 256 bits: the moves of a whole register (R241), and (R242) those
+        // that are element by element, VPMOVMSKB and the four that make every
+        // element one. Of these AVX's own are an Ivy Bridge's too (R256): the
+        // moves, and the logic and the layings side by side of floats; with
+        // them the packed arithmetic of floats, the two permutes by a byte and
+        // the two that make every element the single or the double in memory.
+        // Those of whole numbers are a Haswell's. Any other is the
+        // interpreter's.
         if last & 4 != 0 {
+            let pp = last & 3;
             let moves = match op {
-                0x110 | 0x111 | 0x128 | 0x129 => last & 3 < 2,
-                0x16f | 0x17f => matches!(last & 3, 1 | 2),
+                0x110 | 0x111 | 0x128 | 0x129 => pp < 2,
+                0x16f | 0x17f => matches!(pp, 1 | 2),
                 _ => false,
             };
-            if !((moves || is_lanewise(op) || op == 0x1d7 || is_broadcast(op)) && crate::cpu::haswell()) {
+            let avx = moves || matches!(op, 0x114 | 0x115 | 0x154..=0x157) || is_ymm_float(op) && pp < 2 || is_ymm_own(op) && pp == 1;
+            if !(avx || (is_lanewise(op) || op == 0x1d7 || is_broadcast(op)) && crate::cpu::haswell()) {
                 return None;
             }
             long = true;
         }
-        // VZEROUPPER (R241), to a Haswell: nothing follows the opcode, and it is
-        // not one of the vector instructions here (it loads no XMM register).
+        // VZEROUPPER (R241; an Ivy Bridge's too, R256): nothing follows the
+        // opcode, and it is not one of the vector instructions here (it loads no
+        // XMM register).
         if op == 0x177 {
-            if last & 7 != 0 || last >> 3 & 15 != 15 || !crate::cpu::haswell() {
+            if last & 7 != 0 || last >> 3 & 15 != 15 {
                 return None;
             }
             let len = at;
             return Some(Ins { op, len, size: 32, rex: false, reg: 0, rm: Rm::Reg(0), imm: 0, seg: 0, pre: 0, vex: false, v: 0, long: false });
         }
-        if !(general || is_vex(op) || (is_broadcast(op) || is_fma(op)) && crate::cpu::haswell()) {
+        if !(general || is_vex(op) || (is_broadcast(op) || is_fma(op)) && crate::cpu::haswell() || long && is_ymm_own(op)) {
             return None;
         }
         // W: 64 bits for the four with a general register or an integer in
@@ -778,7 +801,8 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
         // The shuffles and the shifts by a constant have a byte after the operand.
         // (And the comparisons, which one; and the blends behind VEX, by which
         // register: R249.)
-        0x170..=0x173 | 0x1c2 | 0x1c6 | 0x30f | 0x322 | 0x344 | 0x34a..=0x34c => (true, 1),
+        // (And the two permutes of 256 bits, by which elements or halves: R256.)
+        0x170..=0x173 | 0x1c2 | 0x1c6 | 0x30f | 0x322 | 0x344 | 0x34a..=0x34c | 0x305 | 0x306 => (true, 1),
         _ if sse => (true, 0),
         // BMI (R247); RORX has its count in a byte.
         0x4f2 | 0x4f3 | 0x4f5 | 0x4f6 | 0x4f7 => (true, 0),
@@ -891,6 +915,8 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             // The eight comparisons of SSE; the 24 more behind VEX are the
             // interpreter's.
             0x1c2 => (0..8).contains(&ins.imm),
+            // VBROADCASTSS and VBROADCASTSD from a register are a Haswell's.
+            0x218 | 0x219 => matches!(ins.rm, Rm::Mem { .. }) || crate::cpu::haswell(),
             _ => true,
         };
         // Behind VEX: 66h for all but the two moves; a register in vvvv only where
@@ -901,6 +927,8 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
                 0x110 | 0x111 => scalar_of_registers,
                 0x128 | 0x129 | 0x12b | 0x12c | 0x12e | 0x12f | 0x16e | 0x16f | 0x170 | 0x17e | 0x17f | 0x1d6 | 0x1d7 | 0x1e7 | 0x21c..=0x21e | 0x1ae => false,
                 op if is_broadcast(op) => false,
+                // VPERMILPD by a byte, VBROADCASTSS and VBROADCASTSD (R256).
+                0x305 | 0x218 | 0x219 => false,
                 // The packed square root has one source; the scalar one keeps the
                 // rest of another.
                 0x151 => pre >= 2,
@@ -2266,6 +2294,141 @@ impl Emit<'_> {
         self.mark_upper(true);
     }
 
+    /// The upper half of YMM register `i`, into the host's `rt` or from it.
+    fn upper(&mut self, load: bool, rt: u8, i: u8) {
+        self.upper_at(T2, i);
+        self.put(a64::fp_mem_imm(FpSize::Q, load, rt, T2, 0, true));
+    }
+
+    /// The operand of an instruction of 256 bits, all of it read: its lower half is
+    /// in the register given back (the XMM register, or V1 from memory), its upper
+    /// in V2.
+    fn ymm_operand(&mut self, rm: Rm) -> u8 {
+        match rm {
+            Rm::Reg(s) => {
+                self.upper(true, V2, s);
+                s
+            }
+            Rm::Mem { base, index, disp } => {
+                let a = self.address(base, index, disp);
+                self.pair(a, V1, V2);
+                V1
+            }
+        }
+    }
+
+    /// The packed arithmetic of floats at 256 bits (R256): R255's on each half.
+    /// Both halves are made in the host's own registers, and both are numbers in
+    /// every element, before either is written: the way out to the interpreter
+    /// leaves nothing changed.
+    fn ymm_float(&mut self, ins: &Ins, at: u64, n: usize) {
+        let (reg, v, double) = (ins.reg, ins.v, ins.pre == 1);
+        let b = self.ymm_operand(ins.rm);
+        match ins.op {
+            // The smaller and the larger: the upper halves into VX, then the lower
+            // into V0.
+            0x15d | 0x15f => {
+                self.upper(true, V0, v);
+                let smaller = ins.op == 0x15d;
+                let (more, less) = if smaller { (V2, V0) } else { (V0, V2) };
+                self.put(a64::vfcm(Fcm::Gt, double, VX, more, less));
+                self.put(a64::bsl(VX, V0, V2));
+                let (more, less) = if smaller { (b, v) } else { (v, b) };
+                self.put(a64::vfcm(Fcm::Gt, double, V0, more, less));
+                self.put(a64::bsl(V0, v, b));
+                self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+                self.upper(false, VX, reg);
+            }
+            // The rest: the upper halves into V0, the lower into V2. (The square
+            // root has the operand alone.)
+            op => {
+                if op != 0x151 {
+                    self.upper(true, V0, v);
+                }
+                let one = |d: u8, x: u8, y: u8| match op {
+                    0x151 => a64::vfsqrt(double, d, y),
+                    0x158 => a64::vfp(double, Fp::Add, d, x, y),
+                    0x159 => a64::vfp(double, Fp::Mul, d, x, y),
+                    0x15c => a64::vfp(double, Fp::Sub, d, x, y),
+                    _ => a64::vfp(double, Fp::Div, d, x, y),
+                };
+                self.put(one(V0, V0, V2));
+                self.put(one(V2, v, b));
+                for made in [V2, V0] {
+                    self.put(a64::fmax_across(double, VX, made));
+                    self.put(a64::fcmp(double, VX, VX));
+                    self.bail_if_unordered(at, n);
+                }
+                self.put(a64::vlogic(VLogic::Orr, reg, V2, V2));
+                self.upper(false, V0, reg);
+            }
+        }
+        self.mark_upper(true);
+    }
+
+    /// VPERMILPD by a byte and VPERM2F128, of 256 bits (R256). What is read is all
+    /// read before anything is written.
+    fn ymm_permute(&mut self, ins: &Ins) {
+        let (reg, v, byte) = (ins.reg, ins.v, ins.imm as u8);
+        if ins.op == 0x305 {
+            // Each half's two doubles, each either of that half's: two bits of
+            // the byte a half, the lower bit for the lower double.
+            let b = self.ymm_operand(ins.rm);
+            let pick = |d: u8, s: u8, bits: u8| match bits & 3 {
+                0 => Some(a64::vec3(V3::Zip1, Lane::D, d, s, s)),
+                1 => Some(a64::ext(d, s, s, 8)),
+                2 => (d != s).then(|| a64::vlogic(VLogic::Orr, d, s, s)),
+                _ => Some(a64::vec3(V3::Zip2, Lane::D, d, s, s)),
+            };
+            if let Some(word) = pick(reg, b, byte) {
+                self.put(word);
+            }
+            if let Some(word) = pick(V2, V2, byte >> 2) {
+                self.put(word);
+            }
+            self.upper(false, V2, reg);
+        } else {
+            // Each half of the result one of four, the first source's two and the
+            // operand's two, or nothing (bit 3 of its four bits of the byte). An
+            // operand in memory is all read; of the registers' upper halves, those
+            // asked for.
+            let (low, high) = (byte & 0xf, byte >> 4);
+            let asked = |h: u8| [low, high].iter().any(|s| s & 8 == 0 && s & 3 == h);
+            let b = match ins.rm {
+                Rm::Reg(s) => {
+                    if asked(3) {
+                        self.upper(true, V2, s);
+                    }
+                    s
+                }
+                Rm::Mem { .. } => self.ymm_operand(ins.rm),
+            };
+            if asked(1) {
+                self.upper(true, V0, v);
+            }
+            let half = |s: u8| match s & 3 {
+                0 => v,
+                1 => V0,
+                2 => b,
+                _ => V2,
+            };
+            // The upper half first, to the record: every register read is still
+            // as it was.
+            if high & 8 != 0 {
+                self.put(a64::movi_16b(VX, 0));
+                self.upper(false, VX, reg);
+            } else {
+                self.upper(false, half(high), reg);
+            }
+            if low & 8 != 0 {
+                self.put(a64::movi_16b(reg, 0));
+            } else if half(low) != reg {
+                self.put(a64::vlogic(VLogic::Orr, reg, half(low), half(low)));
+            }
+        }
+        self.mark_upper(true);
+    }
+
     /// The 32 bytes at the guest's address `a`, into two of the host's own registers:
     /// by one instruction where the block is neither ordered nor checked for its
     /// bounds, else by two accesses, the lower first (a fault is at the address the
@@ -2298,10 +2461,11 @@ impl Emit<'_> {
     /// VPBROADCASTB, W, D and Q (R242): every element of the XMM register the lowest
     /// of another's, or the one in memory (which is all that is read).
     fn broadcast(&mut self, ins: &Ins) {
+        // (And VBROADCASTSS and VBROADCASTSD, which are the same of floats: R256.)
         let (lane, size) = match ins.op {
             0x278 => (Lane::B, Size::B),
             0x279 => (Lane::H, Size::H),
-            0x258 => (Lane::S, Size::W),
+            0x258 | 0x218 => (Lane::S, Size::W),
             _ => (Lane::D, Size::X),
         };
         match ins.rm {
@@ -2333,7 +2497,7 @@ impl Emit<'_> {
                 self.put(a64::arith(false, false, false, reg, reg, T2, 16));
             }
             // Every element of both halves the one.
-            op if is_broadcast(op) => {
+            op if is_broadcast(op) || matches!(op, 0x218 | 0x219) => {
                 self.broadcast(ins);
                 upper(self, false, reg, reg);
             }
@@ -2373,7 +2537,18 @@ impl Emit<'_> {
         // zero; none for a store to memory.
         if ins.long {
             self.vex = false;
-            return if is_lanewise(ins.op) || ins.op == 0x1d7 || is_broadcast(ins.op) { self.ymm_op(ins) } else { self.ymm_move(ins) };
+            match ins.op {
+                op if is_ymm_float(op) => self.ymm_float(ins, at, n),
+                0x305 | 0x306 => self.ymm_permute(ins),
+                op if is_lanewise(op) || op == 0x1d7 || is_broadcast(op) || matches!(op, 0x218 | 0x219) => self.ymm_op(ins),
+                _ => self.ymm_move(ins),
+            }
+            // (The arithmetic tested what it made with the host's flags, as that
+            // of 128 bits does below.)
+            if sse_spends_flags(ins.op) {
+                self.flags = None;
+            }
+            return;
         }
         let mut written = Some(reg);
         // The element of a scalar instruction: F2h is a double, F3h a single.
