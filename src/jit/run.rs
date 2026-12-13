@@ -4685,6 +4685,103 @@ mod tests {
     }
 
     #[test]
+    fn upper_halves_kept_through_a_block() {
+        // R264. Long runs of instructions in one block, each reading or writing
+        // upper halves, drawn in turn from every kind there is (the element-wise
+        // ones, the shifts and shuffles, the moves between registers and to and
+        // from memory, the halves put in and taken out, the permutes, the floats,
+        // a blend, an FMA, the broadcasts), over all sixteen registers, more than
+        // the host keeps; with VZEROUPPER, an instruction of 128 bits behind VEX
+        // (which makes an upper half nothing) and one of SSE (which leaves it)
+        // among them. Each run as the interpreter has it, block by block and whole.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        use crate::jit::translate::translate;
+        let data: Vec<u8> = (0..160u8).map(|i| 0x35 ^ i.wrapping_mul(29)).collect();
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut draw = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) % n
+        };
+        let mut code = Vec::new();
+        let mut programs = Vec::new();
+        for program in 0..80 {
+            programs.push((CODE + code.len() as u64, 0));
+            // Some of few registers (every load a kept one), some of all sixteen.
+            let many = if program % 2 == 0 { 16 } else { 5 };
+            let length = 12 + draw(24);
+            for _ in 0..length {
+                let (a, b, c) = (draw(many) as u8, draw(many) as u8, draw(many) as u8);
+                let at = draw(12) as u8 * 8;
+                let one: Vec<u8> = match draw(23) {
+                    0 => vex3(1, 1, true, 0xfe, a, b, Ok(c)),
+                    1 => vex3(1, 1, true, 0xef, a, b, Ok(c)),
+                    2 => vex3(1, 1, true, 0xef, a, b, Err(at)),
+                    3 => [vex3(1, 1, true, 0x72, 2, a, Ok(b)), vec![7]].concat(),
+                    4 => vex3(2, 1, true, 0x00, a, b, Ok(c)),
+                    5 => [vex3(3, 1, true, 0x0f, a, b, Ok(c)), vec![4]].concat(),
+                    6 => [vex3(1, 1, true, 0x70, a, 0, Ok(b)), vec![0x1b]].concat(),
+                    7 => vex3(1, 1, true, 0x6f, a, 0, Ok(b)),
+                    8 => vex3(1, 2, true, 0x6f, a, 0, Err(at)),
+                    9 => vex3(1, 2, true, 0x7f, a, 0, Err(at)),
+                    10 => [vex3(3, 1, true, 0x38, a, b, Ok(c)), vec![draw(2) as u8]].concat(),
+                    11 => [vex3(3, 1, true, 0x39, a, 0, Ok(b)), vec![draw(2) as u8]].concat(),
+                    12 => [vex3(3, 1, true, 0x46, a, b, Ok(c)), vec![[0x20, 0x31, 0x02, 0x13][draw(4) as usize]]].concat(),
+                    13 => vex3(1, 1, true, 0x58, a, b, Ok(c)),
+                    14 => [vex3(3, 1, true, 0x4b, a, b, Ok(c)), vec![draw(16) as u8 * 16]].concat(),
+                    15 => {
+                        let mut fma = vexg(2, 1, true, 0xb8, a, b, Ok(c));
+                        fma[2] |= 4;
+                        fma
+                    }
+                    16 => vex3(2, 1, true, 0x5a, a, 0, Err(at)),
+                    17 => vex3(1, 1, true, 0xf4, a, b, Ok(c)),
+                    18 => vex3(2, 1, true, 0x58, a, 0, Ok(b)),
+                    19 => vex3(1, 1, false, 0xfe, a, b, Ok(c)),
+                    20 => vec![0x66, 0x0f, 0xfe, 0xc0 | (a & 7) << 3 | b & 7],
+                    21 if draw(3) == 0 => vec![0xc5, 0xf8, 0x77],
+                    _ => vex3(1, 1, true, 0xd4, a, b, Ok(c)),
+                };
+                code.extend(one);
+                programs.last_mut().unwrap().1 += 1;
+            }
+            code.extend([0x0f, 0x05]);
+        }
+        let mut longest = 0;
+        for check in [true, false] {
+            let mut m = guest(&code, &data);
+            let mut jit = Jit::new(check, 1).unwrap();
+            for seed in [1, 40] {
+                for &(rip, length) in &programs {
+                    // (Every one of them is translated: the block is the whole run,
+                    // unless the arithmetic of floats ends it for the interpreter.)
+                    assert_eq!(translate(&m, rip, false).map(|b| b.starts.len()), Some(length), "at {:#x}", rip - CODE);
+                    longest = longest.max(length);
+                    both(&mut jit, &mut m, rip, &|c| {
+                        c.reg[RSI] = DATA;
+                        for i in 0..32 {
+                            c.xmm[i] = telling(i as u64 + seed);
+                            c.ymm[i] = telling(i as u64 + seed + 100);
+                        }
+                    });
+                }
+            }
+            assert!(jit.stats.entered as usize >= programs.len());
+        }
+        assert!(longest >= 30);
+        // Said outright: the second of two that reads the upper halves the first
+        // read loads neither (a move each, where a load is three of the host's
+        // instructions), and one that reads what the first wrote loads none either.
+        let words = |parts: &[&[u8]]| translate(&guest(&[&parts.concat()[..], &[0x0f, 0x05]].concat(), &[]), CODE, false).unwrap().words.len();
+        let p = vex3(1, 1, true, 0xfe, 1, 2, Ok(3));
+        let (same, wrote, other) = (vex3(1, 1, true, 0xef, 4, 2, Ok(3)), vex3(1, 1, true, 0xef, 4, 1, Ok(1)), vex3(1, 1, true, 0xef, 4, 5, Ok(6)));
+        assert_eq!(words(&[&p, &same]) + 2 * (3 - 1), words(&[&p, &other]));
+        assert_eq!(words(&[&p, &wrote]), words(&[&p, &same]));
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
+    #[test]
     fn the_mark_of_the_upper_halves_is_written_once_in_a_block() {
         // R245. vpcmpeqb ymm1, ymm2, ymm3 (X) and vzeroupper (Z).
         crate::cpu::HASWELL_HERE.with(|h| h.set(true));
@@ -4693,8 +4790,10 @@ mod tests {
         let program = |parts: &[&[u8]]| [&parts.concat()[..], &[0x0f, 0x05]].concat();
         let words = |parts: &[&[u8]]| translate(&guest(&program(parts), &[]), CODE, false).unwrap().words.len();
         // One after VZEROUPPER has the mark's four instructions again; one after
-        // another has not.
-        assert_eq!(words(&[&x, &z, &x]), words(&[&x, &x, &z]) + 4);
+        // another has not. (And it loads its two sources' upper halves again, three
+        // instructions each, where one after another moves them from where they
+        // are kept, one each: R264.)
+        assert_eq!(words(&[&x, &z, &x]), words(&[&x, &x, &z]) + 4 + 2 * (3 - 1));
         assert_eq!(words(&[&x, &x]) - words(&[&x]), words(&[&x, &x, &x]) - words(&[&x, &x]));
         // And what the CPU is left with is the interpreter's either way.
         for (parts, in_use) in [(&[&x[..], &x][..], 6), (&[&x, &z], 2), (&[&x, &z, &x], 6), (&[&x, &x, &z, &x, &x], 6), (&[&z, &x, &z], 2)] {
