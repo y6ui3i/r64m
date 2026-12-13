@@ -6896,6 +6896,10 @@ mod tests {
             (c.reg[RAX], c.reg[RDX]) = (0x1122_3344_5566_7788, 0xcafe_f00d);
             (c.reg[RSI], c.reg[crate::cpu::RDI], c.reg[RBX]) = (DATA + 9, DATA + 64 + 12, DATA + 128 + 14);
             let Event::Syscall = jit.run(&mut c, &mut m) else { panic!("it stopped") };
+            // Once more from the top: the block that begins there was the first to
+            // be refused, and was dropped for it.
+            c.rip = CODE;
+            let Event::Syscall = jit.run(&mut c, &mut m) else { panic!("it stopped") };
             let mut mem = vec![0u8; 4096];
             m.read_bytes(DATA, &mut mem).unwrap();
             (c.reg, c.xmm, c.ymm, c.rip, c.steps, mem, jit.stats.faults, jit.stats.refused)
@@ -6903,7 +6907,8 @@ mod tests {
         let (plain, ordered) = (run(false), run(true));
         assert_eq!((plain.0, plain.1, plain.2, plain.3, plain.4), (ordered.0, ordered.1, ordered.2, ordered.3, ordered.4));
         assert!(plain.5 == ordered.5, "memory differs");
-        // Each of the nine was refused once, in the first turn, and never again.
+        // Each of the nine was refused once, in the first turn, and never again:
+        // not in the later turns, nor when the first block is come to again.
         assert_eq!((plain.6, plain.7), (0, 0));
         assert_eq!((ordered.6, ordered.7), (9, 9));
         // What the translator makes of them: no ordered access left in a refused

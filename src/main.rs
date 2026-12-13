@@ -737,6 +737,8 @@ fn main() {
         );
         if jit::cache::on() {
             eprintln!("r64m: jit: {} blocks taken from the cache, {} instructions translated", s.from_cache, s.translated);
+        }
+        if s.refused != 0 {
             eprintln!("r64m: jit: {} instructions made again with plain accesses, the host having refused an ordered one for its alignment", s.refused);
         }
         eprintln!(
