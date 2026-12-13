@@ -31,7 +31,7 @@ const WAYS: [(&str, &[&str]); 3] = [("interpreter", &["--interpret"]), ("jit", &
 /// The C programs a case may name (ADR 0023): each a file of `tests/c`, held here
 /// because the test runs in a container, where the repository is not. A file that
 /// is not in this list is not run.
-const C: [(&str, &str); 59] = [
+const C: [(&str, &str); 60] = [
     ("shared_mutex", include_str!("c/shared_mutex.c")),
     ("shared_cond", include_str!("c/shared_cond.c")),
     ("shared_sem", include_str!("c/shared_sem.c")),
@@ -57,6 +57,7 @@ const C: [(&str, &str); 59] = [
     ("posix_shm", include_str!("c/posix_shm.c")),
     ("shared_file", include_str!("c/shared_file.c")),
     ("threads_share", include_str!("c/threads_share.c")),
+    ("locked_unaligned", include_str!("c/locked_unaligned.c")),
     ("faults", include_str!("c/faults.c")),
     ("far_addresses", include_str!("c/far_addresses.c")),
     ("mremap", include_str!("c/mremap.c")),

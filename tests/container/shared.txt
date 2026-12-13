@@ -1,5 +1,5 @@
 #! needs /usr/bin/gcc
-# What processes and threads share (R130, R132, R133; ADR 0023): eleven C programs of `tests/c`,
+# What processes and threads share (R130, R132, R133; ADR 0023): twelve C programs of `tests/c`,
 # each compiled where it runs and held to what the real machine printed (hal,
 # 2026-12-01, three times in each of the two images and the same every time). The
 # file is run in two images, Alpine's with musl and Debian's with glibc, as the cases
@@ -35,6 +35,17 @@ $c threads_share
 4. the two bytes 64 67
 5. done once: 1
 6. written into this stack: 1234567890abcdef
+? 0
+# Locked instructions on operands at addresses that are not multiples of their
+# widths (R265): four threads add to each by LOCK ADD, LOCK CMPXCHG and LOCK XADD,
+# a fifth writes the bytes beside. None is lost (hal, 2026-12-13).
+$c locked_unaligned
+1. 8 bytes: lost 0, beside a5 5a
+2. 4 bytes: lost 0, beside a5 5a
+3. 8 bytes: lost 0, beside a5 5a
+4. 8 bytes: lost 0, beside a5 5a
+5. 4 bytes: lost 0, beside a5 5a
+6. 2 bytes: lost 0, beside a5 5a
 ? 0
 $c sysv_sem
 SETALL 0, GETALL 0: 5 0 2

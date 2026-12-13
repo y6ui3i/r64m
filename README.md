@@ -273,6 +273,12 @@ MOVAPS and its kind do not fault at an address that is not a multiple of sixteen
 faults, at two host instructions for most accesses to memory: for telling a
 program's wild pointer from a fault of r64m's own.
 
+**A locked instruction across sixteen bytes.** An instruction with LOCK (and XCHG)
+is one act as x86's is, at any address (R265). Where its operand lies across two
+blocks of sixteen bytes the host has no such act, and it is one act only among
+such instructions: a store made without LOCK to the same bytes at that moment by
+another thread may be lost, where the real machine would keep it.
+
 Everything here is Rust; nothing is added in another language (0012), but for
 tests that are programs for a guest, which may be files in C (`tests/c`) or Python
 (`tests/py`), each with the real machine's answer (0023). The toolchain's
