@@ -4394,7 +4394,8 @@ mod tests {
         }
         // No more of memory is read or written than the instruction's: at the
         // last bytes that are there. cvtps2pd, movddup, roundsd xmm1, [rsi];
-        // roundss xmm1, [rsi + 4]; movlps, movhpd [rsi], xmm1; vcvtps2pd.
+        // roundss xmm1, [rsi + 4]; movlps, movhpd [rsi], xmm1; vcvtps2pd,
+        // vmovddup, vroundsd, vroundss.
         for code in [
             &[0x0f, 0x5a, 0x0e, 0x0f, 0x05][..],
             &[0xf2, 0x0f, 0x12, 0x0e, 0x0f, 0x05],
@@ -4403,10 +4404,17 @@ mod tests {
             &[0x0f, 0x13, 0x0e, 0x0f, 0x05],
             &[0x66, 0x0f, 0x17, 0x0e, 0x0f, 0x05],
             &[0xc5, 0xf8, 0x5a, 0x0e, 0x0f, 0x05],
+            &[0xc5, 0xfb, 0x12, 0x0e, 0x0f, 0x05],
+            &[0xc4, 0xe3, 0x69, 0x0b, 0x0e, 9, 0x0f, 0x05],
+            &[0xc4, 0xe3, 0x69, 0x0a, 0x4e, 0x04, 9, 0x0f, 0x05],
         ] {
+            // (To the end of a page of the host's, which may be of 16384 bytes:
+            // what is past it is neither the guest's nor the host's.)
             let mut m = guest(code, &[0; 4096]);
+            m.map(DATA + 4096, 12288, R | W).unwrap();
+            m.write_bytes(DATA + 16368, &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0, 0, 0xc0, 0x3f, 0, 0, 0x20, 0x40]).unwrap();
             let mut jit = Jit::new(false, 1).unwrap();
-            let c = both(&mut jit, &mut m, CODE, &|c| (c.reg[RSI], c.xmm[2], c.xmm[3]) = (DATA + 4088, 3, 4));
+            let c = both(&mut jit, &mut m, CODE, &|c| (c.reg[RSI], c.xmm[2], c.xmm[3]) = (DATA + 16376, 3, 4));
             assert_eq!(c.rip, CODE + code.len() as u64, "{code:02x?}");
             assert_eq!(jit.stats.faults, 0, "{code:02x?}");
             assert!(jit.stats.entered >= 1, "{code:02x?}");
