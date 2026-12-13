@@ -10,10 +10,13 @@ are the same wherever the same code is picked (r64m's translator and its interpr
 their sums are the same to nine digits anywhere (six in single precision).
 """
 import hashlib
+import os
 import subprocess
 import sys
+import time
 
 work, d = sys.argv[1], sys.argv[2]
+last = time.perf_counter()
 
 
 def sha(b):
@@ -22,6 +25,13 @@ def sha(b):
 
 def out(name, b, more=""):
     print(f"{name:24} {sha(b)} {more}".rstrip(), flush=True)
+    # With THREE_TIMES: how long since the line before, to the errors' stream (a
+    # cipher's undoing, which is checked after its line, is in the next line's).
+    global last
+    if os.environ.get("THREE_TIMES"):
+        now = time.perf_counter()
+        print(f"time {name:24} {now - last:7.3f}", file=sys.stderr, flush=True)
+        last = now
 
 
 def ssl(*args, data=None):
