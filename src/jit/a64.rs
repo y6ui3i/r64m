@@ -648,6 +648,8 @@ pub enum V3 {
     Zip2 = 0x4e00_7800,
     Uzp1 = 0x4e00_1800,
     Uzp2 = 0x4e00_5800,
+    /// The even elements of the two, in turn (TRN1).
+    Trn1 = 0x4e00_2800,
     /// The smaller and the larger of each pair, unsigned.
     Umin = 0x6e20_6c00,
     Umax = 0x6e20_6400,
@@ -777,6 +779,12 @@ pub fn movi_16b(rd: u8, byte: u8) -> u32 {
 /// nothing if that is 16 or more (TBL with one register as the table).
 pub fn tbl(rd: u8, table: u8, index: u8) -> u32 {
     0x4e00_0000 | r(index) << 16 | r(table) << 5 | r(rd)
+}
+
+/// The same with two registers as the table, `table` and the one after it: the
+/// bytes 0 to 31, nothing at 32 or more.
+pub fn tbl2(rd: u8, table: u8, index: u8) -> u32 {
+    0x4e00_2000 | r(index) << 16 | r(table) << 5 | r(rd)
 }
 
 pub fn ext(rd: u8, rn: u8, rm: u8, from: u32) -> u32 {
@@ -1062,6 +1070,9 @@ mod tests {
             (vec3(V3::Uzp1, Lane::S, 1, 1, 2), 0x4e821821, "uzp1 v1.4s, v1.4s, v2.4s"),
             (vec3(V3::Uzp2, Lane::S, 1, 1, 17), 0x4e915821, "uzp2 v1.4s, v1.4s, v17.4s"),
             (xtn_2d(16, 1), 0x0ea12830, "xtn v16.2s, v1.2d"),
+            (vec3(V3::Trn1, Lane::B, 1, 1, 2), 0x4e022821, "trn1 v1.16b, v1.16b, v2.16b"),
+            (vec3(V3::Trn1, Lane::H, 16, 16, 16), 0x4e502a10, "trn1 v16.8h, v16.8h, v16.8h"),
+            (tbl2(0, 17, 16), 0x4e102220, "tbl v0.16b, {v17.16b, v18.16b}, v16.16b"),
             (xtn_2d(17, 17), 0x0ea12a31, "xtn v17.2s, v17.2d"),
             (umull_2d(1, 16, 17), 0x2eb1c201, "umull v1.2d, v16.2s, v17.2s"),
             (ins_s(16, 0, 2, 2), 0x6e044450, "mov v16.s[0], v2.s[2]"),
@@ -1187,7 +1198,7 @@ mod tests {
         for (ours, theirs, name) in cases {
             assert_eq!(ours, theirs, "{name}: {ours:08x}, the assembler {theirs:08x}");
         }
-        assert_eq!(cases.len(), 341);
+        assert_eq!(cases.len(), 344);
     }
 
     #[test]
