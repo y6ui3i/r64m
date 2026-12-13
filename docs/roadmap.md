@@ -4,7 +4,8 @@ What r64m is for ([0018](adr/0018-one-thing-well.md)): on an Arm64 Linux host, b
 x86-64, so that software built for x86-64 keeps running when the machine under it is
 Arm. Done means three things ([0020](adr/0020-what-done-means.md)): unchanged images
 run, at twice QEMU's user mode or better by the clock of whoever waits, with a list of
-the images that are known to run.
+the images that are known to run. The aim for speed past that is twice native's time
+([0026](adr/0026-the-aim-is-twice-native.md)).
 
 The aim this roadmap is laid out against: **the first generation of x86-64 software
 (x86-64-v1) needs no x86 machine kept for it.** Then the next generation.

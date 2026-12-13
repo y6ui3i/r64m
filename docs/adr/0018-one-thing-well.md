@@ -21,7 +21,9 @@ work that was no part of running instructions (R029).
 ## Decision
 
 **This is r64m's first principle** (the owner, 2026-11-25: 「2 倍は目的で、一つのことを
-うまくやるは第一原則」). Twice QEMU's speed is the aim, and stays the aim; where the two
+うまくやるは第一原則」). Twice QEMU's speed is the aim, and stays the aim
+(since 2026-12-13 the aim is twice native's time, and this one its floor:
+[0026](0026-the-aim-is-twice-native.md)); where the two
 pull apart, the principle decides what is built and the aim says how well it must be
 done. Speed is sought by doing the one thing better, not by taking on another.
 
