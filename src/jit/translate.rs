@@ -488,6 +488,12 @@ fn is_ymm_own(op: u16) -> bool {
     matches!(op, 0x305 | 0x306 | 0x218 | 0x219)
 }
 
+/// 128 bits of memory to both halves, of 256 bits alone (R262): VBROADCASTF128
+/// (AVX's) and VBROADCASTI128 (AVX2's).
+fn is_ymm_twice(op: u16) -> bool {
+    matches!(op, 0x21a | 0x25a)
+}
+
 /// Those that at 256 bits are their instruction of 128 bits on each half (R257):
 /// PSHUFD, the shifts of every element by a constant (and the two by bytes),
 /// PSHUFB, PALIGNR.
@@ -740,14 +746,16 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             let avx = moves
                 || matches!(op, 0x114 | 0x115 | 0x154..=0x157)
                 || is_ymm_float(op) && pp < 2
-                || (is_ymm_own(op) || matches!(op, 0x318 | 0x319)) && pp == 1
+                || (is_ymm_own(op) || matches!(op, 0x318 | 0x319 | 0x21a)) && pp == 1
                 // (R258: the blends of floats by a register.)
                 || matches!(op, 0x34a | 0x34b) && pp == 1;
             // (R257: those that are each half's, the halves of whole numbers and
             // VPERM2I128.)
             // (R258: the FMAs of every element, and the blend of bytes.)
+            // (R262: VPMULUDQ, and VBROADCASTI128.)
             let avx2 = is_lanewise(op)
-                || op == 0x1d7
+                || matches!(op, 0x1d7 | 0x1f4)
+                || op == 0x25a && pp == 1
                 || is_broadcast(op)
                 || (is_ymm_lane(op) || matches!(op, 0x338 | 0x339 | 0x346 | 0x34c) || is_fma_packed(op)) && pp == 1;
             if !(avx || avx2 && crate::cpu::haswell()) {
@@ -765,7 +773,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             let len = at;
             return Some(Ins { op, len, size: 32, rex: false, reg: 0, rm: Rm::Reg(0), imm: 0, seg: 0, pre: 0, vex: false, v: 0, long: false });
         }
-        if !(general || is_vex(op) || (is_broadcast(op) || is_fma(op) || is_fma_packed(op)) && crate::cpu::haswell() || long && (is_ymm_own(op) || is_ymm_half(op) || op == 0x346)) {
+        if !(general || is_vex(op) || (is_broadcast(op) || is_fma(op) || is_fma_packed(op)) && crate::cpu::haswell() || long && (is_ymm_own(op) || is_ymm_half(op) || is_ymm_twice(op) || op == 0x346)) {
             return None;
         }
         // W: 64 bits for the four with a general register or an integer in
@@ -956,6 +964,8 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             0x1c2 => (0..8).contains(&ins.imm),
             // VBROADCASTSS and VBROADCASTSD from a register are a Haswell's.
             0x218 | 0x219 => matches!(ins.rm, Rm::Mem { .. }) || crate::cpu::haswell(),
+            // VBROADCASTF128 and VBROADCASTI128 are from memory alone.
+            0x21a | 0x25a => matches!(ins.rm, Rm::Mem { .. }),
             _ => true,
         };
         // Behind VEX: 66h for all but the two moves; a register in vvvv only where
@@ -967,7 +977,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
                 0x128 | 0x129 | 0x12b | 0x12c | 0x12e | 0x12f | 0x16e | 0x16f | 0x170 | 0x17e | 0x17f | 0x1d6 | 0x1d7 | 0x1e7 | 0x21c..=0x21e | 0x1ae => false,
                 op if is_broadcast(op) => false,
                 // VPERMILPD by a byte, VBROADCASTSS and VBROADCASTSD (R256).
-                0x305 | 0x218 | 0x219 => false,
+                0x305 | 0x218 | 0x219 | 0x21a | 0x25a => false,
                 // VEXTRACTF128 and VEXTRACTI128 (R257).
                 0x319 | 0x339 => false,
                 // The packed square root has one source; the scalar one keeps the
@@ -2837,6 +2847,29 @@ impl Emit<'_> {
                 self.broadcast(ins);
                 upper(self, false, reg, reg);
             }
+            // VPMULUDQ (R262): PMULUDQ's three instructions on the lower halves, and
+            // again on the upper.
+            0x1f4 => {
+                let b = match ins.rm {
+                    Rm::Reg(s) => {
+                        upper(self, true, V2, s);
+                        s
+                    }
+                    Rm::Mem { base, index, disp } => {
+                        let a = self.address(base, index, disp);
+                        self.pair(a, V1, V2);
+                        V1
+                    }
+                };
+                upper(self, true, V0, v);
+                self.put(a64::xtn_2d(VX, v));
+                self.put(a64::xtn_2d(V1, b));
+                self.put(a64::umull_2d(reg, VX, V1));
+                self.put(a64::xtn_2d(V0, V0));
+                self.put(a64::xtn_2d(V2, V2));
+                self.put(a64::umull_2d(V0, V0, V2));
+                upper(self, false, V0, reg);
+            }
             // Element by element: the host's instruction on the lower halves, and
             // again on the upper.
             op => {
@@ -2880,7 +2913,16 @@ impl Emit<'_> {
                 op if is_fma_packed(op) => self.fma_packed(ins, at, n),
                 0x34a..=0x34c => self.ymm_blend(ins),
                 0x305 | 0x306 | 0x346 => self.ymm_permute(ins),
-                op if is_lanewise(op) || op == 0x1d7 || is_broadcast(op) || matches!(op, 0x218 | 0x219) => self.ymm_op(ins),
+                op if is_ymm_twice(op) => {
+                    // 128 bits from anywhere in memory, loaded once: both halves.
+                    self.vex = true;
+                    let b = self.fsrc(ins.rm, FpSize::Q);
+                    self.vex = false;
+                    self.upper(false, b, ins.reg);
+                    self.put(a64::vlogic(VLogic::Orr, ins.reg, b, b));
+                    self.mark_upper(true);
+                }
+                op if is_lanewise(op) || matches!(op, 0x1d7 | 0x1f4) || is_broadcast(op) || matches!(op, 0x218 | 0x219) => self.ymm_op(ins),
                 _ => self.ymm_move(ins),
             }
             // (The arithmetic tested what it made with the host's flags, as that

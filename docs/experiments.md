@@ -291,3 +291,4 @@ number passes the file's last, a new file is begun.
 - R259: the long checks side by side (2026-12-12)
 - R260: a block that begins with a CMOVcc, or with the flags in RFLAGS (2026-12-13)
 - R261: where cryptography's seconds as a Haswell are (2026-12-13)
+- R262: VBROADCASTI128, VBROADCASTF128 and VPMULUDQ of 256 bits (2026-12-13)

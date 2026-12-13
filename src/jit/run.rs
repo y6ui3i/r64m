@@ -3965,6 +3965,119 @@ mod tests {
     }
 
     #[test]
+    fn a_half_to_both_and_pmuludq_of_256_bits() {
+        // R262. VBROADCASTF128 as an Ivy Bridge and as a Haswell, VBROADCASTI128
+        // and VPMULUDQ of 256 bits as a Haswell: into the lower and the upper
+        // eight, from any address; VPMULUDQ of registers every way they can be
+        // one, and with the operand in memory. Held to the interpreter.
+        use crate::jit::translate::translate;
+        let data: Vec<u8> = (0..64u8).map(|i| 0x35 ^ i.wrapping_mul(29)).collect();
+        for haswell in [false, true] {
+            crate::cpu::HASWELL_HERE.with(|h| h.set(haswell));
+            let mut code = Vec::new();
+            let mut programs = Vec::new();
+            for op in if haswell { vec![0x1a, 0x5a] } else { vec![0x1a] } {
+                for (reg, at) in [(1, 0), (1, 3), (9, 8), (15, 21)] {
+                    programs.push(CODE + code.len() as u64);
+                    code.extend(vex3(2, 1, true, op, reg, 0, Err(at)));
+                    code.extend([0x0f, 0x05]);
+                }
+            }
+            if haswell {
+                for (reg, v, rm) in [(1, 2, Ok(3)), (1, 1, Ok(3)), (1, 2, Ok(1)), (1, 2, Ok(2)), (1, 1, Ok(1)), (9, 10, Ok(11)), (1, 2, Err(8)), (1, 1, Err(5))] {
+                    programs.push(CODE + code.len() as u64);
+                    code.extend(vex3(1, 1, true, 0xf4, reg, v, rm));
+                    code.extend([0x0f, 0x05]);
+                }
+            }
+            for check in [true, false] {
+                let mut m = guest(&code, &data);
+                let mut jit = Jit::new(check, 1).unwrap();
+                for seed in [1, 40, 77] {
+                    for &rip in &programs {
+                        assert_eq!(translate(&m, rip, false).map(|b| b.starts.len()), Some(1), "at {:#x}", rip - CODE);
+                        both(&mut jit, &mut m, rip, &|c| {
+                            c.reg[RSI] = DATA;
+                            for i in 0..32 {
+                                c.xmm[i] = telling(i as u64 + seed);
+                                c.ymm[i] = telling(i as u64 + seed + 100);
+                            }
+                        });
+                    }
+                }
+                assert!(jit.stats.entered as usize >= programs.len());
+            }
+        }
+        // Said outright, as a Haswell: vbroadcasti128 ymm1, [rsi + 8] has the 16
+        // bytes in both halves; vpmuludq ymm1, ymm2, ymm3 the products of the
+        // lower 32 bits of each 64.
+        let mut code = vex3(2, 1, true, 0x5a, 1, 0, Err(8));
+        code.extend([0x0f, 0x05]);
+        let (c, _) = checked(&code, &data, &|c| c.reg[RSI] = DATA);
+        let half = [u64::from_le_bytes(data[8..16].try_into().unwrap()), u64::from_le_bytes(data[16..24].try_into().unwrap())];
+        assert_eq!([c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3]], [half[0], half[1], half[0], half[1]]);
+        assert_eq!(c.in_use, 6);
+        let mut code = vex3(1, 1, true, 0xf4, 1, 2, Ok(3));
+        code.extend([0x0f, 0x05]);
+        let (c, _) = checked(&code, &[], &|c| {
+            (c.xmm[4], c.xmm[5], c.ymm[4], c.ymm[5]) = (0x1_0000_0003, u64::MAX, 0xffff_ffff_0000_0000, 0x7_8000_0000);
+            (c.xmm[6], c.xmm[7], c.ymm[6], c.ymm[7]) = (0xffff_ffff_0000_0005, u64::MAX, 9, 0x9_0000_0002);
+        });
+        assert_eq!([c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3]], [15, 0xffff_fffe_0000_0001, 0, 0x1_0000_0000]);
+
+        // What begins no block: VBROADCASTI128 and VPMULUDQ of 256 bits as an Ivy
+        // Bridge; to neither, the broadcasts of a register, of 128 bits, with W or
+        // with a first source named.
+        let begun = |code: &[u8]| translate(&guest(code, &[]), CODE, false).is_some();
+        let w = |op: u8| {
+            let mut code = vexg(2, 1, true, op, 1, 0, Err(0));
+            code[2] |= 4;
+            code
+        };
+        let haswells = [vex3(2, 1, true, 0x5a, 1, 0, Err(0)), vex3(1, 1, true, 0xf4, 1, 2, Ok(3))];
+        let neither = [
+            vex3(2, 1, true, 0x1a, 1, 0, Ok(2)),
+            vex3(2, 1, true, 0x5a, 1, 0, Ok(2)),
+            vex3(2, 1, false, 0x1a, 1, 0, Err(0)),
+            vex3(2, 1, false, 0x5a, 1, 0, Err(0)),
+            vex3(2, 1, true, 0x1a, 1, 2, Err(0)),
+            vex3(2, 1, true, 0x5a, 1, 2, Err(0)),
+            vex3(2, 0, true, 0x5a, 1, 0, Err(0)),
+            w(0x1a),
+            w(0x5a),
+        ];
+        for haswell in [false, true] {
+            crate::cpu::HASWELL_HERE.with(|h| h.set(haswell));
+            assert!(begun(&vex3(2, 1, true, 0x1a, 1, 0, Err(0))));
+            for code in &haswells {
+                assert_eq!(begun(code), haswell, "{code:02x?}");
+            }
+            for code in &neither {
+                assert!(!begun(code), "{code:02x?}");
+            }
+        }
+        // Each at memory the guest has not: the fault is the guest's at the
+        // instruction, the registers and their upper halves as they were.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        for one in [vex3(2, 1, true, 0x5a, 1, 0, Err(0)), vex3(2, 1, true, 0x1a, 1, 0, Err(0)), vex3(1, 1, true, 0xf4, 1, 2, Err(0)), vex3(1, 1, true, 0xf4, 1, 1, Err(0))] {
+            let mut code = one.clone();
+            code.extend([0x0f, 0x05]);
+            for exact in [true, false] {
+                let mut m = guest(&code, &[0xaa; 4096]);
+                let mut jit = Jit::new(exact, 1).unwrap();
+                let mut c = Cpu::new(CODE, DATA + 4096);
+                c.reg[RSI] = DATA + 16384;
+                (c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3], c.xmm[4], c.ymm[4]) = (1, 2, 3, 4, 5, 6);
+                let Event::Stop(stop) = jit.run(&mut c, &mut m) else { panic!("it went on") };
+                assert_eq!(stop, Stop::Fault(crate::mem::Fault::at(c.reg[RSI], Access::Read)), "{one:02x?}");
+                assert_eq!((c.rip, c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3], c.xmm[4], c.ymm[4]), (CODE, 1, 2, 3, 4, 5, 6), "{one:02x?}");
+                assert_eq!(jit.stats.faults, 1, "{one:02x?}: the block ran into it");
+            }
+        }
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
+    #[test]
     fn of_r258_what_is_a_haswells_what_is_not_translated_and_what_faults() {
         // R258. The FMAs of every element begin a block for a Haswell alone, at
         // 128 bits and at 256, and so does VPBLENDVB of 256 bits; VBLENDVPS and
