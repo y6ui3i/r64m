@@ -298,3 +298,4 @@ number passes the file's last, a new file is begun.
 - R266: the order of memory between threads, by litmus tests (2026-12-13)
 - R267: the README's numbers taken again, and the three works beside QEMU and native (2026-12-13)
 - R268: the permutes across the halves in the translator (2026-12-13)
+- R269: what numpy's sorts take beside the permutes: compares and masks of 256 bits, POPCNT, the blends by a byte (2026-12-13)
