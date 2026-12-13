@@ -4217,6 +4217,25 @@ mod tests {
                     }
                 }
             }
+            // Flags made before one of those that test what they made are read
+            // after it: cmp eax, ecx; the instruction; sete dl; setb bl.
+            for (kind, one) in [
+                (1, vec![0x0f, 0x5a, 0xca]),
+                (0, vec![0x66, 0x0f, 0x5a, 0xca]),
+                (0, vec![0x66, 0x0f, 0x3a, 0x09, 0xca, 9]),
+                (1, vec![0x66, 0x0f, 0x3a, 0x08, 0xca, 4]),
+                (0, vec![0x66, 0x0f, 0x3a, 0x0b, 0xca, 10]),
+                (1, vec![0x66, 0x0f, 0x3a, 0x0a, 0xca, 0]),
+                (0, vec![0x66, 0x0f, 0xd0, 0xca]),
+                (1, vec![0xf2, 0x0f, 0xd0, 0xca]),
+                (0, vec![0x66, 0x0f, 0x7c, 0xca]),
+                (1, vec![0xf2, 0x0f, 0x7c, 0xca]),
+            ] {
+                let mut all = vec![0x39, 0xc8];
+                all.extend(one);
+                all.extend([0x0f, 0x94, 0xc2, 0x0f, 0x92, 0xc3]);
+                add(&mut code, kind, all);
+            }
             for check in [true, false] {
                 let mut m = guest(&code, &data);
                 let mut jit = Jit::new(check, 1).unwrap();
@@ -4232,6 +4251,7 @@ mod tests {
                                 x ^= x << 17;
                                 x
                             };
+                            (c.reg[RAX], c.reg[crate::cpu::RCX]) = [(1, 1), (1, 2), (2, 1), (0, u64::MAX), (7, 7)][(seed % 5) as usize];
                             for i in 0..32 {
                                 for (half, to) in [&mut c.xmm[i], &mut c.ymm[i]].into_iter().enumerate() {
                                     let n = next() as usize;
@@ -4269,8 +4289,9 @@ mod tests {
                 code.extend([0x0f, 0x05]);
             }
             // movlps and movhps of two registers are other instructions; movlpd
-            // and movhpd of two are none.
-            for one in [&[0x66, 0x0f, 0x13, 0xca][..], &[0x66, 0x0f, 0x17, 0xca], &[0x0f, 0x13, 0xca], &[0x0f, 0x17, 0xca]] {
+            // and movhpd of two are none. And hadd and addsub without a prefix,
+            // or with F3h, are none.
+            for one in [&[0x66, 0x0f, 0x13, 0xca][..], &[0x66, 0x0f, 0x17, 0xca], &[0x0f, 0x13, 0xca], &[0x0f, 0x17, 0xca], &[0x0f, 0x7c, 0xca], &[0x0f, 0xd0, 0xca], &[0xf3, 0x0f, 0x7c, 0xca], &[0xf3, 0x0f, 0xd0, 0xca]] {
                 starts.push(CODE + code.len() as u64);
                 code.extend(one);
                 code.extend([0x0f, 0x05]);
@@ -4370,6 +4391,25 @@ mod tests {
                 assert_eq!((c.rip, c.xmm[2], c.xmm[3], c.xmm[4], c.ymm[2]), (CODE, 1, 2, 3, 4), "{one:02x?}");
                 assert_eq!(jit.stats.faults, 1, "{one:02x?}: the block ran into it");
             }
+        }
+        // No more of memory is read or written than the instruction's: at the
+        // last bytes that are there. cvtps2pd, movddup, roundsd xmm1, [rsi];
+        // roundss xmm1, [rsi + 4]; movlps, movhpd [rsi], xmm1; vcvtps2pd.
+        for code in [
+            &[0x0f, 0x5a, 0x0e, 0x0f, 0x05][..],
+            &[0xf2, 0x0f, 0x12, 0x0e, 0x0f, 0x05],
+            &[0x66, 0x0f, 0x3a, 0x0b, 0x0e, 9, 0x0f, 0x05],
+            &[0x66, 0x0f, 0x3a, 0x0a, 0x4e, 0x04, 9, 0x0f, 0x05],
+            &[0x0f, 0x13, 0x0e, 0x0f, 0x05],
+            &[0x66, 0x0f, 0x17, 0x0e, 0x0f, 0x05],
+            &[0xc5, 0xf8, 0x5a, 0x0e, 0x0f, 0x05],
+        ] {
+            let mut m = guest(code, &[0; 4096]);
+            let mut jit = Jit::new(false, 1).unwrap();
+            let c = both(&mut jit, &mut m, CODE, &|c| (c.reg[RSI], c.xmm[2], c.xmm[3]) = (DATA + 4088, 3, 4));
+            assert_eq!(c.rip, CODE + code.len() as u64, "{code:02x?}");
+            assert_eq!(jit.stats.faults, 0, "{code:02x?}");
+            assert!(jit.stats.entered >= 1, "{code:02x?}");
         }
         // roundpd xmm1, [rsi + 8], 9 and packssdw xmm1, [rsi + 8]: not at a
         // multiple of 16, the interpreter's general protection fault; behind VEX
