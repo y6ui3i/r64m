@@ -528,6 +528,8 @@ extern "C" fn on_fault(signal: libc::c_int, info: *mut libc::siginfo_t, context:
     let cpu = regs[CPU as usize] as *mut Cpu;
     unsafe { (*cpu).fault_pc = *pc };
     unsafe { (*cpu).fault_addr = if info.is_null() { 0 } else { (*info).si_addr() as u64 } };
+    // (`BUS_ADRALN` is 1 on Linux and on macOS.)
+    unsafe { (*cpu).fault_unaligned = signal == libc::SIGBUS && !info.is_null() && (*info).si_code == 1 };
     regs[REASON as usize] = LEFT_BY_FAULT;
     *pc = unsafe { (*cpu).way_out };
 }

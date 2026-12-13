@@ -1584,6 +1584,12 @@ struct Emit<'a> {
     /// between the two instructions that take the base off and put it on again,
     /// around an instruction of registers alone that can leave by no way out.
     plain: bool,
+    /// The host has refused an ordered access of the instruction being translated
+    /// for its alignment (R271): its loads and stores are plain ones, a full
+    /// barrier before a store (all before it is done first, as a store that
+    /// releases has it) and after a load (nothing after it is done before it, as
+    /// the ordered load has it). Only in an ordered block.
+    refused: bool,
     /// The stretches of `w` that each as a whole add a constant to RSP (ADD and SUB
     /// of RSP and a constant, whose host's instructions may set the flags and take
     /// the constant from a register): where each begins and ends, and the constant.
@@ -1665,6 +1671,10 @@ impl Emit<'_> {
         if !self.ordered {
             return self.put(a64::mem_reg(size, op, rt, BASE, at));
         }
+        if self.refused {
+            let store = matches!(op, Op::Store);
+            return self.between(store, a64::mem_reg(size, op, rt, BASE, at));
+        }
         self.put(a64::arith(true, false, false, HOST, BASE, at, 0));
         match op {
             Op::Store => self.put(a64::stlr(size, rt, HOST)),
@@ -1676,6 +1686,18 @@ impl Emit<'_> {
         }
     }
 
+    /// A plain access in an ordered block (see `refused`): the barrier before a
+    /// store, after a load.
+    fn between(&mut self, store: bool, access: u32) {
+        if store {
+            self.put(a64::DMB_ISH);
+        }
+        self.put(access);
+        if !store {
+            self.put(a64::DMB_ISH);
+        }
+    }
+
     /// The same for a vector register. Ordered, it goes by way of T4 (and T5 for the
     /// upper half of all 128 bits): the host's ordered accesses are of general
     /// registers. A register loaded is not changed before its last load.
@@ -1683,6 +1705,9 @@ impl Emit<'_> {
         self.held(at);
         if !self.ordered {
             return self.put(a64::fp_mem(size, load, rt, BASE, at));
+        }
+        if self.refused {
+            return self.between(!load, a64::fp_mem(size, load, rt, BASE, at));
         }
         let part = if size == FpSize::S { Size::W } else { Size::X };
         let wide = size != FpSize::S;
@@ -4086,8 +4111,12 @@ fn size(bits: u32) -> Size {
 /// or not anything can read them.
 #[cfg(test)]
 pub fn translate(m: &Mem, rip: u64, exact: bool) -> Option<Built> {
-    translate_with(m, rip, exact, false, &mut Spare::default())
+    translate_with(m, rip, exact, false, &Refused::default(), &mut Spare::default())
 }
+
+/// The guest's instructions of which the host has refused an ordered access for
+/// its alignment (R271), by their addresses.
+pub type Refused = std::collections::HashSet<u64>;
 
 /// The vectors a translation fills, kept from one block to the next (R201): made
 /// anew for each block they were most of what making one asked the allocator for,
@@ -4128,8 +4157,8 @@ fn emptied<T>(v: &mut Vec<T>) -> Vec<T> {
 /// The same, with the vectors of `spare`; with `ordered`, for a process that has more
 /// than one thread: every load and store of the guest's memory keeps x86's order
 /// between threads.
-pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut Spare) -> Option<Built> {
-    let mut e = Emit { w: emptied(&mut spare.words), marked: false, kept: [None; 16], keep_next: 0, ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), now: (0, 0), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, strict: strict(), plain: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new), idle: Vec::new(), leaves: None };
+pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &Refused, spare: &mut Spare) -> Option<Built> {
+    let mut e = Emit { w: emptied(&mut spare.words), marked: false, kept: [None; 16], keep_next: 0, ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), now: (0, 0), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, strict: strict(), plain: false, refused: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new), idle: Vec::new(), leaves: None };
     let mut starts = emptied(&mut spare.starts);
     let mut taken: Vec<Taken> = Vec::new();
     let mut sse = false;
@@ -4179,6 +4208,7 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
         let due_before = e.due;
         e.seg = if ins.op == 0x8d { 0 } else { ins.seg };
         starts.push((e.w.len() as u32, at));
+        e.refused = ordered && refused.contains(&at);
         e.begin(at, starts.len() - 1);
         let next = at.wrapping_add(ins.len as u64);
         let (bits, reg, field) = (ins.size, ins.reg, ins.reg & 7);
@@ -5172,12 +5202,13 @@ impl Emit<'_> {
             At::Slot(disp) => disp,
         };
         self.stack_held(disp);
-        if !self.ordered {
-            return self.put(if a64::reaches_scaled(size as u32, disp) {
+        if !self.ordered || self.refused {
+            let access = if a64::reaches_scaled(size as u32, disp) {
                 a64::mem_imm(size, op, rt, RSP, disp as u32)
             } else {
                 a64::mem_unscaled(size, op, rt, RSP, disp as i32)
-            });
+            };
+            return if self.ordered { self.between(matches!(op, Op::Store), access) } else { self.put(access) };
         }
         self.put(a64::arith_imm(true, disp < 0, false, HOST, RSP, disp.unsigned_abs() as u32, false));
         match op {
@@ -5227,7 +5258,9 @@ impl Emit<'_> {
     /// made, so that a fault finds RSP as it was.
     fn push(&mut self, src: u8) {
         self.stack_held(-8);
-        if self.ordered {
+        if self.ordered && self.refused {
+            self.between(true, a64::mem_pre(Size::X, Op::Store, src, RSP, -8));
+        } else if self.ordered {
             self.put(a64::arith_imm(true, true, false, HOST, RSP, 8, false));
             self.put(a64::stlr(Size::X, src, HOST));
             self.put(a64::mov(true, RSP, HOST));
@@ -5270,7 +5303,9 @@ impl Emit<'_> {
     /// POP into `to` (not RSP): one load, after which RSP's register is moved.
     fn pop(&mut self, to: u8) {
         self.stack_held(0);
-        if self.ordered {
+        if self.ordered && self.refused {
+            self.between(false, a64::mem_post(Size::X, Op::Load, to, RSP, 8));
+        } else if self.ordered {
             self.put(a64::ldapr(Size::X, T0, RSP));
             self.put(a64::arith_imm(true, false, false, RSP, RSP, 8, false));
             self.put(a64::mov(true, to, T0));

@@ -61,6 +61,8 @@ pub struct Cpu {
     pub fault_pc: u64,
     /// The address it faulted at (R149: a check's way out names its instruction so).
     pub fault_addr: u64,
+    /// The host refused the access for its alignment (R271), not for the page.
+    pub fault_unaligned: bool,
     /// The jump generated code was left by, if it is one that can be rewritten to go
     /// to its target's block; zero if it was left some other way.
     /// Where generated code goes to leave: an address in `jit::enter`, written by it.
@@ -139,6 +141,7 @@ impl Cpu {
             flag_rec: [0; 3],
             fault_pc: 0,
             fault_addr: 0,
+            fault_unaligned: false,
             way_out: 0,
             left_from: 0,
             ran: 0,

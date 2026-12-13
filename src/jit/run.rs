@@ -180,12 +180,19 @@ pub struct Stats {
     pub running: u64,
     /// Blocks taken from the cache of translations (ADR 0021), not translated.
     pub from_cache: u64,
+    /// Instructions of which the host refused an ordered access for its alignment,
+    /// each remembered and its block dropped to be made again (R271).
+    pub refused: u64,
 }
 
 pub struct Jit {
     code: Code,
     /// The vectors of the next translation (R201).
     spare: translate::Spare,
+    /// The instructions of which the host refused an ordered access for its
+    /// alignment (R271): translated again, their accesses are plain ones between
+    /// barriers.
+    refused: translate::Refused,
     blocks: Vec<Block>,
     /// What is known of each address arrived at.
     places: HashMap<u64, Place, BuildHasherDefault<OfAddress>>,
@@ -325,6 +332,7 @@ impl Jit {
     fn bare(check: bool, hot: u8) -> std::io::Result<Jit> {
         Ok(Jit {
             spare: Default::default(),
+            refused: Default::default(),
             code: Code::new(CODE_BYTES)?,
             blocks: Vec::new(),
             places: HashMap::default(),
@@ -714,6 +722,15 @@ impl Jit {
             c.steps += i as u64;
             self.stats.in_blocks += i as u64;
             self.stats.faults += 1;
+            // Refused for its alignment, an ordered access that is no multiple of
+            // its size: the interpreter makes it this once, and the block is made
+            // again with the instruction's accesses plain ones (R271).
+            let word = unsafe { (pc as *const u32).read() };
+            if c.fault_unaligned && a64::ordered_size(word).is_some_and(|size| c.fault_addr % size != 0) && self.refused.insert(c.rip) {
+                self.stats.refused += 1;
+                let (first, found) = (block.first, self.blocks.partition_point(|b| b.code as u64 <= pc) - 1);
+                self.drop_block(first, found);
+            }
             return Ok(false);
         }
         if let Some((want, written)) = expected {
@@ -777,6 +794,57 @@ impl Jit {
         made
     }
 
+    /// What goes with a block that is dropped: the jumps rewritten to come to it go
+    /// to their own ways out again, its landings are forgotten, and the pages it
+    /// held are held by one block fewer.
+    fn unhook(&mut self, id: usize) {
+        for (site, unjoined) in std::mem::take(&mut self.blocks[id].incoming) {
+            let words = ((unjoined as i64 - site as i64) / 4) as i32;
+            // A conditional jump made to come here (R195) is put back as one.
+            let now = unsafe { (site as *const u32).read() };
+            // (An unjoined way out is a `bl`: R228.)
+            let back = if now & 0xff00_0010 == 0x5400_0000 { a64::b_cond_bits(now & 15, words) } else { a64::bl(words) };
+            unsafe { self.code.rewrite(site as *const u8, back) };
+        }
+        // Its landings are of calls that are no longer there.
+        for (next, pad) in std::mem::take(&mut self.blocks[id].pads) {
+            if self.pads.get(&next) == Some(&pad) {
+                self.pads.remove(&next);
+            }
+            let place = &mut self.table[Self::place(self.table.len(), next)];
+            if *place == [next, pad] {
+                *place = [u64::MAX, self.miss];
+            }
+        }
+        let (from, to) = self.blocks[id].guest;
+        // (A block that is not guarded was not counted. It goes with the rest of
+        // its host page all the same: more than is needed, never less.)
+        let counted = if self.blocks[id].guarded { from & !(PAGE - 1)..to } else { 0..0 };
+        for page in counted.step_by(PAGE as usize) {
+            if let Some(n) = self.holds.get_mut(&page) {
+                *n -= 1;
+                if *n == 0 {
+                    self.holds.remove(&page);
+                }
+            }
+        }
+    }
+
+    /// Drops the one block `id`, which begins at `first`: it is no longer found, by
+    /// the map or by generated code, and is made again when arrived at (R271). Its
+    /// pages stay marked as code's: other blocks may lie in them.
+    fn drop_block(&mut self, first: u64, id: usize) {
+        if !matches!(self.places.get(&first), Some(&Place::Block(at)) if at == id) {
+            return;
+        }
+        self.places.remove(&first);
+        let place = &mut self.table[Self::place(self.table.len(), first)];
+        if place[0] == first {
+            *place = [u64::MAX, self.miss];
+        }
+        self.unhook(id);
+    }
+
     fn timed_make(&mut self, rip: u64, m: &mut Mem) -> bool {
         if !self.timed {
             return self.make(rip, m);
@@ -793,7 +861,7 @@ impl Jit {
         if self.writes.get(&page).is_some_and(|&n| n >= GIVEN_UP) {
             return false;
         }
-        let Some(built) = translate::translate_with(m, rip, self.check, self.ordered, &mut self.spare) else {
+        let Some(built) = translate::translate_with(m, rip, self.check, self.ordered, &self.refused, &mut self.spare) else {
             return false;
         };
         self.keep_block(rip, m, built, true)
@@ -812,8 +880,18 @@ impl Jit {
         let Some(built) = super::cache::find(super::cache::key(rip, self.ordered), m) else {
             return false;
         };
+        // Made before the host refused one of its accesses: it would be refused
+        // again (R271).
+        if self.holds_refused(&built) {
+            return false;
+        }
         self.stats.from_cache += 1;
         self.keep_block(rip, m, built, false)
+    }
+
+    /// Whether one of the block's instructions is among those refused (R271).
+    fn holds_refused(&self, built: &Built) -> bool {
+        !self.refused.is_empty() && built.starts.iter().any(|&(_, at)| self.refused.contains(&at))
     }
 
     /// Keeps a block: its code written, its lookups, landings and pages set up.
@@ -826,7 +904,7 @@ impl Jit {
         let (from, to) = built.seen.map_or((rip, built.end), |(lo, hi)| (lo.min(rip), hi.max(built.end)));
         // Whether the guest may write any page of it (ADR 0016), asked once (R087).
         let guarded = m.guest_may_write(from & !(PAGE - 1), to.next_multiple_of(PAGE));
-        if fresh && !guarded && super::cache::on() && !self.check {
+        if fresh && !guarded && super::cache::on() && !self.check && !self.holds_refused(&built) {
             super::cache::keep(super::cache::key(rip, self.ordered), rip, &built, m);
         }
         let Built { mut words, starts, end, pads, lookups, counted, body, read, far, .. } = built;
@@ -1022,36 +1100,7 @@ impl Jit {
             _ => *rip < start || *rip >= end,
         });
         for id in dropped {
-            for (site, unjoined) in std::mem::take(&mut self.blocks[id].incoming) {
-                let words = ((unjoined as i64 - site as i64) / 4) as i32;
-                // A conditional jump made to come here (R195) is put back as one.
-                let now = unsafe { (site as *const u32).read() };
-                // (An unjoined way out is a `bl`: R228.)
-                let back = if now & 0xff00_0010 == 0x5400_0000 { a64::b_cond_bits(now & 15, words) } else { a64::bl(words) };
-                unsafe { self.code.rewrite(site as *const u8, back) };
-            }
-            // Its landings are of calls that are no longer there.
-            for (next, pad) in std::mem::take(&mut self.blocks[id].pads) {
-                if self.pads.get(&next) == Some(&pad) {
-                    self.pads.remove(&next);
-                }
-                let place = &mut self.table[Self::place(self.table.len(), next)];
-                if *place == [next, pad] {
-                    *place = [u64::MAX, self.miss];
-                }
-            }
-            let (from, to) = self.blocks[id].guest;
-            // (A block that is not guarded was not counted. It goes with the rest of
-            // its host page all the same: more than is needed, never less.)
-            let counted = if self.blocks[id].guarded { from & !(PAGE - 1)..to } else { 0..0 };
-            for page in counted.step_by(PAGE as usize) {
-                if let Some(n) = self.holds.get_mut(&page) {
-                    *n -= 1;
-                    if *n == 0 {
-                        self.holds.remove(&page);
-                    }
-                }
-            }
+            self.unhook(id);
         }
         // A block of a neighbouring host page may reach into this one and was dropped
         // with the rest: its other page stays marked until it is written, which is
@@ -2679,8 +2728,11 @@ mod tests {
         assert_eq!(c.reg[RBX], 0);
         assert_eq!(m.read_u32(CODE + 4096 - 4), Ok(0xdddd_dddd));
         // Each round the store reached the code's own page: forgotten each time.
-        assert_eq!(jit.stats.forgotten, 3);
-        assert_eq!(jit.stats.beside, 0);
+        // (Ordered, the host refuses the first store for its alignment before it
+        // looks at the page: the block is dropped for that, R271, and the
+        // interpreter's store then finds no block in the page to forget.)
+        let ordered = std::env::var_os("R64M_ORDERED").is_some();
+        assert_eq!((jit.stats.forgotten, jit.stats.beside), if ordered { (2, 1) } else { (3, 0) });
     }
 
     #[test]
@@ -6801,9 +6853,10 @@ mod tests {
             c.reg[9] = 0xfedc_ba98_7654_3210;
         });
         // (Ordered, an access of 16 bytes that is not aligned and crosses a line of
-        // 16 is refused by the host and made by the interpreter: one of these, twice.)
+        // 16 is refused by the host and made by the interpreter: one of these, the
+        // first time. The second time its block is made with the access plain: R271.)
         let ordered = std::env::var_os("R64M_ORDERED").is_some();
-        assert_eq!(n as usize, list.len() * 2 - if ordered { 2 } else { 0 });
+        assert_eq!(n as usize, list.len() * 2 - if ordered { 1 } else { 0 });
         // Said outright, one of each kind: movsd from a register keeps the upper half
         // and from memory clears it; movd clears all above 32 bits.
         let (c, _) = checked(&[0xf2, 0x0f, 0x10, 0xca, 0xf2, 0x0f, 0x10, 0x1e, 0x66, 0x0f, 0x6e, 0xe0, 0x0f, 0x05], &9u64.to_le_bytes(), &|c| {
@@ -6813,6 +6866,74 @@ mod tests {
             c.reg[RSI] = DATA;
         });
         assert_eq!((c.xmm[2], c.xmm[3], c.xmm[6], c.xmm[7], c.xmm[8], c.xmm[9]), (3, 2, 9, 0, 5, 0));
+    }
+
+    #[test]
+    fn an_access_the_host_refused_for_its_alignment_is_made_plain_the_next_time() {
+        // (R271.) Ordered, each of these is at an address that is no multiple of its
+        // size and goes across a line of 16 bytes:
+        //   mov ecx, 3
+        // again:
+        //   movups [rsi], xmm1; movups xmm2, [rsi]
+        //   mov [rdi], rax; add rax, [rdi]; mov [rbx], edx
+        //   push rax; pop r8
+        //   vmovups [rsi + 32], ymm1; vmovups ymm3, [rsi + 32]
+        //   sub ecx, 1; jne again; syscall
+        let code = [
+            0xb9, 0x03, 0x00, 0x00, 0x00, 0x0f, 0x11, 0x0e, 0x0f, 0x10, 0x16, 0x48, 0x89, 0x07, 0x48, 0x03, 0x07, 0x89, 0x13, 0x50, 0x41, 0x58, 0xc5, 0xfc, 0x11,
+            0x4e, 0x20, 0xc5, 0xfc, 0x10, 0x5e, 0x20, 0x83, 0xe9, 0x01, 0x75, 0xe0, 0x0f, 0x05,
+        ];
+        let data: Vec<u8> = (0..=255u8).map(|i| i.wrapping_mul(29) ^ 0x5a).collect();
+        let run = |ordered: bool| {
+            let mut m = guest(&code, &data);
+            let mut jit = Jit::new(false, 1).unwrap();
+            jit.ordered = ordered;
+            let mut c = Cpu::new(CODE, DATA + 2048 + 4);
+            fill_xmm(&mut c);
+            for (i, y) in c.ymm.iter_mut().enumerate() {
+                *y = 0x0123_4567_89ab_cdef ^ (i as u64) << 20;
+            }
+            (c.reg[RAX], c.reg[RDX]) = (0x1122_3344_5566_7788, 0xcafe_f00d);
+            (c.reg[RSI], c.reg[crate::cpu::RDI], c.reg[RBX]) = (DATA + 9, DATA + 64 + 12, DATA + 128 + 14);
+            let Event::Syscall = jit.run(&mut c, &mut m) else { panic!("it stopped") };
+            let mut mem = vec![0u8; 4096];
+            m.read_bytes(DATA, &mut mem).unwrap();
+            (c.reg, c.xmm, c.ymm, c.rip, c.steps, mem, jit.stats.faults, jit.stats.refused)
+        };
+        let (plain, ordered) = (run(false), run(true));
+        assert_eq!((plain.0, plain.1, plain.2, plain.3, plain.4), (ordered.0, ordered.1, ordered.2, ordered.3, ordered.4));
+        assert!(plain.5 == ordered.5, "memory differs");
+        // Each of the nine was refused once, in the first turn, and never again.
+        assert_eq!((plain.6, plain.7), (0, 0));
+        assert_eq!((ordered.6, ordered.7), (9, 9));
+        // What the translator makes of them: no ordered access left in a refused
+        // instruction, a barrier for each access; the others as they were.
+        let m = guest(&code, &data);
+        let all: translate::Refused = [5u64, 8, 11, 14, 17, 19, 20, 22, 27].iter().map(|at| CODE + at).collect();
+        let none = translate::translate_with(&m, CODE, false, true, &Default::default(), &mut Default::default()).unwrap();
+        let made = translate::translate_with(&m, CODE, false, true, &all, &mut Default::default()).unwrap();
+        let ordered_in = |b: &translate::Built, i: usize| {
+            let end = b.starts.get(i + 1).map_or(b.words.len(), |s| s.0 as usize);
+            let words = &b.words[b.starts[i].0 as usize..end];
+            (words.iter().filter(|&&w| a64::ordered_size(w).is_some()).count(), words.iter().filter(|&&w| w == a64::DMB_ISH).count(), words.to_vec())
+        };
+        // (movups: one access; the 8 and 4 bytes and the stack: one; 32 bytes: two.)
+        for (i, barriers) in [(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1), (7, 1), (8, 2), (9, 2)] {
+            assert!(ordered_in(&none, i).0 >= 1 && ordered_in(&none, i).1 == 0, "instruction {i} unrefused");
+            assert_eq!((ordered_in(&made, i).0, ordered_in(&made, i).1), (0, barriers), "instruction {i}");
+        }
+        for i in [0, 10] {
+            assert_eq!(ordered_in(&none, i).2, ordered_in(&made, i).2, "instruction {i} is not changed");
+        }
+        // Only what is named: one of them refused, the others are ordered still.
+        let one: translate::Refused = [CODE + 11].into_iter().collect();
+        let made = translate::translate_with(&m, CODE, false, true, &one, &mut Default::default()).unwrap();
+        for i in 1..=9 {
+            assert_eq!(ordered_in(&made, i).0 == 0, i == 3, "instruction {i}");
+        }
+        // Not in a block that is not ordered.
+        let made = translate::translate_with(&m, CODE, false, false, &all, &mut Default::default()).unwrap();
+        assert!(!made.words.contains(&a64::DMB_ISH));
     }
 
     #[test]
