@@ -492,6 +492,13 @@ fn is_ymm_own(op: u16) -> bool {
     matches!(op, 0x305 | 0x306 | 0x218 | 0x219)
 }
 
+/// Elements from anywhere in the 256 bits, of 256 bits alone and a Haswell's
+/// (R268): VPERMPS and VPERMD by a register's numbers, VPERMQ and VPERMPD by a
+/// byte.
+fn is_ymm_across(op: u16) -> bool {
+    matches!(op, 0x216 | 0x236 | 0x300 | 0x301)
+}
+
 /// 128 bits of memory to both halves, of 256 bits alone (R262): VBROADCASTF128
 /// (AVX's) and VBROADCASTI128 (AVX2's).
 fn is_ymm_twice(op: u16) -> bool {
@@ -761,7 +768,9 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
                 || matches!(op, 0x1d7 | 0x1f4)
                 || op == 0x25a && pp == 1
                 || is_broadcast(op)
-                || (is_ymm_lane(op) || matches!(op, 0x338 | 0x339 | 0x346 | 0x34c) || is_fma_packed(op)) && pp == 1;
+                || (is_ymm_lane(op) || matches!(op, 0x338 | 0x339 | 0x346 | 0x34c) || is_fma_packed(op)) && pp == 1
+                // (R268: the permutes across the halves.)
+                || is_ymm_across(op) && pp == 1;
             if !(avx || avx2 && crate::cpu::haswell()) {
                 return None;
             }
@@ -777,7 +786,12 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             let len = at;
             return Some(Ins { op, len, size: 32, rex: false, reg: 0, rm: Rm::Reg(0), imm: 0, seg: 0, pre: 0, vex: false, v: 0, long: false });
         }
-        if !(general || is_vex(op) || (is_broadcast(op) || is_fma(op) || is_fma_packed(op)) && crate::cpu::haswell() || long && (is_ymm_own(op) || is_ymm_half(op) || is_ymm_twice(op) || op == 0x346)) {
+        if !(general || is_vex(op) || (is_broadcast(op) || is_fma(op) || is_fma_packed(op)) && crate::cpu::haswell() || long && (is_ymm_own(op) || is_ymm_half(op) || is_ymm_twice(op) || is_ymm_across(op) || op == 0x346)) {
+            return None;
+        }
+        // (The permutes across the halves are of 256 bits alone; the two by a
+        // byte are with W, the two by a register without: R268.)
+        if is_ymm_across(op) && !(long && b == 0xc4 && (last & 0x80 != 0) == (op >= 0x300)) {
             return None;
         }
         // W: 64 bits for the four with a general register or an integer in
@@ -785,7 +799,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
         // register); before any other it is the interpreter's.
         if !general && b == 0xc4 && last & 0x80 != 0 {
             // (And an FMA's, where it says doubles: R248.)
-            if !(matches!(op, 0x12a | 0x12c | 0x16e) || op == 0x17e && last & 3 == 1 || is_fma(op) || is_fma_packed(op)) {
+            if !(matches!(op, 0x12a | 0x12c | 0x16e | 0x300 | 0x301) || op == 0x17e && last & 3 == 1 || is_fma(op) || is_fma_packed(op)) {
                 return None;
             }
             rex |= 8;
@@ -854,6 +868,8 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
         0x170..=0x173 | 0x1c2 | 0x1c6 | 0x30f | 0x322 | 0x344 | 0x34a..=0x34c | 0x305 | 0x306 => (true, 1),
         // (And the halves of 256 bits, by which half: R257.)
         0x318 | 0x319 | 0x338 | 0x339 | 0x346 => (true, 1),
+        // (And VPERMQ and VPERMPD, by which elements: R268.)
+        0x300 | 0x301 => (true, 1),
         _ if sse => (true, 0),
         // BMI (R247); RORX has its count in a byte.
         0x4f2 | 0x4f3 | 0x4f5 | 0x4f6 | 0x4f7 => (true, 0),
@@ -984,6 +1000,8 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
                 0x305 | 0x218 | 0x219 | 0x21a | 0x25a => false,
                 // VEXTRACTF128 and VEXTRACTI128 (R257).
                 0x319 | 0x339 => false,
+                // VPERMQ and VPERMPD (R268).
+                0x300 | 0x301 => false,
                 // The packed square root has one source; the scalar one keeps the
                 // rest of another.
                 0x151 => pre >= 2,
@@ -2779,6 +2797,49 @@ impl Emit<'_> {
         self.mark_upper(true);
     }
 
+    /// The permutes across the halves (R268). What is read is all read before
+    /// anything is written; the source's lower half is in a register (the
+    /// guest's, or V1 from memory) and its upper in V2.
+    fn ymm_across(&mut self, ins: &Ins) {
+        let (reg, v) = (ins.reg, ins.v);
+        let b = self.ymm_operand(ins.rm);
+        if ins.op >= 0x300 {
+            // VPERMQ and VPERMPD: two bits of the byte for each element of 64
+            // bits, the lowest first. The lower half is made in VX and the upper
+            // in V0, neither of which the source is in.
+            let byte = ins.imm as u8;
+            for (to, bits) in [(VX, byte), (V0, byte >> 4)] {
+                for i in 0..2 {
+                    let from = bits >> (2 * i) & 3;
+                    self.put(a64::ins_d(to, i as u32, if from < 2 { b } else { V2 }, from as u32 & 1));
+                }
+            }
+            self.put(a64::vlogic(VLogic::Orr, reg, VX, VX));
+        } else {
+            // VPERMD and VPERMPS: the source's halves side by side in V1 and V2
+            // are the table of a TBL of two registers. A number's three bits,
+            // times four, are put in each byte of its element (to the top and
+            // back down, then the even bytes and the even pairs twice over), and
+            // 0 to 3 added: the numbers of the element's four bytes.
+            if b != V1 {
+                self.put(a64::vlogic(VLogic::Orr, V1, b, b));
+            }
+            self.constant(T0, 0x0302_0100);
+            self.put(a64::dup_from(Lane::S, VX, T0));
+            self.upper(true, V0, v);
+            for (to, from) in [(V0, V0), (reg, v)] {
+                self.put(a64::vshift(VShift::Shl, Lane::S, to, from, 29));
+                self.put(a64::vshift(VShift::Ushr, Lane::S, to, to, 27));
+                self.put(a64::vec3(V3::Trn1, Lane::B, to, to, to));
+                self.put(a64::vec3(V3::Trn1, Lane::H, to, to, to));
+                self.put(a64::vec3(V3::Add, Lane::B, to, to, VX));
+                self.put(a64::tbl2(to, V1, to));
+            }
+        }
+        self.upper(false, V0, reg);
+        self.mark_upper(true);
+    }
+
     /// VPERMILPD by a byte and VPERM2F128, of 256 bits (R256). What is read is all
     /// read before anything is written.
     fn ymm_permute(&mut self, ins: &Ins) {
@@ -2977,6 +3038,7 @@ impl Emit<'_> {
                 op if is_fma_packed(op) => self.fma_packed(ins, at, n),
                 0x34a..=0x34c => self.ymm_blend(ins),
                 0x305 | 0x306 | 0x346 => self.ymm_permute(ins),
+                op if is_ymm_across(op) => self.ymm_across(ins),
                 op if is_ymm_twice(op) => {
                     // 128 bits from anywhere in memory, loaded once: both halves.
                     self.vex = true;
