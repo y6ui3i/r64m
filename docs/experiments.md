@@ -289,3 +289,4 @@ number passes the file's last, a new file is begun.
 - R257: a Haswell's shifts and shuffles of 256 bits (2026-12-12)
 - R258: the packed FMAs, and the blends by a register of 256 bits (2026-12-12)
 - R259: the long checks side by side (2026-12-12)
+- R260: a block that begins with a CMOVcc, or with the flags in RFLAGS (2026-12-13)

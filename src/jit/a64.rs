@@ -492,6 +492,11 @@ pub fn bsl(rd: u8, rn: u8, rm: u8) -> u32 {
     0x6e60_1c00 | r(rm) << 16 | r(rn) << 5 | r(rd)
 }
 
+/// The host's flags (N, Z, C, V) written from bits 31 to 28 of a general register.
+pub fn msr_nzcv(rt: u8) -> u32 {
+    0xd51b_4200 | r(rt)
+}
+
 /// The host's flags of floats to a general register.
 pub fn mrs_fpsr(rt: u8) -> u32 {
     0xd53b_4420 | r(rt)
@@ -1151,6 +1156,8 @@ mod tests {
             (vnot(16, 16), 0x6e205a10, "mvn v16.16b, v16.16b"),
             (bsl(16, 17, 3), 0x6e631e30, "bsl v16.16b, v17.16b, v3.16b"),
             (mrs_fpsr(16), 0xd53b4430, "mrs x16, fpsr"),
+            (msr_nzcv(16), 0xd51b4210, "msr nzcv, x16"),
+            (msr_nzcv(2), 0xd51b4202, "msr nzcv, x2"),
             // R255 (Apple clang, 2026-12-11).
             (vfp(true, Fp::Add, 16, 1, 17), 0x4e71d430, "fadd v16.2d, v1.2d, v17.2d"),
             (vfp(false, Fp::Add, 16, 1, 17), 0x4e31d430, "fadd v16.4s, v1.4s, v17.4s"),
@@ -1180,7 +1187,7 @@ mod tests {
         for (ours, theirs, name) in cases {
             assert_eq!(ours, theirs, "{name}: {ours:08x}, the assembler {theirs:08x}");
         }
-        assert_eq!(cases.len(), 339);
+        assert_eq!(cases.len(), 341);
     }
 
     #[test]
