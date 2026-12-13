@@ -378,6 +378,13 @@ impl Run<'_> {
         // With a register: the three fences; the other five are no instructions
         // (hal, R114).
         if self.md == 3 {
+            // MFENCE lets no store of this thread's wait behind a later load, which
+            // is the one thing x86 otherwise allows: the host's full barrier (R271:
+            // it did nothing, and a store made plainly before it was seen to wait).
+            // LFENCE and SFENCE ask nothing that the order kept anyway does not give.
+            if field == 6 {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            }
             return if field < 5 { Err(Stop::Undefined) } else { Ok(()) };
         }
         match field {
