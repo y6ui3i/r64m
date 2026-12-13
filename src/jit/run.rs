@@ -490,10 +490,11 @@ impl Jit {
                 *why.entry(key_of(m, before)).or_insert(0) += 1;
             }
             if let (true, Some(why)) = (stands_in, &mut self.why_stood) {
-                // With the kind of record the flags were left in (its kind and width),
-                // or none (RFLAGS has them), as two more bytes.
+                // With the record the flags were left in (its first word's lower four
+                // bytes: what is said of the carry beside, the carry that came in, the
+                // kind and the width), or none (RFLAGS has them).
                 let mut key = key_of(m, before);
-                key.extend([0xee, (record >> 8) as u8, record as u8]);
+                key.extend([0xee, (record >> 24) as u8, (record >> 16) as u8, (record >> 8) as u8, record as u8]);
                 *why.entry(key).or_insert(0) += 1;
             }
             // An instruction that faults at its store may have changed the flags or a
@@ -1638,6 +1639,51 @@ mod tests {
         assert_eq!(stop, Stop::Fault(crate::mem::Fault::at(c.reg[RSI], Access::Read)));
         assert_eq!((c.reg, c.rip), (before, CODE));
         assert_eq!(jit.stats.faults, 1, "the block ran into it");
+    }
+
+    #[test]
+    fn a_cmov_from_rsp() {
+        // R260. `cmovcc r12, rsp` and `cmovcc r12d, esp`, in the block of what set
+        // the flags and as the first of the next; RSP is as it was after it (the
+        // push and the pop). Into RSP it is the interpreter's.
+        //   cmp rax, rbx; [jmp +0;] cmovcc r12, rsp; push rax; pop rdx; syscall
+        let mut code = Vec::new();
+        let mut programs = Vec::new();
+        for cc in 0..16u8 {
+            for rex in [0x4c, 0x44] {
+                for apart in [false, true] {
+                    programs.push(CODE + code.len() as u64);
+                    code.extend([0x48, 0x39, 0xd8]);
+                    if apart {
+                        code.extend([0xeb, 0]);
+                    }
+                    code.extend([rex, 0x0f, 0x40 | cc, 0xe4, 0x50, 0x5a, 0x0f, 0x05]);
+                }
+            }
+        }
+        let mut m = guest(&code, &[]);
+        let mut jit = Jit::new(false, 1).unwrap();
+        jit.why = Some(Default::default());
+        let pairs = [(0u64, 0u64), (1, 2), (2, 1), (1 << 63, 1), (u64::MAX, 1), (5, 5)];
+        let mut moved = 0;
+        for (a, b) in pairs {
+            for &rip in &programs {
+                let c = both(&mut jit, &mut m, rip, &|c: &mut Cpu| {
+                    c.reg[RAX] = a;
+                    c.reg[RBX] = b;
+                    c.reg[12] = 0x1111_2222_3333_4444;
+                });
+                assert_eq!((c.reg[4], c.reg[RDX]), (DATA + 4096, a));
+                moved += (c.reg[12] == DATA + 4096) as u32;
+            }
+        }
+        assert_eq!(moved * 2, (pairs.len() * programs.len()) as u32);
+        // The interpreter ran each run's SYSCALL, and the CMOVcc that asks parity.
+        let ran: u64 = jit.why.as_ref().unwrap().values().sum();
+        assert_eq!(ran as usize, (programs.len() + 2 * 2 * 2) * pairs.len());
+        let block_of = |code: &[u8]| translate(&guest(code, &[]), CODE, false).map(|b| b.starts.len());
+        assert_eq!(block_of(&[0x48, 0x39, 0xd8, 0x4c, 0x0f, 0x44, 0xe4, 0x0f, 0x05]), Some(2));
+        assert_eq!(block_of(&[0x48, 0x39, 0xd8, 0x49, 0x0f, 0x44, 0xe4, 0x0f, 0x05]), Some(1)); // cmove rsp, r12
     }
 
     #[test]

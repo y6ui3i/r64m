@@ -191,6 +191,9 @@ fn stack_use(ins: &Ins) -> Stack {
             0x01 | 0x03 | 0x09 | 0x0b | 0x21 | 0x23 | 0x29 | 0x2b | 0x31 | 0x33 | 0x39 | 0x3b | 0x85 | 0x89 | 0x8b | 0xb8..=0xbf | 0xc7 => true,
             // XCHG of two registers: three moves.
             0x87 | 0x91..=0x97 => true,
+            // CMOVcc from RSP (R260: `cmove r12, rsp` is in OpenSSL's SHA). Into RSP
+            // it stays the interpreter's.
+            0x140..=0x14f => !reg,
             0x81 | 0x83 => !matches!(field, 2 | 3),
             0xf7 => field == 0,
             _ => false,
