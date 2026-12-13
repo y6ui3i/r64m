@@ -739,8 +739,7 @@ impl Mem {
 
     /// Writes the low `bits` of `new` at `addr` if what is there is still `old`, as
     /// one act that no other thread's store can fall into; says whether it was.
-    /// (An address that is not a multiple of the width has no such act on the host:
-    /// there it is written as any store is.)
+    /// (At an address that is not a multiple of the width: `swap_unaligned`.)
     pub fn swap_if(&mut self, addr: u64, bits: u32, old: u64, new: u64) -> Result<bool, Fault> {
         use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU8};
         let bytes = bits as usize / 8;
@@ -748,10 +747,10 @@ impl Mem {
         if self.log.is_some() {
             self.note(addr, bytes);
         }
-        let at = self.host(addr);
         if addr % bytes as u64 != 0 {
-            return self.write_bytes(addr, &new.to_le_bytes()[..bytes]).map(|()| true);
+            return self.swap_unaligned(addr, bytes, old, new);
         }
+        let at = self.host(addr);
         // Shared: the host is asked first whether it lets the place be written (an
         // addition of nothing, as one act), as `store_shared` asks. (Between the
         // asking and the exchange the page can still be marked: not closed.)
@@ -769,6 +768,53 @@ impl Mem {
                 _ => (*(at as *const AtomicU64)).compare_exchange(old, new, ORDER, ORDER).is_ok(),
             }
         })
+    }
+
+    /// `swap_if` at an address that is not a multiple of the width (R265), which
+    /// x86 does as one act all the same. Where the operand lies in one block of
+    /// sixteen bytes at a multiple of sixteen, the block is compared and exchanged
+    /// as one act, again if a byte beside the operand was changed between: no
+    /// store falls into it and it falls into none. Where it lies across two
+    /// blocks the host has no such act: it is compared and written with one lock
+    /// of the process's held, one act among such operands and not against a store
+    /// made otherwise.
+    #[cold]
+    fn swap_unaligned(&mut self, addr: u64, bytes: usize, old: u64, new: u64) -> Result<bool, Fault> {
+        let (old, new) = (old.to_le_bytes(), new.to_le_bytes());
+        let block = addr & !15;
+        let off = (addr - block) as usize;
+        if off + bytes <= 16 {
+            let at = self.host(block);
+            if self.shared.is_some() && unsafe { may_store(self.host(addr)) } == 0 {
+                self.renew();
+                self.check(addr, bytes as u64, Access::Write)?;
+                return Err(Fault::at(addr, Access::Write));
+            }
+            loop {
+                let mut held = unsafe { ptr::read_volatile(at as *const [u8; 16]) };
+                let was = [u64::from_le_bytes(held[..8].try_into().unwrap()), u64::from_le_bytes(held[8..].try_into().unwrap())];
+                if held[off..off + bytes] != old[..bytes] {
+                    return Ok(false);
+                }
+                held[off..off + bytes].copy_from_slice(&new[..bytes]);
+                let now = [u64::from_le_bytes(held[..8].try_into().unwrap()), u64::from_le_bytes(held[8..].try_into().unwrap())];
+                if unsafe { swap_pair(at, was, now) } == was {
+                    return Ok(true);
+                }
+            }
+        }
+        static ACROSS: AtomicBool = AtomicBool::new(false);
+        while ACROSS.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            std::hint::spin_loop();
+        }
+        let mut held = [0u8; 8];
+        let done = match self.read_bytes(addr, &mut held[..bytes]) {
+            Err(fault) => Err(fault),
+            Ok(()) if held[..bytes] != old[..bytes] => Ok(false),
+            Ok(()) => self.write_bytes(addr, &new[..bytes]).map(|()| true),
+        };
+        ACROSS.store(false, Ordering::Release);
+        done
     }
 
     /// The same for sixteen bytes at a multiple of sixteen (CMPXCHG16B, R108): writes
@@ -1753,6 +1799,45 @@ mod tests {
         m.protect(A, PAGE, R).unwrap();
         assert_eq!(m.swap_if(A, 64, 9, 1), Err(fault(A, Access::Write)));
         assert_eq!(m.read_u64(A), Ok(9));
+    }
+
+    #[test]
+    fn a_write_made_only_if_nothing_came_between_at_any_address() {
+        // R265. Every width at every address of 48 bytes (within a block of
+        // sixteen, across two, and across two pages): written if what is there is
+        // what was read and not otherwise, and the bytes beside are left.
+        let mut m = mem();
+        m.map(A, 2 * PAGE, RW).unwrap();
+        let fill: Vec<u8> = (0..64u8).map(|i| 0x40 ^ i.wrapping_mul(37)).collect();
+        for start in [A + 16, A + PAGE - 24] {
+            for bits in [16u32, 32, 64] {
+                let bytes = bits as usize / 8;
+                for off in 0..40u64 {
+                    m.write_bytes(start - 8, &fill).unwrap();
+                    let at = start + off;
+                    let i = (at - (start - 8)) as usize;
+                    let mut old = [0u8; 8];
+                    old[..bytes].copy_from_slice(&fill[i..i + bytes]);
+                    let (old, new) = (u64::from_le_bytes(old), 0x0123_4567_89ab_cdef ^ off);
+                    // Not what is there (one bit of its last byte differs): nothing.
+                    assert_eq!(m.swap_if(at, bits, old ^ 1 << (bits - 1), new), Ok(false), "{bits} at {off}");
+                    let mut after = vec![0u8; 64];
+                    m.read_bytes(start - 8, &mut after).unwrap();
+                    assert_eq!(after, fill, "{bits} at {off}");
+                    // What is there: written, and that alone.
+                    assert_eq!(m.swap_if(at, bits, old, new), Ok(true), "{bits} at {off}");
+                    m.read_bytes(start - 8, &mut after).unwrap();
+                    let mut want = fill.clone();
+                    want[i..i + bytes].copy_from_slice(&new.to_le_bytes()[..bytes]);
+                    assert_eq!(after, want, "{bits} at {off}");
+                }
+            }
+        }
+        // Across into a page that may not be written: a fault, nothing written.
+        m.write_u64(A + PAGE - 8, 7).unwrap();
+        m.protect(A + PAGE, PAGE, R).unwrap();
+        assert!(m.swap_if(A + PAGE - 3, 64, 0, 1).is_err());
+        assert_eq!(m.read_u64(A + PAGE - 8), Ok(7));
     }
 
     #[cfg(target_os = "linux")]
