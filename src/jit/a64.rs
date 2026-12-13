@@ -181,6 +181,14 @@ pub fn stlr(size: Size, rt: u8, rn: u8) -> u32 {
     (size as u32) << 30 | 0x089f_fc00 | r(rn) << 5 | r(rt)
 }
 
+/// A full barrier: every access before it is done before any after it begins.
+pub const DMB_ISH: u32 = 0xd503_3bbf;
+
+/// The bytes an ordered load or store (`ldapr`, `stlr`) is of, if `word` is one.
+pub fn ordered_size(word: u32) -> Option<u64> {
+    matches!(word & 0x3fff_fc00, 0x38bf_c000 | 0x089f_fc00).then(|| 1 << (word >> 30))
+}
+
 /// A load or a store at a register and a constant, which is a multiple of the size and
 /// less than 4096 of them.
 pub fn mem_imm(size: Size, op: Mem, rt: u8, rn: u8, offset: u32) -> u32 {
@@ -857,6 +865,7 @@ mod tests {
             (movz(true, 5, 0x1234, 0), 0xd2824685, "movz x5, #0x1234"),
             // (clang -march=armv8.3-a, 2026-11-26.)
             (casal(true, 25, 3, 17), 0xc8f9fe23, "casal x25, x3, [x17]"),
+            (DMB_ISH, 0xd5033bbf, "dmb ish"),
             (casal(false, 25, 3, 17), 0x88f9fe23, "casal w25, w3, [x17]"),
             (swpal(true, 3, 25, 17), 0xf8e38239, "swpal x3, x25, [x17]"),
             (swpal(false, 3, 25, 17), 0xb8e38239, "swpal w3, w25, [x17]"),
@@ -1210,7 +1219,7 @@ mod tests {
         for (ours, theirs, name) in cases {
             assert_eq!(ours, theirs, "{name}: {ours:08x}, the assembler {theirs:08x}");
         }
-        assert_eq!(cases.len(), 346);
+        assert_eq!(cases.len(), 347);
     }
 
     #[test]

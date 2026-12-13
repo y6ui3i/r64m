@@ -738,6 +738,9 @@ fn main() {
         if jit::cache::on() {
             eprintln!("r64m: jit: {} blocks taken from the cache, {} instructions translated", s.from_cache, s.translated);
         }
+        if s.refused != 0 {
+            eprintln!("r64m: jit: {} instructions made again with plain accesses, the host having refused an ordered one for its alignment", s.refused);
+        }
         eprintln!(
             "r64m: jit: a way out not yet joined arrived at a block {}, where no block begins {}, at an address not yet made {}; the table grew {} times",
             s.unjoined_to_block, s.unjoined_to_stood_in, s.unjoined_to_cold, s.grown

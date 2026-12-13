@@ -46,9 +46,10 @@ cache of translations; r64m as the Ivy Bridge it says it is since R120):
 The last three ([tools/works/three.py](tools/works/three.py)) are held to the bytes the
 arm64 build printed, but for numbers, whose last digits follow the instructions numpy
 chooses for the CPU it finds. As a Haswell (`R64M_CPU=haswell`) they take 24.3 s, 7.1 s
-and 35.2 s: numbers is then 19 times native and behind QEMU (0.85), for the translator
-still leaves some of AVX2 to the interpreter; which CPU numpy found under QEMU was not
-looked at.
+and 35.2 s: numbers was then 19 times native and behind QEMU (0.85), for the translator
+left some of AVX2 to the interpreter; which CPU numpy found under QEMU was not looked
+at. Since then (R268, R269, R271; the same day, another start of the same instance)
+numbers as a Haswell takes 11.7 s where native took 1.88: 6.2 times.
 
 The first aim was twice QEMU: ten of the twelve are past it; SHA-256 (1.92) is short
 and the kept connection (2.01) is at it. The aim since 2026-12-13 is twice native's

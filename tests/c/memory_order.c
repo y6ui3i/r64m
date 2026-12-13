@@ -12,14 +12,22 @@
  *  7. S: x = 2, y = 1 | y read, x = 1. Never y read as 1 and x 2 at the end.
  *  8. IRIW: x = 1 | y = 1 | x read, y read | y read, x read. Never 1 0 and 1 0.
  * (Built for another processor the fences are nothing and XCHG a store: what such
- * a processor shows by itself is seen with the same file.) */
+ * a processor shows by itself is seen with the same file.)
+ * With ACROSS (R271) x and y each lie across a line of 16 bytes, at no multiple
+ * of 8: an arm64 host refuses its ordered loads and stores there, and what r64m
+ * makes of them in their stead is held to the same. */
 #define _GNU_SOURCE
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
 
 enum { ROUNDS = 5000, THREADS = 4, TESTS = 8 };
+#ifdef ACROSS
+static struct { char before[12]; volatile long v; char apart[108]; } __attribute__((packed, aligned(128))) X, Y;
+static struct { volatile long v; char apart[120]; } __attribute__((aligned(128))) now, ended, got[THREADS][2];
+#else
 static struct { volatile long v; char apart[120]; } __attribute__((aligned(128))) X, Y, now, ended, got[THREADS][2];
+#endif
 #define x X.v
 #define y Y.v
 static int test;

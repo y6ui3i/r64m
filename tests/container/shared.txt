@@ -61,6 +61,19 @@ $c memory_order
 7. S: forbidden 0 of 5000
 8. IRIW: forbidden 0 of 5000
 ? 0
+# The same with x and y each across a line of 16 bytes (R271): an arm64 host
+# refuses its ordered accesses there, and r64m makes them plain ones between
+# barriers (hal, 2026-12-13).
+$c memory_order_across
+1. MP: forbidden 0 of 5000
+2. SB with MFENCE: forbidden 0 of 5000
+3. SB by XCHG: forbidden 0 of 5000
+4. SB with a locked addition: forbidden 0 of 5000
+5. LB: forbidden 0 of 5000
+6. 2+2W: forbidden 0 of 5000
+7. S: forbidden 0 of 5000
+8. IRIW: forbidden 0 of 5000
+? 0
 $c sysv_sem
 SETALL 0, GETALL 0: 5 0 2
 IPC_STAT 0: 3 semaphores, mode 640, mine 1, never operated on 1, changed 1
