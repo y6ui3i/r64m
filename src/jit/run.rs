@@ -4037,6 +4037,230 @@ mod tests {
     }
 
     #[test]
+    fn the_sorts_compares_masks_counts_and_blends() {
+        // R269. POPCNT; MOVMSKPS and MOVMSKPD of 128 bits and of 256; the compares
+        // of floats behind VEX in all 32 kinds, packed of 128 and 256 bits and of
+        // one number, on numbers, zeros of both signs, infinities and what is not
+        // a number; BLENDPS, BLENDPD and VPBLENDD by a byte; VPERMILPS by a byte.
+        // Held to the interpreter, as an Ivy Bridge and as a Haswell.
+        use crate::cpu::RCX;
+        use crate::jit::translate::translate;
+        let doubles = [1.0f64, -1.0, f64::NAN, 1.0, 0.0, -0.0, f64::INFINITY, 2.5, -f64::NAN, 1.0, f64::NEG_INFINITY];
+        let singles = [1.0f32, f32::NAN, -0.0, 0.0, 3.0, 1.0, f32::INFINITY, -f32::NAN, 1.0, -2.0, 3.0];
+        let mut data = Vec::new();
+        for i in 0..4 {
+            data.extend(doubles[(i * 3 + 2) % 11].to_le_bytes());
+        }
+        for i in 0..8 {
+            data.extend(singles[(i * 3 + 1) % 11].to_le_bytes());
+        }
+        let with = |mut code: Vec<u8>, byte: u8| {
+            code.push(byte);
+            code
+        };
+        for haswell in [false, true] {
+            crate::cpu::HASWELL_HERE.with(|h| h.set(haswell));
+            let mut code = Vec::new();
+            // Each program: where it begins, and whether its registers hold
+            // doubles, singles, or anything.
+            let mut programs = Vec::new();
+            let mut add = |code: &mut Vec<u8>, kind: u8, one: Vec<u8>| {
+                programs.push((CODE + code.len() as u64, kind));
+                code.extend(one);
+                code.extend([0x0f, 0x05]);
+            };
+            // popcnt eax, ecx; rax, rcx; r9, [rsi + 8]; eax, eax; ecx, [rsi + 3]:
+            // each with sete dl and setb bl after it.
+            for one in [&[0xf3, 0x0f, 0xb8, 0xc1][..], &[0xf3, 0x48, 0x0f, 0xb8, 0xc1], &[0xf3, 0x4c, 0x0f, 0xb8, 0x4e, 0x08], &[0xf3, 0x0f, 0xb8, 0xc0], &[0xf3, 0x0f, 0xb8, 0x4e, 0x03]] {
+                let mut one = one.to_vec();
+                one.extend([0x0f, 0x94, 0xc2, 0x0f, 0x92, 0xc3]);
+                add(&mut code, 2, one);
+            }
+            // movmskps eax, xmm1; movmskpd eax, xmm1; movmskpd r9d, xmm10; and
+            // behind VEX of 128 and 256 bits.
+            add(&mut code, 1, vec![0x0f, 0x50, 0xc1]);
+            add(&mut code, 0, vec![0x66, 0x0f, 0x50, 0xc1]);
+            add(&mut code, 0, vec![0x66, 0x45, 0x0f, 0x50, 0xca]);
+            for long in [false, true] {
+                for (pp, kind) in [(0, 1), (1, 0)] {
+                    add(&mut code, kind, vex3(1, pp, long, 0x50, 0, 0, Ok(1)));
+                    add(&mut code, kind, vex3(1, pp, long, 0x50, 9, 0, Ok(12)));
+                    add(&mut code, 2, vex3(1, pp, long, 0x50, 3, 0, Ok(2)));
+                }
+            }
+            for byte in 0..32 {
+                for (pp, kind) in [(0, 1), (1, 0)] {
+                    for long in [false, true] {
+                        for (reg, v, rm) in [(1, 2, Ok(3)), (1, 1, Ok(3)), (1, 2, Ok(1)), (1, 2, Ok(2)), (9, 10, Ok(11)), (1, 2, Err(32 * (1 - pp))), (1, 1, Err(32 * (1 - pp)))] {
+                            add(&mut code, kind, with(vex3(1, pp, long, 0xc2, reg, v, rm), byte));
+                        }
+                    }
+                }
+                for (pp, kind) in [(2, 1), (3, 0)] {
+                    for (reg, v, rm) in [(1, 2, Ok(3)), (1, 1, Ok(3)), (1, 2, Ok(1)), (1, 2, Err(32 * (3 - pp)))] {
+                        add(&mut code, kind, with(vex3(1, pp, false, 0xc2, reg, v, rm), byte));
+                    }
+                }
+            }
+            // blendps xmm0, xmm1; blendpd xmm0, [rsi]; and behind VEX.
+            for byte in [0x00, 0x01, 0x02, 0x04, 0x08, 0x0f, 0xf0, 0xa5, 0x5a, 0x37, 0xc8, 0xff, 0x0b, 0xd0] {
+                add(&mut code, 2, vec![0x66, 0x0f, 0x3a, 0x0c, 0xc1, byte]);
+                add(&mut code, 2, vec![0x66, 0x0f, 0x3a, 0x0d, 0x06, byte]);
+                for op in if haswell { vec![0x0c, 0x0d, 0x02] } else { vec![0x0c, 0x0d] } {
+                    for long in [false, true] {
+                        for (reg, v, rm) in [(1, 2, Ok(3)), (1, 1, Ok(3)), (1, 2, Ok(1)), (1, 2, Ok(2)), (9, 10, Ok(11)), (1, 2, Err(8)), (1, 1, Err(5))] {
+                            add(&mut code, 2, with(vex3(3, 1, long, op, reg, v, rm), byte));
+                        }
+                    }
+                }
+            }
+            for byte in [0x00, 0x1b, 0xe4, 0x4e, 0xb1, 0xff, 0x93] {
+                for long in [false, true] {
+                    for (reg, rm) in [(1, Ok(2)), (1, Ok(1)), (9, Ok(11)), (1, Err(8))] {
+                        add(&mut code, 2, with(vex3(3, 1, long, 0x04, reg, 0, rm), byte));
+                    }
+                }
+            }
+            for check in [true, false] {
+                let mut m = guest(&code, &data);
+                let mut jit = Jit::new(check, 1).unwrap();
+                for seed in [1u64, 40, 77] {
+                    for &(rip, kind) in &programs {
+                        assert!(translate(&m, rip, false).is_some(), "at {:#x}", rip - CODE);
+                        both(&mut jit, &mut m, rip, &|c| {
+                            c.reg[RSI] = DATA;
+                            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+                            let mut next = || {
+                                x ^= x << 13;
+                                x ^= x >> 7;
+                                x ^= x << 17;
+                                x
+                            };
+                            c.reg[RCX] = [0, 1, u64::MAX, 0xffff_ffff_0000_0000, next()][(seed % 5) as usize];
+                            c.reg[RAX] = [0xffff_ffff_0000_0000, 0, next()][(seed % 3) as usize];
+                            for i in 0..32 {
+                                for (half, to) in [&mut c.xmm[i], &mut c.ymm[i]].into_iter().enumerate() {
+                                    let n = next() as usize;
+                                    let at = |j: usize| (i * 3 + half * 5 + j * 7 + seed as usize + n % 2) % 11;
+                                    *to = match kind {
+                                        0 => doubles[at(0)].to_bits(),
+                                        1 => singles[at(0)].to_bits() as u64 | (singles[at(1)].to_bits() as u64) << 32,
+                                        _ => n as u64,
+                                    };
+                                }
+                            }
+                        });
+                    }
+                }
+                assert!(jit.stats.entered as usize >= programs.len());
+            }
+        }
+        // Said outright. popcnt eax, ecx of 0xf0f1 with bits above the 32: 9, and
+        // of nothing: 0 with ZF, which sete says.
+        let code = [0xf3, 0x0f, 0xb8, 0xc1, 0x0f, 0x94, 0xc2, 0x0f, 0x05];
+        let (c, _) = checked(&code, &[], &|c| (c.reg[RCX], c.reg[RDX]) = (0xffff_ffff_0000_f0f1, 0));
+        assert_eq!((c.reg[RAX], c.reg[RDX]), (9, 0));
+        let (c, _) = checked(&code, &[], &|c| (c.reg[RCX], c.reg[RDX]) = (0xffff_ffff_0000_0000, 0));
+        assert_eq!((c.reg[RAX], c.reg[RDX]), (0, 1));
+        // vmovmskpd eax, ymm1 of signs set in the first and the last: 1001b.
+        let mut code = vex3(1, 1, true, 0x50, 0, 0, Ok(1));
+        code.extend([0x0f, 0x05]);
+        let (c, _) = checked(&code, &[], &|c| (c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3], c.reg[RAX]) = (1 << 63, 5, 7, 1 << 63, u64::MAX));
+        assert_eq!(c.reg[RAX], 0b1001);
+        // vmovmskps eax, ymm1: the second, the fifth and the eighth.
+        let mut code = vex3(1, 0, true, 0x50, 0, 0, Ok(1));
+        code.extend([0x0f, 0x05]);
+        let (c, _) = checked(&code, &[], &|c| (c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3]) = (1 << 63, 5, 1 << 31, 1 << 63));
+        assert_eq!(c.reg[RAX], 0b1001_0010);
+        // vcmppd ymm1, ymm2, ymm3, 0x1d (the first not less than the second, and
+        // both numbers): 2 and 1, 1 and 1, 1 and 2, a half and 1. (With what is not
+        // a number it is the interpreter's.)
+        let mut code = with(vex3(1, 1, true, 0xc2, 1, 2, Ok(3)), 0x1d);
+        code.extend([0x0f, 0x05]);
+        let (c, _) = checked(&code, &[], &|c| {
+            (c.xmm[4], c.xmm[5], c.ymm[4], c.ymm[5]) = (2f64.to_bits(), 1f64.to_bits(), 1f64.to_bits(), 0.5f64.to_bits());
+            (c.xmm[6], c.xmm[7], c.ymm[6], c.ymm[7]) = (1f64.to_bits(), 1f64.to_bits(), 2f64.to_bits(), 1f64.to_bits());
+        });
+        assert_eq!([c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3]], [u64::MAX, u64::MAX, 0, 0]);
+        // vblendpd ymm1, ymm2, ymm3, 0b0110; vpermilps xmm1, xmm2, 0x1b.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let mut code = with(vex3(3, 1, true, 0x0d, 1, 2, Ok(3)), 0b0110);
+        code.extend([0x0f, 0x05]);
+        let (c, _) = checked(&code, &[], &|c| {
+            (c.xmm[4], c.xmm[5], c.ymm[4], c.ymm[5]) = (1, 2, 3, 4);
+            (c.xmm[6], c.xmm[7], c.ymm[6], c.ymm[7]) = (11, 12, 13, 14);
+        });
+        assert_eq!([c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3]], [1, 12, 13, 4]);
+        let mut code = with(vex3(3, 1, false, 0x04, 1, 0, Ok(2)), 0x1b);
+        code.extend([0x0f, 0x05]);
+        let (c, _) = checked(&code, &[], &|c| (c.xmm[4], c.xmm[5], c.ymm[2]) = (0x2_0000_0001, 0x4_0000_0003, 9));
+        assert_eq!([c.xmm[2], c.xmm[3], c.ymm[2]], [0x3_0000_0004, 0x1_0000_0002, 0]);
+
+        // What begins no block. VPBLENDD as an Ivy Bridge. To neither: 0F B8h
+        // without F3h, POPCNT of 16 bits and of RSP; MOVMSKPS of memory; the legacy
+        // compare with a kind past the eighth, and one behind VEX past the 32nd;
+        // VPBLENDD without VEX or with W; VPERMILPS by a byte with W or with a
+        // first source named.
+        let begun = |code: &[u8]| translate(&guest(code, &[]), CODE, false).is_some();
+        let w = |mut code: Vec<u8>| {
+            code[2] |= 0x80;
+            code
+        };
+        let neither = [
+            vec![0x0f, 0xb8, 0xc1],
+            vec![0x66, 0xf3, 0x0f, 0xb8, 0xc1],
+            vec![0xf3, 0x0f, 0xb8, 0xe1],
+            vec![0xf3, 0x0f, 0xb8, 0xc4],
+            vec![0x0f, 0x50, 0x06],
+            vec![0x0f, 0xc2, 0xc1, 0x08],
+            with(vex3(1, 1, true, 0xc2, 1, 2, Ok(3)), 0x20),
+            vec![0x66, 0x0f, 0x3a, 0x02, 0xc1, 0x05],
+            w(with(vex3(3, 1, true, 0x02, 1, 2, Ok(3)), 0x05)),
+            w(with(vex3(3, 1, true, 0x04, 1, 0, Ok(2)), 0x1b)),
+            with(vex3(3, 1, true, 0x04, 1, 3, Ok(2)), 0x1b),
+        ];
+        for haswell in [false, true] {
+            crate::cpu::HASWELL_HERE.with(|h| h.set(haswell));
+            assert_eq!(begun(&with(vex3(3, 1, true, 0x02, 1, 2, Ok(3)), 0x05)), haswell);
+            assert_eq!(begun(&with(vex3(3, 1, false, 0x02, 1, 2, Ok(3)), 0x05)), haswell);
+            assert!(begun(&with(vex3(3, 1, true, 0x04, 1, 0, Ok(2)), 0x1b)));
+            assert!(begun(&with(vex3(1, 1, true, 0xc2, 1, 2, Ok(3)), 0x1f)));
+            assert!(begun(&vex3(1, 0, true, 0x50, 0, 0, Ok(1))));
+            assert!(begun(&[0xf3, 0x0f, 0xb8, 0xc1]));
+            for code in &neither {
+                assert!(!begun(code), "{code:02x?}");
+            }
+        }
+        // Each that reads memory, at memory the guest has not: the fault is the
+        // guest's at the instruction, the registers and their upper halves as they
+        // were.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        for one in [
+            with(vex3(1, 1, true, 0xc2, 1, 2, Err(0)), 0x1d),
+            with(vex3(1, 0, true, 0xc2, 1, 1, Err(0)), 0x03),
+            with(vex3(3, 1, true, 0x0d, 1, 2, Err(0)), 0x06),
+            with(vex3(3, 1, true, 0x02, 1, 1, Err(0)), 0xa5),
+            with(vex3(3, 1, true, 0x04, 1, 0, Err(0)), 0x1b),
+            vec![0xf3, 0x48, 0x0f, 0xb8, 0x46, 0x00],
+        ] {
+            let mut code = one.clone();
+            code.extend([0x0f, 0x05]);
+            for exact in [true, false] {
+                let mut m = guest(&code, &[0xaa; 4096]);
+                let mut jit = Jit::new(exact, 1).unwrap();
+                let mut c = Cpu::new(CODE, DATA + 4096);
+                c.reg[RSI] = DATA + 16384;
+                (c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3], c.xmm[4], c.ymm[4], c.reg[RAX]) = (1, 2, 3, 4, 5, 6, 7);
+                let Event::Stop(stop) = jit.run(&mut c, &mut m) else { panic!("it went on") };
+                assert_eq!(stop, Stop::Fault(crate::mem::Fault::at(c.reg[RSI], Access::Read)), "{one:02x?}");
+                assert_eq!((c.rip, c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3], c.xmm[4], c.ymm[4], c.reg[RAX]), (CODE, 1, 2, 3, 4, 5, 6, 7), "{one:02x?}");
+                assert_eq!(jit.stats.faults, 1, "{one:02x?}: the block ran into it");
+            }
+        }
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
+    #[test]
     fn permutes_across_the_halves() {
         // R268. VPERMD and VPERMPS by a register's numbers, VPERMQ and VPERMPD by
         // a byte, as a Haswell: registers every way they can be one, the source in
@@ -4444,8 +4668,8 @@ mod tests {
         ];
         let haswells: [&[u8]; 5] =
             [&[0xc5, 0xed, 0xef, 0xcb], &[0xc5, 0xed, 0xfe, 0xcb], &[0xc4, 0xe2, 0x7d, 0x18, 0xca], &[0xc4, 0xe2, 0x7d, 0x19, 0xca], &[0xc4, 0xe3, 0x6d, 0x46, 0xcb, 0x20]];
-        let neither: [&[u8]; 7] = [
-            &[0xc5, 0xed, 0xc2, 0xcb, 0x01],
+        // (A comparison of 256 bits was among these until R269.)
+        let neither: [&[u8]; 6] = [
             &[0xc5, 0xef, 0x59, 0xcb],
             &[0xc4, 0xe3, 0x79, 0x05, 0xca, 0x01],
             &[0xc4, 0xe3, 0x6d, 0x05, 0xca, 0x01],
@@ -4515,10 +4739,9 @@ mod tests {
         assert!(begun(&[0x0f, 0x51, 0xca]));
         assert!(begun(&[0xc5, 0xe9, 0x59, 0xcb]));
         assert!(begun(&[0xc5, 0xf8, 0x51, 0xca]));
-        // (Those of 256 bits are translated since R256, but for the comparisons
-        // and a scalar one that says 256.)
-        let not: [&[u8]; 5] = [
-            &[0xc5, 0xed, 0xc2, 0xcb, 0x00],
+        // (Those of 256 bits are translated since R256, and the comparisons
+        // since R269, but for a scalar one that says 256.)
+        let not: [&[u8]; 4] = [
             &[0xc5, 0xef, 0x58, 0xcb],
             &[0xc5, 0xe9, 0x51, 0xca],
             &[0x0f, 0x5a, 0xca],
@@ -4578,15 +4801,15 @@ mod tests {
         assert!(begun(&[0x0f, 0xae, 0x5e, 0x08]));
         assert!(begun(&[0xf2, 0x0f, 0xc2, 0xca, 7]));
         assert!(begun(&[0xc4, 0xe3, 0x69, 0x4b, 0xcb, 0x40]));
-        // (VBLENDVPD of 256 bits was here until R258, which has it.)
-        let not: [&[u8]; 8] = [
+        // (VBLENDVPD of 256 bits was here until R258, which has it; the
+        // comparison behind VEX of a kind past the eighth until R269.)
+        let not: [&[u8]; 7] = [
             &[0x0f, 0xae, 0x56, 0x08],
             &[0xc5, 0xf8, 0xae, 0x56, 0x08],
             &[0x0f, 0xae, 0xd8],
             &[0x66, 0x0f, 0xae, 0x5e, 0x08],
             &[0x66, 0x0f, 0xc2, 0xca, 8],
             &[0xf2, 0x0f, 0xc2, 0xca, 8],
-            &[0xc5, 0xeb, 0xc2, 0xcb, 8],
             &[0xc4, 0xe2, 0x69, 0x15, 0xcb],
         ];
         for code in not {
