@@ -296,3 +296,4 @@ number passes the file's last, a new file is begun.
 - R264: a block's upper halves in the host's registers, read from there (2026-12-13)
 - R265: a locked instruction at an address that is not a multiple of its width is one act (2026-12-13)
 - R266: the order of memory between threads, by litmus tests (2026-12-13)
+- R267: the README's numbers taken again, and the three works beside QEMU and native (2026-12-13)
