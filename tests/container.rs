@@ -59,6 +59,7 @@ const C: [(&str, &str); 61] = [
     ("threads_share", include_str!("c/threads_share.c")),
     ("locked_unaligned", include_str!("c/locked_unaligned.c")),
     ("memory_order", include_str!("c/memory_order.c")),
+    ("memory_order_across", concat!("#define ACROSS 1\n", include_str!("c/memory_order.c"))),
     ("faults", include_str!("c/faults.c")),
     ("far_addresses", include_str!("c/far_addresses.c")),
     ("mremap", include_str!("c/mremap.c")),
