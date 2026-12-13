@@ -69,7 +69,7 @@ fn host_aes() -> bool {
 /// AESENCLAST, AESDEC, AESDECLAST, PCLMULQDQ.
 fn is_three(op: u16) -> bool {
     // (And PABSB, PABSW, PABSD, and those of `one_of_the_hosts`: R129.)
-    matches!(op, 0x200 | 0x30f | 0x322 | 0x21c..=0x21e) || op >= 0x200 && one_of_the_hosts(op).is_some() || matches!(op, 0x2dc..=0x2df | 0x344) && host_aes()
+    matches!(op, 0x200 | 0x30f | 0x322 | 0x21c..=0x21e | 0x30c | 0x30d) || op >= 0x200 && one_of_the_hosts(op).is_some() || matches!(op, 0x2dc..=0x2df | 0x344) && host_aes()
 }
 
 /// A block as translated: its code, and for the instruction at each place in it where
@@ -149,7 +149,7 @@ fn names_rsp(ins: &Ins) -> (bool, bool) {
     let vector = is_sse(op) || ins.vex || op >= 0x200;
     let reg = ins.reg == RSP
         && if vector {
-            matches!(op, 0x12c | 0x1d7)
+            matches!(op, 0x12c | 0x1d7 | 0x150)
         } else {
             (ins.rex || ins.size != 8)
                 && matches!(
@@ -433,7 +433,7 @@ struct Ins {
 /// moves, the scalar arithmetic, the conversions, the comparisons that set the
 /// flags, and the logic.
 fn is_vex(op: u16) -> bool {
-    matches!(op, 0x16f | 0x17f | 0x1db | 0x1df | 0x1eb | 0x1ef | 0x12b | 0x1e7 | 0x112 | 0x114 | 0x115 | 0x116 | 0x1d7) || is_three(op) || is_packed(op) || is_vex_float(op)
+    matches!(op, 0x16f | 0x17f | 0x1db | 0x1df | 0x1eb | 0x1ef | 0x12b | 0x1e7 | 0x112 | 0x114 | 0x115 | 0x116 | 0x1d7 | 0x150) || is_three(op) || is_packed(op) || is_vex_float(op)
         // VSTMXCSR, VCMPSS and VCMPSD, and VBLENDVPS, VBLENDVPD and VPBLENDVB
         // (R249).
         || matches!(op, 0x1ae | 0x1c2 | 0x34a..=0x34c)
@@ -574,6 +574,8 @@ fn is_sse(op: u16) -> bool {
         0x110 | 0x111 | 0x116 | 0x128 | 0x129 | 0x12a | 0x12c | 0x12e | 0x12f | 0x151 | 0x154..=0x15a | 0x15c..=0x15f
             | 0x16e | 0x16f | 0x17e | 0x17f | 0x1d6 | 0x1db | 0x1df | 0x1eb | 0x1ef
             | 0x112 | 0x1d7
+            // MOVMSKPS and MOVMSKPD (R269).
+            | 0x150
             // The stores that go round the cache (R127): MOVNTPS, MOVNTPD, MOVNTDQ.
             | 0x12b | 0x1e7
             // UNPCKLPS, UNPCKLPD, UNPCKHPS, UNPCKHPD (R129).
@@ -642,6 +644,7 @@ fn sse_with(op: u16, pre: u8) -> bool {
         0x16e | 0x1d6 | 0x1db | 0x1df | 0x1eb | 0x1ef | 0x1e7 => pre == 1,
         // PMOVMSKB; MOVLPS and MOVLPD from memory.
         0x1d7 => pre == 1,
+        0x150 => pre < 2,
         0x112 => pre < 2,
         // The scalar conversions; the arithmetic, scalar and packed (R255).
         0x12a | 0x12c | 0x15a => pre == 2 || pre == 3,
@@ -662,8 +665,18 @@ fn sse_with(op: u16, pre: u8) -> bool {
 /// Does this instruction's translation spend the host's flags without setting x86's:
 /// the arithmetic and the conversions, which test their result with them (ADR 0015,
 /// point 2), and the smaller and the larger, which are a comparison?
-fn sse_spends_flags(op: u16) -> bool {
-    matches!(op, 0x12c | 0x151 | 0x158..=0x15a | 0x15c..=0x15f) || is_fma(op) || is_fma_packed(op)
+/// (And a comparison of a kind that the host's does not make as x86's: R269.)
+fn sse_spends_flags(op: u16, imm: i64) -> bool {
+    matches!(op, 0x12c | 0x151 | 0x158..=0x15a | 0x15c..=0x15f) || is_fma(op) || is_fma_packed(op) || op == 0x1c2 && !compares_as_the_hosts(imm as u8)
+}
+
+/// Is this kind of comparison of floats one that the host's instruction makes
+/// with x86's signal (R269)? The first eight are: equality and the two of
+/// order say nothing of what is quietly not a number, the two of less do. And
+/// the four of greater that signal. The rest signal where the host's would not,
+/// or not where it would: those are done here only of numbers.
+fn compares_as_the_hosts(kind: u8) -> bool {
+    matches!(kind, 0..=7 | 9 | 10 | 13 | 14)
 }
 
 /// Reads the instruction at `rip` from its bytes, if it is one of those translated.
@@ -759,7 +772,11 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
                 || is_ymm_float(op) && pp < 2
                 || (is_ymm_own(op) || matches!(op, 0x318 | 0x319 | 0x21a)) && pp == 1
                 // (R258: the blends of floats by a register.)
-                || matches!(op, 0x34a | 0x34b) && pp == 1;
+                || matches!(op, 0x34a | 0x34b) && pp == 1
+                // (R269: the masks of signs and the compares of floats; the
+                // blends of floats by a byte and VPERMILPS by one.)
+                || matches!(op, 0x150 | 0x1c2) && pp < 2
+                || matches!(op, 0x30c | 0x30d | 0x304) && pp == 1;
             // (R257: those that are each half's, the halves of whole numbers and
             // VPERM2I128.)
             // (R258: the FMAs of every element, and the blend of bytes.)
@@ -770,7 +787,9 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
                 || is_broadcast(op)
                 || (is_ymm_lane(op) || matches!(op, 0x338 | 0x339 | 0x346 | 0x34c) || is_fma_packed(op)) && pp == 1
                 // (R268: the permutes across the halves.)
-                || is_ymm_across(op) && pp == 1;
+                || is_ymm_across(op) && pp == 1
+                // (R269: VPBLENDD.)
+                || op == 0x302 && pp == 1;
             if !(avx || avx2 && crate::cpu::haswell()) {
                 return None;
             }
@@ -786,7 +805,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             let len = at;
             return Some(Ins { op, len, size: 32, rex: false, reg: 0, rm: Rm::Reg(0), imm: 0, seg: 0, pre: 0, vex: false, v: 0, long: false });
         }
-        if !(general || is_vex(op) || (is_broadcast(op) || is_fma(op) || is_fma_packed(op)) && crate::cpu::haswell() || long && (is_ymm_own(op) || is_ymm_half(op) || is_ymm_twice(op) || is_ymm_across(op) || op == 0x346)) {
+        if !(general || is_vex(op) || op == 0x304 || (is_broadcast(op) || is_fma(op) || is_fma_packed(op) || op == 0x302) && crate::cpu::haswell() || long && (is_ymm_own(op) || is_ymm_half(op) || is_ymm_twice(op) || is_ymm_across(op) || op == 0x346)) {
             return None;
         }
         // (The permutes across the halves are of 256 bits alone; the two by a
@@ -870,6 +889,8 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
         0x318 | 0x319 | 0x338 | 0x339 | 0x346 => (true, 1),
         // (And VPERMQ and VPERMPD, by which elements: R268.)
         0x300 | 0x301 => (true, 1),
+        // (And the blends by a byte and VPERMILPS by one: R269.)
+        0x30c | 0x30d | 0x302 | 0x304 => (true, 1),
         _ if sse => (true, 0),
         // BMI (R247); RORX has its count in a byte.
         0x4f2 | 0x4f3 | 0x4f5 | 0x4f6 | 0x4f7 => (true, 0),
@@ -883,7 +904,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
         // CMPXCHG; MOVS and STOS (with a count: see below).
         0x1b1 => (true, 0),
         0xa5 | 0xab => (false, 0),
-        0x11e | 0x11f | 0x1b6 | 0x1b7 | 0x1bc | 0x1bd | 0x1be | 0x1bf => (true, 0),
+        0x11e | 0x11f | 0x1b6 | 0x1b7 | 0x1b8 | 0x1bc | 0x1bd | 0x1be | 0x1bf => (true, 0),
         // BT, BTS, BTR, BTC by a register; by a constant (a group).
         0x1a3 | 0x1ab | 0x1b3 | 0x1bb => (true, 0),
         0x1ba => (true, 1),
@@ -976,12 +997,13 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             // MOVHLPS: R129.)
             0x112 => pre == 0 || matches!(ins.rm, Rm::Mem { .. }),
             0x12b | 0x1e7 => matches!(ins.rm, Rm::Mem { .. }),
-            0x1d7 => matches!(ins.rm, Rm::Reg(_)),
+            0x1d7 | 0x150 => matches!(ins.rm, Rm::Reg(_)),
             // STMXCSR is field 3 of its group, to memory (R249).
             0x1ae => matches!(ins.rm, Rm::Mem { .. }) && ins.reg & 7 == 3,
             // The eight comparisons of SSE; the 24 more behind VEX are the
             // interpreter's.
-            0x1c2 => (0..8).contains(&ins.imm),
+            // (R269: behind VEX all 32.)
+            0x1c2 => (0..8).contains(&ins.imm) || vex.is_some() && (0..32).contains(&ins.imm),
             // VBROADCASTSS and VBROADCASTSD from a register are a Haswell's.
             0x218 | 0x219 => matches!(ins.rm, Rm::Mem { .. }) || crate::cpu::haswell(),
             // VBROADCASTF128 and VBROADCASTI128 are from memory alone.
@@ -994,7 +1016,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             let scalar_of_registers = matches!(op, 0x110 | 0x111) && pre >= 2 && matches!(ins.rm, Rm::Reg(_));
             let named = match op {
                 0x110 | 0x111 => scalar_of_registers,
-                0x128 | 0x129 | 0x12b | 0x12c | 0x12e | 0x12f | 0x16e | 0x16f | 0x170 | 0x17e | 0x17f | 0x1d6 | 0x1d7 | 0x1e7 | 0x21c..=0x21e | 0x1ae => false,
+                0x128 | 0x129 | 0x12b | 0x12c | 0x12e | 0x12f | 0x16e | 0x16f | 0x170 | 0x17e | 0x17f | 0x1d6 | 0x1d7 | 0x150 | 0x1e7 | 0x21c..=0x21e | 0x1ae => false,
                 op if is_broadcast(op) => false,
                 // VPERMILPD by a byte, VBROADCASTSS and VBROADCASTSD (R256).
                 0x305 | 0x218 | 0x219 | 0x21a | 0x25a => false,
@@ -1002,12 +1024,19 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
                 0x319 | 0x339 => false,
                 // VPERMQ and VPERMPD (R268).
                 0x300 | 0x301 => false,
+                // VPERMILPS by a byte (R269).
+                0x304 => false,
                 // The packed square root has one source; the scalar one keeps the
                 // rest of another.
                 0x151 => pre >= 2,
                 _ => true,
             };
             let pre_ok = if op >= 0x200 { pre == 1 } else { sse_with(op, pre) };
+            // VPERMILPS by a byte is PSHUFD's shuffle (of 256 bits an Ivy
+            // Bridge's too), and is translated as it from here on (R269).
+            if op == 0x304 {
+                ins.op = 0x170;
+            }
             return (pre_ok && shift_ok && (named || ins.v == 0)).then_some(ins);
         }
         // Those behind 0F 38h and 0F 3Ah are of XMM registers with 66h.
@@ -1052,7 +1081,8 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
     // nothing before BSF and BSR on a CPU without TZCNT and LZCNT.
     // And the count of MOVS and STOS.
     // (To a Haswell they are TZCNT and LZCNT: R233, and translated since R240.)
-    let f3_ok = matches!(op, 0xc3 | 0x11e | 0xa5 | 0xab | 0x1bc | 0x1bd);
+    // (And what makes 0F B8h POPCNT: R269.)
+    let f3_ok = matches!(op, 0xc3 | 0x11e | 0xa5 | 0xab | 0x1bc | 0x1bd | 0x1b8);
     // What is in the list above by its opcode but is not translated in this form.
     let refused = (small && !small_ok)
         || (small && with_carry)
@@ -1075,6 +1105,8 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             0xc7 => field != 0,
             // LEA of a register is not an instruction.
             0x8d => register,
+            // POPCNT is with F3h, at 32 and 64 bits, and not of RSP (R269).
+            0x1b8 => !f3 || small || ins.reg == RSP || matches!(ins.rm, Rm::Reg(RSP)),
             // The bit tests of a register only (of memory the bit may lie outside
             // the operand); of the group, the four that are bit tests.
             0x1a3 | 0x1ab | 0x1b3 | 0x1bb => !register,
@@ -1129,7 +1161,7 @@ fn flags_of(ins: &Ins) -> Flags {
         // they do not set they clear); the shifts, MULX and RORX leave them.
         0x4f2 | 0x4f3 | 0x4f5 => Flags::All,
         0x4f7 if ins.pre == 0 => Flags::All,
-        0x01..=0x3b | 0x81 | 0x83 | 0x85 | 0x1bc | 0x1bd | 0x69 | 0x6b | 0x1af | 0x1b1 => Flags::All,
+        0x01..=0x3b | 0x81 | 0x83 | 0x85 | 0x1b8 | 0x1bc | 0x1bd | 0x69 | 0x6b | 0x1af | 0x1b1 => Flags::All,
         // TEST, NEG, MUL and IMUL write them; NOT, DIV and IDIV leave them.
         0xf7 if matches!(field, 0 | 3 | 4 | 5) => Flags::All,
         // A shift by a constant that is not zero; by CL it may be by nothing.
@@ -1331,7 +1363,7 @@ impl Scan<'_, '_> {
                     // to be answered by the host's flags, though in the block it
                     // is. (Found by uvicorn's start: a comparison, a long REP MOVSB,
                     // and the jump on the comparison.)
-                    if matches!(ins.op, 0xc1 | 0xd1 | 0xd3 | 0x1a4 | 0x1ac | 0xf7 | 0x1a3 | 0x1ab | 0x1b3 | 0x1bb | 0x1ba | 0xa5 | 0xab) || sse_spends_flags(ins.op) {
+                    if matches!(ins.op, 0xc1 | 0xd1 | 0xd3 | 0x1a4 | 0x1ac | 0xf7 | 0x1a3 | 0x1ab | 0x1b3 | 0x1bb | 0x1ba | 0xa5 | 0xab) || sse_spends_flags(ins.op, ins.imm) {
                         host = None;
                     }
                     // And so may any instruction that reads or writes memory: a store
@@ -2932,6 +2964,101 @@ impl Emit<'_> {
         self.put(a64::arith(false, false, false, d, d, T0, 8));
     }
 
+    /// MOVMSKPS's four bits of the vector `s`, or MOVMSKPD's two, into the general
+    /// register `d` (R269): each element's sign to 0 or 1, the two of singles in
+    /// each half gathered as `mask` gathers, and the halves' lowest bytes.
+    fn signs(&mut self, double: bool, d: u8, s: u8) {
+        if double {
+            self.put(a64::vshift(VShift::Ushr, Lane::D, V0, s, 63));
+        } else {
+            self.put(a64::vshift(VShift::Ushr, Lane::S, V0, s, 31));
+            self.put(a64::vshift(VShift::Usra, Lane::D, V0, V0, 31));
+        }
+        self.put(a64::umov_b(d, V0, 0));
+        self.put(a64::umov_b(T0, V0, 8));
+        self.put(a64::arith(false, false, false, d, d, T0, if double { 1 } else { 2 }));
+    }
+
+    /// A comparison of floats into `d`, all ones where it holds (R255; R269: all
+    /// 32 kinds, which are sixteen, each with and without the signal that is not
+    /// kept here). `a` is the first source and `b` the second; `t` is another
+    /// register, and `d` may be `a` but not `b`.
+    fn compare_into(&mut self, packed: bool, double: bool, d: u8, t: u8, a: u8, b: u8, kind: u8, at: u64, n: usize) {
+        let fcm = if packed { a64::vfcm } else { a64::fcm };
+        // A kind that is not the host's is the interpreter's if anything is not a
+        // number; of numbers it is the one of the sixteen it is named after, and
+        // nothing is signalled.
+        let ordered = !compares_as_the_hosts(kind);
+        if ordered && packed {
+            for x in if a == b { vec![a] } else { vec![a, b] } {
+                self.put(a64::fmax_across(double, t, x));
+                self.put(a64::fcmp(double, t, t));
+                self.bail_if_unordered(at, n);
+            }
+        } else if ordered {
+            self.put(a64::fcmp(double, a, b));
+            self.bail_if_unordered(at, n);
+        }
+        let kind = kind & 15;
+        match kind {
+            0 | 4 | 8 | 12 => self.put(fcm(Fcm::Eq, double, d, a, b)),
+            1 | 5 => self.put(fcm(Fcm::Gt, double, d, b, a)),
+            2 | 6 => self.put(fcm(Fcm::Ge, double, d, b, a)),
+            9 | 13 => self.put(fcm(Fcm::Ge, double, d, a, b)),
+            10 | 14 => self.put(fcm(Fcm::Gt, double, d, a, b)),
+            // ORD: each is equal to itself.
+            3 | 7 if !ordered => {
+                self.put(fcm(Fcm::Eq, double, t, a, a));
+                self.put(fcm(Fcm::Eq, double, d, b, b));
+                self.put(a64::vlogic(VLogic::And, d, d, t));
+            }
+            // Never (and of numbers, never without order); always.
+            _ => self.put(a64::vlogic(VLogic::Eor, d, d, d)),
+        }
+        // (Of numbers, ORD is always and UNORD never.)
+        let not = if ordered { matches!(kind, 4 | 5 | 6 | 7 | 9 | 10 | 12 | 15) } else { matches!(kind, 3 | 4 | 5 | 6 | 9 | 10) };
+        if not {
+            self.put(a64::vnot(d, d));
+        }
+    }
+
+    /// BLENDPS and VPBLENDD (`double` false) or BLENDPD by a byte's bits, into `d`
+    /// (R269): each element `b`'s where its bit is set, else `a`'s. `d` is neither.
+    fn blend_into(&mut self, double: bool, d: u8, a: u8, b: u8, bits: u8) {
+        let many = if double { 2 } else { 4 };
+        let bits = bits & ((1 << many) - 1);
+        // From whichever gives the more, with the other's put in.
+        let (base, other, put) = if bits.count_ones() * 2 > many { (b, a, !bits) } else { (a, b, bits) };
+        self.put(a64::vlogic(VLogic::Orr, d, base, base));
+        for i in 0..many {
+            if put >> i & 1 != 0 {
+                self.put(if double { a64::ins_d(d, i, other, i) } else { a64::ins_s(d, i, other, i) });
+            }
+        }
+    }
+
+    /// The compares of floats and the blends by a byte, of 256 bits (R269): each
+    /// half as its instruction of 128 bits, the upper made in a register of the
+    /// host's own before anything is written.
+    fn ymm_choice(&mut self, ins: &Ins, at: u64, n: usize) {
+        let (reg, v, double) = (ins.reg, ins.v, if ins.op == 0x1c2 { ins.pre == 1 } else { ins.op == 0x30d });
+        let b = self.ymm_operand(ins.rm);
+        self.upper(true, V0, v);
+        if ins.op == 0x1c2 {
+            self.compare_into(true, double, V0, VX, V0, V2, ins.imm as u8, at, n);
+            self.compare_into(true, double, V2, VX, v, b, ins.imm as u8, at, n);
+            self.put(a64::vlogic(VLogic::Orr, reg, V2, V2));
+            self.upper(false, V0, reg);
+        } else {
+            let byte = ins.imm as u8;
+            self.blend_into(double, VX, V0, V2, byte >> if double { 2 } else { 4 });
+            self.blend_into(double, V2, v, b, byte);
+            self.put(a64::vlogic(VLogic::Orr, reg, V2, V2));
+            self.upper(false, VX, reg);
+        }
+        self.mark_upper(true);
+    }
+
     /// VPBROADCASTB, W, D and Q (R242): every element of the XMM register the lowest
     /// of another's, or the one in memory (which is all that is read).
     fn broadcast(&mut self, ins: &Ins) {
@@ -2966,6 +3093,16 @@ impl Emit<'_> {
                 self.mask(reg, s);
                 self.mask(T2, V1);
                 self.put(a64::arith(false, false, false, reg, reg, T2, 16));
+            }
+            // VMOVMSKPS and VMOVMSKPD (R269): the upper half's bits above the
+            // lower's.
+            0x150 => {
+                let Rm::Reg(s) = ins.rm else { unreachable!() };
+                let double = ins.pre == 1;
+                upper(self, true, V1, s);
+                self.signs(double, reg, s);
+                self.signs(double, T2, V1);
+                self.put(a64::arith(false, false, false, reg, reg, T2, if double { 2 } else { 4 }));
             }
             // Every element of both halves the one.
             op if is_broadcast(op) || matches!(op, 0x218 | 0x219) => {
@@ -3039,6 +3176,7 @@ impl Emit<'_> {
                 0x34a..=0x34c => self.ymm_blend(ins),
                 0x305 | 0x306 | 0x346 => self.ymm_permute(ins),
                 op if is_ymm_across(op) => self.ymm_across(ins),
+                0x1c2 | 0x30c | 0x30d | 0x302 => self.ymm_choice(ins, at, n),
                 op if is_ymm_twice(op) => {
                     // 128 bits from anywhere in memory, loaded once: both halves.
                     self.vex = true;
@@ -3048,12 +3186,12 @@ impl Emit<'_> {
                     self.put(a64::vlogic(VLogic::Orr, ins.reg, b, b));
                     self.mark_upper(true);
                 }
-                op if is_lanewise(op) || matches!(op, 0x1d7 | 0x1f4) || is_broadcast(op) || matches!(op, 0x218 | 0x219) => self.ymm_op(ins),
+                op if is_lanewise(op) || matches!(op, 0x1d7 | 0x1f4 | 0x150) || is_broadcast(op) || matches!(op, 0x218 | 0x219) => self.ymm_op(ins),
                 _ => self.ymm_move(ins),
             }
             // (The arithmetic tested what it made with the host's flags, as that
             // of 128 bits does below.)
-            if sse_spends_flags(ins.op) {
+            if sse_spends_flags(ins.op, ins.imm) {
                 self.flags = None;
             }
             return;
@@ -3278,27 +3416,26 @@ impl Emit<'_> {
                 // Of one number, or packed (R255): the same on every element.
                 let packed = pre < 2;
                 let double = if packed { pre == 1 } else { double };
-                let fcm = if packed { a64::vfcm } else { a64::fcm };
                 let b = self.fsrc(ins.rm, if packed { FpSize::Q } else { low });
-                match ins.imm & 3 {
-                    0 => self.put(fcm(Fcm::Eq, double, V0, v, b)),
-                    1 => self.put(fcm(Fcm::Gt, double, V0, b, v)),
-                    2 => self.put(fcm(Fcm::Ge, double, V0, b, v)),
-                    // ORD: each is equal to itself.
-                    _ => {
-                        self.put(fcm(Fcm::Eq, double, V0, v, v));
-                        self.put(fcm(Fcm::Eq, double, V2, b, b));
-                        self.put(a64::vlogic(VLogic::And, V0, V0, V2));
-                    }
-                }
-                if matches!(ins.imm, 3..=6) {
-                    self.put(a64::vnot(V0, V0));
-                }
+                self.compare_into(packed, double, V0, V2, v, b, ins.imm as u8, at, n);
                 if packed {
                     self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
                 } else {
                     self.merge_low(double, reg, v, V0);
                 }
+            }
+            // The blends by a byte (R269).
+            0x30c | 0x30d | 0x302 => {
+                let b = self.fsrc(ins.rm, FpSize::Q);
+                self.blend_into(ins.op == 0x30d, V0, v, b, ins.imm as u8);
+                self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+            }
+            // MOVMSKPS and MOVMSKPD (R269): the sign of each element, as four bits
+            // or two of a general register.
+            0x150 => {
+                written = None;
+                let Rm::Reg(s) = ins.rm else { unreachable!() };
+                self.signs(pre == 1, reg, s);
             }
             // The blends by a register (R249): each element the operand's where
             // the sign of the same element of the register that chooses is set,
@@ -3545,7 +3682,7 @@ impl Emit<'_> {
             self.kept[d as usize] = None;
         }
         self.vex = false;
-        if sse_spends_flags(ins.op) {
+        if sse_spends_flags(ins.op, ins.imm) {
             self.flags = None;
         }
     }
@@ -4466,6 +4603,17 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
                 let src = e.operand(&ins, ins.rm);
                 let n = ins.imm as u32 & (bits - 1);
                 e.put(if n == 0 { a64::mov(wide, reg, src) } else { a64::ror(wide, reg, src, n) });
+            }
+            0x1b8 => {
+                // POPCNT (R269): the bits set in each byte, and the bytes' sum. ZF
+                // is the count's; the rest are cleared.
+                let src = e.operand(&ins, ins.rm);
+                e.put(a64::fmov_to_fp(wide, V0, src));
+                e.put(a64::cnt_8b(V0, V0));
+                e.put(a64::addv_8b(V0, V0));
+                e.put(a64::umov_b(reg, V0, 0));
+                e.record(REC_ZERO, bits, reg, None);
+                e.flags = None;
             }
             0x1bc | 0x1bd if ins.pre == 2 => {
                 // TZCNT and LZCNT (R240): the zeros below the lowest set bit, or
