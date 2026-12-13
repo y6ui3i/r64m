@@ -1,12 +1,12 @@
-"""The graph at the README's top (R093, R198): docs/bench-graviton-light.svg and
+"""The graph at the README's top (R093, R198, R267): docs/bench-graviton-light.svg and
 docs/bench-graviton-dark.svg, drawn from a table of medians.
 
     python3 tools/bench-graph.py docs/bench-graviton.json
 
 FILE.json: {"note": "the line under the graphs", "rows": [[label, native, r64m,
 qemu], ...]}, each time in seconds (or any one unit along a row). The first graph is
-r64m's time over native's (the line: three times, the owner's of 2026-12-03); the
-second QEMU's over r64m's (the aim: twice, ADR 0020).
+r64m's time over native's (the aim: twice, ADR 0026); the second QEMU's over
+r64m's (the first aim: twice, ADR 0020).
 """
 
 import json
@@ -65,10 +65,10 @@ def draw(data, t):
     step = 2 if most <= 10 else 4
     ticks = list(range(0, int(most // step + 2) * step, step))
     top = panel(out, 0, "r64m against the same work built for arm64: times as long",
-                "r64m's time ÷ native's time. Shorter is better.", native, ticks, 3, "the line: 3×", t)
+                "r64m's time ÷ native's time. Shorter is better.", native, ticks, 2, "the aim: 2×", t)
     top = panel(out, top, "r64m against QEMU 9.2.2 user mode: times as fast",
                 "QEMU's time ÷ r64m's time, the same x86-64 image. Longer is better.", qemu,
-                list(range(0, int(max(v for _, v in qemu)) + 2)), 2, "the aim: 2×", t)
+                list(range(0, int(max(v for _, v in qemu)) + 2)), 2, "the first aim: 2×", t)
     out.append(f'<text x="24" y="{top + 12}" class="s">{data["note"]}</text>')
     out.append("</svg>")
     return "\n".join(out) + "\n"
