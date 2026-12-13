@@ -1705,6 +1705,41 @@ impl Emit<'_> {
         T1
     }
 
+    /// LEA into `to` (R263): the address as `address_in_segment` makes it, but its
+    /// last sum is written straight into the register, at the register's width (the
+    /// lower 32 bits of a sum are the sum of the lower 32 bits). What comes before
+    /// the last is in T1, so `to` may be the base or the index.
+    fn lea(&mut self, wide: bool, to: u8, base: Option<u8>, index: Option<(u8, u32)>, disp: i64) {
+        let mut at = base;
+        if base == Some(RSP) && !self.plain {
+            self.stack_value(T1);
+            at = Some(T1);
+        }
+        if let Some((i, scale)) = index {
+            // The last, if no constant follows.
+            let (w, d) = if disp == 0 { (wide, to) } else { (true, T1) };
+            match at {
+                Some(b) => self.put(a64::arith(w, false, false, d, b, i, scale)),
+                None if scale == 0 => self.put(a64::mov(w, d, i)),
+                None => self.put(a64::lsl(w, d, i, scale)),
+            }
+            if disp == 0 {
+                return;
+            }
+            at = Some(T1);
+        }
+        match (at, disp) {
+            (None, _) => self.constant(to, if wide { disp as u64 } else { disp as u32 as u64 }),
+            (Some(a), 0) => self.put(a64::mov(wide, to, a)),
+            (Some(a), 1..4096) => self.put(a64::arith_imm(wide, false, false, to, a, disp as u32, false)),
+            (Some(a), -4095..0) => self.put(a64::arith_imm(wide, true, false, to, a, -disp as u32, false)),
+            (Some(a), _) => {
+                self.constant(T5, disp as u64);
+                self.put(a64::arith(wide, false, false, to, a, T5, 0));
+            }
+        }
+    }
+
     /// The record of the flags: the kind and the operands' width, the first operand
     /// (or the result), and the second if there is one.
     fn record(&mut self, kind: u64, bits: u32, a: u8, b: Option<u8>) {
@@ -4428,6 +4463,8 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, spare: &mut
                     if disp != 0 {
                         e.put(a64::arith_imm(true, disp < 0, false, reg, reg, disp.unsigned_abs() as u32, false));
                     }
+                } else if e.seg == 0 {
+                    e.lea(wide, reg, base, index, disp);
                 } else {
                     let a = e.address(base, index, disp);
                     e.put(a64::mov(wide, reg, a));

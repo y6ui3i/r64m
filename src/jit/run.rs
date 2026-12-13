@@ -1687,6 +1687,78 @@ mod tests {
     }
 
     #[test]
+    fn lea_of_every_form() {
+        // R263. LEA's last sum is written into the register itself: every form of
+        // the address (a base or none, an index at each scale or none, no constant,
+        // one of a byte and one of four, and relative to RIP), at 32 and 64 bits,
+        // into a register that is the base, the index, both or neither; RSP, RBP,
+        // R12 and R13 as the base. Each as the interpreter has it.
+        let mut code = Vec::new();
+        let mut programs = Vec::new();
+        for wide in [false, true] {
+            for dst in [0u8, 3, 1, 9] {
+                for base in [None, Some(0u8), Some(3), Some(4), Some(5), Some(12), Some(13)] {
+                    for index in [None, Some((1u8, 0u8)), Some((1, 2)), Some((3, 3)), Some((9, 1)), Some((0, 0))] {
+                        for disp in [0i32, 8, -8, 0x1234, -0x12345, 0x7fff_0000] {
+                            programs.push(CODE + code.len() as u64);
+                            let (b, x) = (base.unwrap_or(5), index.map_or(4, |i| i.0));
+                            let rex = 0x40 | (wide as u8) << 3 | (dst >> 3) << 2 | (x >> 3) << 1 | b >> 3;
+                            if rex != 0x40 {
+                                code.push(rex);
+                            }
+                            code.push(0x8d);
+                            let sib = index.is_some() || b & 7 == 4 || base.is_none();
+                            let m = match (base, disp) {
+                                (None, _) => 0,
+                                (Some(b), 0) if b & 7 != 5 => 0,
+                                (_, -128..=127) => 1,
+                                _ => 2,
+                            };
+                            code.push(m << 6 | (dst & 7) << 3 | if sib { 4 } else { b & 7 });
+                            if sib {
+                                code.push(index.map_or(0, |i| i.1) << 6 | (x & 7) << 3 | b & 7);
+                            }
+                            match m {
+                                1 => code.push(disp as u8),
+                                2 => code.extend(disp.to_le_bytes()),
+                                _ if base.is_none() => code.extend(disp.to_le_bytes()),
+                                _ => {}
+                            }
+                            code.extend([0x0f, 0x05]);
+                        }
+                    }
+                }
+            }
+            // Relative to RIP.
+            for dst in [0u8, 9] {
+                programs.push(CODE + code.len() as u64);
+                code.extend([0x40 | (wide as u8) << 3 | (dst >> 3) << 2, 0x8d, 0x05 | (dst & 7) << 3, 0x10, 0x32, 0x54, 0xf6, 0x0f, 0x05]);
+            }
+        }
+        for check in [true, false] {
+            let mut m = guest(&code, &[]);
+            let mut jit = Jit::new(check, 1).unwrap();
+            for seed in [3u64, 58] {
+                for &rip in &programs {
+                    both(&mut jit, &mut m, rip, &|c| {
+                        for i in (0..16).filter(|&i| i != 4) {
+                            c.reg[i] = telling(i as u64 + seed) ^ (i as u64) << 40;
+                        }
+                    });
+                }
+            }
+            assert!(jit.stats.entered as usize >= 2 * programs.len());
+        }
+        // Said outright: one of the host's instructions for a base and an index,
+        // for a base and a small constant; two with both.
+        let words = |code: &[u8]| translate(&guest(code, &[]), CODE, false).unwrap().body;
+        let nothing = words(&[0x90, 0x0f, 0x05]);
+        assert_eq!(words(&[0x8d, 0x04, 0x18, 0x0f, 0x05]) - nothing, 1); // lea eax, [rax + rbx]
+        assert_eq!(words(&[0x48, 0x8d, 0x43, 0x08, 0x0f, 0x05]) - nothing, 1); // lea rax, [rbx + 8]
+        assert_eq!(words(&[0x48, 0x8d, 0x44, 0x8b, 0x08, 0x0f, 0x05]) - nothing, 2); // lea rax, [rbx + rcx*4 + 8]
+    }
+
+    #[test]
     fn rsp_is_held_from_one_block_to_the_next() {
         // R208. How many checks of an address (R143) a block has.
         let checks = |code: &[u8]| {
