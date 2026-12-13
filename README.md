@@ -40,9 +40,11 @@ cache of translations; r64m as the Ivy Bridge it says it is since R120):
 | the same: a request on a new connection | 4.2 ms | 10.9 ms | 34.2 ms | 3.1 | 2.6 |
 | the same: a request on a connection kept open | 1.09 ms | 4.92 ms | 9.81 ms | 2.0 | 4.5 |
 
-The aim is twice QEMU: seven are past it; SHA-256 (1.94) and the kept connection (1.99)
-are just short. The line beside native is three times its time (2026-12-03): the build,
-the compilation and the TLS start and new connection are within it; the farthest are
+The first aim was twice QEMU: seven are past it; SHA-256 (1.94) and the kept connection
+(1.99) are just short. The aim since 2026-12-13 is twice native's time
+([0026](docs/adr/0026-the-aim-is-twice-native.md)): in this table the compilation alone
+is at it (2.0), the build and the TLS start are at 2.3 and a new connection at 2.6
+(the four within three times, the line held from 2026-12-03); the farthest are
 Python's start (8.1), `gcc` on a small program (6.9), SHA-256 (5.2), the kept
 connection (4.5) and AES (3.2). The table before this one (2026-12-06, R198) had the
 build at 3.1 times native and the compilation at 2.8; the host itself was slower on
@@ -100,9 +102,10 @@ after, whether it worked or not.
 ## The principle, the aim, the goal
 
 **The first principle: r64m does one thing well.** On Arm, it behaves as x86-64
-([0018](docs/adr/0018-one-thing-well.md)). **The aim: twice QEMU's speed**, on the
-primitives and on real work in a container, with every result held to the real CPU
-first. **The goal** is where both are shown:
+([0018](docs/adr/0018-one-thing-well.md)). **The aim: no more than twice the time of the same
+work built for arm64** ([0026](docs/adr/0026-the-aim-is-twice-native.md); the first aim,
+twice QEMU's speed, is met on seven works of nine and is kept as a floor), on real
+work in a container, with every result held to the real CPU first. **The goal** is where both are shown:
 
 In an x86-64 container on an arm64 host, nginx takes a request over TLS and passes it to
 a Python process serving FastAPI, and `Hello, world` comes back
