@@ -1,14 +1,17 @@
 {
-  "note": "AWS Graviton3 (c7g.large), 2026-12-08, R231, main at 71081b7, no cache of translations. Medians; TLS: the least of three launches.",
+  "note": "AWS Graviton3 (c7g.large), 2026-12-13, R267, main at 6613bc7, no cache of translations, r64m as an Ivy Bridge. Medians; TLS: the least of three launches.",
   "rows": [
-    ["NetHack built by make", 112.178, 262.717, 910.870],
-    ["one compilation (cc1 -O2)", 2.108, 4.215, 15.093],
-    ["gcc: a small program", 0.0317, 0.220, 0.677],
-    ["python3 started and ended", 0.0127, 0.103, 0.355],
-    ["SHA-256 of 64 MB (OpenSSL)", 0.083, 0.433, 0.842],
-    ["AES-256-CTR of 64 MB (OpenSSL)", 0.039, 0.125, 0.275],
-    ["TLS: start to first answer", 652, 1487, 8272],
-    ["TLS: new connection", 4.17, 10.94, 34.22],
-    ["TLS: kept connection", 1.091, 4.922, 9.808]
+    ["NetHack built by make", 105.769, 237.620, 845.554],
+    ["one compilation (cc1 -O2)", 2.004, 3.887, 13.935],
+    ["gcc: a small program", 0.028, 0.211, 0.657],
+    ["python3 started and ended", 0.012, 0.099, 0.337],
+    ["SHA-256 of 64 MB (OpenSSL)", 0.082, 0.429, 0.822],
+    ["AES-256-CTR of 64 MB (OpenSSL)", 0.037, 0.124, 0.273],
+    ["TLS: start to first answer", 608, 1392, 7544],
+    ["TLS: new connection", 3.64, 9.31, 31.61],
+    ["TLS: kept connection", 1.034, 4.072, 8.188],
+    ["compression (zlib, bz2, xz)", 13.72, 23.92, 114.76],
+    ["cryptography (OpenSSL)", 2.85, 6.76, 23.88],
+    ["numbers (numpy)", 1.85, 9.64, 30.10]
   ]
 }

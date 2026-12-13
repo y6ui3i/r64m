@@ -10,7 +10,7 @@ port of its code; what g64m found out is used, and the design begins again
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/bench-graviton-dark.svg">
-  <img alt="r64m beside QEMU's user mode and the same work built for arm64, on Graviton3: 1.9 to 5.6 times as fast as QEMU; 2.0 to 8.1 times as long as native" src="docs/bench-graviton-light.svg">
+  <img alt="r64m beside QEMU's user mode and the same work built for arm64, on Graviton3: 1.9 to 5.4 times as fast as QEMU; 1.7 to 8.3 times as long as native" src="docs/bench-graviton-light.svg">
 </picture>
 
 **Where it stands (2026-11-29).** Official images run unchanged by `docker run` alone:
@@ -25,31 +25,41 @@ it yet, and what does not run: [docs/images.md](docs/images.md).
 
 Beside QEMU 9.2.2's user mode (as Docker installs it) and beside the same work built
 for arm64, on AWS Graviton3 (c7g.large: no Rosetta, and no x86 order of memory in the
-processor), by the clock of whoever waits (2026-12-08, R231, `main` at 71081b7; no
+processor), by the clock of whoever waits (2026-12-13, R267, `main` at 6613bc7; no
 cache of translations; r64m as the Ivy Bridge it says it is since R120):
 
 | work | native arm64 | r64m | QEMU | r64m against QEMU | against native |
 |---|---|---|---|---|---|
-| NetHack 3.6.7 built by `make` with GCC, one job | 112 s | 263 s | 911 s | 3.5 times as fast | 2.3 times as long |
-| one compilation (`cc1 -O2`) | 2.11 s | 4.22 s | 15.09 s | 3.6 | 2.0 |
-| `gcc` compiling and linking a small program | 0.032 s | 0.220 s | 0.677 s | 3.1 | 6.9 |
-| `python3` started and ended | 0.013 s | 0.103 s | 0.355 s | 3.4 | 8.1 |
-| SHA-256 of 64 MB by OpenSSL (from Python) | 0.083 s | 0.433 s | 0.842 s | 1.9 | 5.2 |
-| AES-256 in counter mode over 64 MB (`openssl enc`) | 0.039 s | 0.125 s | 0.275 s | 2.2 | 3.2 |
-| nginx over TLS in front of FastAPI: the container's start to its first answer | 0.65 s | 1.49 s | 8.27 s | 5.6 | 2.3 |
-| the same: a request on a new connection | 4.2 ms | 10.9 ms | 34.2 ms | 3.1 | 2.6 |
-| the same: a request on a connection kept open | 1.09 ms | 4.92 ms | 9.81 ms | 2.0 | 4.5 |
+| NetHack 3.6.7 built by `make` with GCC, one job | 106 s | 238 s | 846 s | 3.6 times as fast | 2.2 times as long |
+| one compilation (`cc1 -O2`) | 2.00 s | 3.89 s | 13.94 s | 3.6 | 1.9 |
+| `gcc` compiling and linking a small program | 0.028 s | 0.211 s | 0.657 s | 3.1 | 7.5 |
+| `python3` started and ended | 0.012 s | 0.099 s | 0.337 s | 3.4 | 8.3 |
+| SHA-256 of 64 MB by OpenSSL (from Python) | 0.082 s | 0.429 s | 0.822 s | 1.9 | 5.2 |
+| AES-256 in counter mode over 64 MB (`openssl enc`) | 0.037 s | 0.124 s | 0.273 s | 2.2 | 3.3 |
+| nginx over TLS in front of FastAPI: the container's start to its first answer | 0.61 s | 1.39 s | 7.54 s | 5.4 | 2.3 |
+| the same: a request on a new connection | 3.6 ms | 9.3 ms | 31.6 ms | 3.4 | 2.6 |
+| the same: a request on a connection kept open | 1.03 ms | 4.07 ms | 8.19 ms | 2.0 | 3.9 |
+| compression: 16 MB through zlib, bz2 and xz, there and back (Python) | 13.7 s | 23.9 s | 114.8 s | 4.8 | 1.7 |
+| cryptography: OpenSSL's digests, ciphers and signatures (Python and `openssl`) | 2.85 s | 6.76 s | 23.88 s | 3.5 | 2.4 |
+| numbers: numpy's linear algebra, FFT, sorting and elementwise mathematics | 1.85 s | 9.64 s | 30.10 s | 3.1 | 5.2 |
 
-The first aim was twice QEMU: seven are past it; SHA-256 (1.94) and the kept connection
-(1.99) are just short. The aim since 2026-12-13 is twice native's time
-([0026](docs/adr/0026-the-aim-is-twice-native.md)): in this table the compilation alone
-is at it (2.0), the build and the TLS start are at 2.3 and a new connection at 2.6
-(the four within three times, the line held from 2026-12-03); the farthest are
-Python's start (8.1), `gcc` on a small program (6.9), SHA-256 (5.2), the kept
-connection (4.5) and AES (3.2). The table before this one (2026-12-06, R198) had the
-build at 3.1 times native and the compilation at 2.8; the host itself was slower on
-this day than on that for native and QEMU too (the build by 5% and 8%), so the two
-tables are compared by their ratios, not their seconds.
+The last three ([tools/works/three.py](tools/works/three.py)) are held to the bytes the
+arm64 build printed, but for numbers, whose last digits follow the instructions numpy
+chooses for the CPU it finds. As a Haswell (`R64M_CPU=haswell`) they take 24.3 s, 7.1 s
+and 35.2 s: numbers is then 19 times native and behind QEMU (0.85), for the translator
+still leaves some of AVX2 to the interpreter; which CPU numpy found under QEMU was not
+looked at.
+
+The first aim was twice QEMU: ten of the twelve are past it; SHA-256 (1.92) is short
+and the kept connection (2.01) is at it. The aim since 2026-12-13 is twice native's
+time ([0026](docs/adr/0026-the-aim-is-twice-native.md)): compression (1.7) and the
+compilation (1.9) are within it; the build (2.2), the TLS start (2.3), cryptography
+(2.4) and a new connection (2.6) are within three times; the farthest are Python's
+start (8.3), `gcc` on a small program (7.5), SHA-256 and numbers (5.2), the kept
+connection (3.9) and AES (3.3). The table before this one (2026-12-08, R231) had the
+build at 2.3 times native and the compilation at 2.0; the host was faster on this day
+than on that for native and QEMU too (the build by 6% and 7%), so the two tables are
+compared by their ratios, not their seconds.
 How to measure it again: `cargo xtask bench --against qemu,native`
 ([docs/bench.md](docs/bench.md)), and the TLS race by
 [tools/graviton/tls.sh](tools/graviton/tls.sh).
