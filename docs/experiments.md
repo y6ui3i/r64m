@@ -301,3 +301,4 @@ number passes the file's last, a new file is begun.
 - R269: what numpy's sorts take beside the permutes: compares and masks of 256 bits, POPCNT, the blends by a byte (2026-12-13)
 - R270: where numbers' seconds are on the Graviton, line by line (2026-12-13)
 - R271: an access the host refused for its alignment is translated again with a barrier (2026-12-13)
+- R272: what numbers leaves to the interpreter as either CPU: packed conversions, roundings, ADDSUB, HADD, the packs, four moves (2026-12-14)
