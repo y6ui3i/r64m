@@ -6925,6 +6925,16 @@ mod tests {
         for i in [0, 10] {
             assert_eq!(ordered_in(&none, i).2, ordered_in(&made, i).2, "instruction {i} is not changed");
         }
+        // The barrier is before a store and after a load. (Bit 22 of the host's
+        // loads and stores of every kind used here says "load".)
+        let access = |w: u32| (w & 0x3b00_0000 == 0x3800_0000).then_some(w >> 22 & 1 == 1);
+        for (i, load) in [(1, false), (2, true), (3, false), (4, true), (5, false), (6, false), (7, true), (8, false), (9, true)] {
+            let words = ordered_in(&made, i).2;
+            for k in (0..words.len()).filter(|&k| words[k] == a64::DMB_ISH) {
+                let beside = if load { words[k - 1] } else { words[k + 1] };
+                assert_eq!(access(beside), Some(load), "instruction {i}: {words:08x?}");
+            }
+        }
         // Only what is named: one of them refused, the others are ordered still.
         let one: translate::Refused = [CODE + 11].into_iter().collect();
         let made = translate::translate_with(&m, CODE, false, true, &one, &mut Default::default()).unwrap();
