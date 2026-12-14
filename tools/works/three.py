@@ -17,6 +17,7 @@ import time
 
 work, d = sys.argv[1], sys.argv[2]
 last = time.perf_counter()
+made = None
 
 
 def sha(b):
@@ -27,11 +28,14 @@ def out(name, b, more=""):
     print(f"{name:24} {sha(b)} {more}".rstrip(), flush=True)
     # With THREE_TIMES: how long since the line before, to the errors' stream (a
     # cipher's undoing, which is checked after its line, is in the next line's).
-    global last
+    # For numbers a second figure: how much of it was before the sum and the digest
+    # were taken (the digest of eight megabytes is as long as many a line's work).
+    global last, made
     if os.environ.get("THREE_TIMES"):
         now = time.perf_counter()
-        print(f"time {name:24} {now - last:7.3f}", file=sys.stderr, flush=True)
-        last = now
+        before = f" {made - last:7.3f}" if made is not None else ""
+        print(f"time {name:24} {now - last:7.3f}{before}", file=sys.stderr, flush=True)
+        last, made = now, None
 
 
 def ssl(*args, data=None):
@@ -105,6 +109,8 @@ elif work == "numbers":
     rng = np.random.default_rng(1)
 
     def num(name, a):
+        global made
+        made = time.perf_counter()
         a = np.ascontiguousarray(a)
         total = float(np.abs(a).astype(np.float64).sum()) if a.dtype.kind in "fc" else int(a.sum())
         digits = 6 if a.dtype in (np.float32, np.complex64) else 9
