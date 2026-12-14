@@ -483,6 +483,63 @@ pub fn vfsqrt(double: bool, rd: u8, rn: u8) -> u32 {
     0x6ea1_f800 | ty(double) | r(rn) << 5 | r(rd)
 }
 
+/// The two singles of the lower half as two doubles (FCVTL), or two doubles as two
+/// singles in the lower half, the upper zero (FCVTN) (R272).
+pub fn vfcvt(to_double: bool, rd: u8, rn: u8) -> u32 {
+    (if to_double { 0x0e61_7800 } else { 0x0e61_6800 }) | r(rn) << 5 | r(rd)
+}
+
+/// The ways a float is made a whole number that is still a float (R272): to the
+/// nearest, even of two as near (FRINTN), down, up and toward zero (FRINTM, P,
+/// Z), none of which says that the number was not whole; and by the rounding the
+/// host is set to, saying so (FRINTX).
+#[derive(Clone, Copy)]
+pub enum Whole {
+    Nearest,
+    Down,
+    Up,
+    Cut,
+    Said,
+}
+
+/// Of one float, the rest of the register written made zero.
+pub fn frint(kind: Whole, double: bool, rd: u8, rn: u8) -> u32 {
+    let base = match kind {
+        Whole::Nearest => 0x1e24_4000,
+        Whole::Down => 0x1e25_4000,
+        Whole::Up => 0x1e24_c000,
+        Whole::Cut => 0x1e25_c000,
+        Whole::Said => 0x1e27_4000,
+    };
+    base | ty(double) | r(rn) << 5 | r(rd)
+}
+
+/// And of every element.
+pub fn vfrint(kind: Whole, double: bool, rd: u8, rn: u8) -> u32 {
+    let base = match kind {
+        Whole::Nearest => 0x4e21_8800,
+        Whole::Down => 0x4e21_9800,
+        Whole::Up => 0x4ea1_8800,
+        Whole::Cut => 0x4ea1_9800,
+        Whole::Said => 0x6e21_9800,
+    };
+    base | ty(double) | r(rn) << 5 | r(rd)
+}
+
+/// The sums of each pair of neighbours, `rn`'s in the lower half and `rm`'s in the
+/// upper (FADDP) (R272).
+pub fn vfaddp(double: bool, rd: u8, rn: u8, rm: u8) -> u32 {
+    0x6e20_d400 | ty(double) | r(rm) << 16 | r(rn) << 5 | r(rd)
+}
+
+/// Each element of `rn` as one of half its width (`lane` is the narrower), what
+/// does not fit being the nearest that does: signed to signed (SQXTN), or with
+/// `unsigned` signed to unsigned (SQXTUN). Into the lower half of `rd` with the
+/// upper made zero, or with `second` into the upper with the lower kept (R272).
+pub fn narrow(unsigned: bool, second: bool, lane: Lane, rd: u8, rn: u8) -> u32 {
+    (if unsigned { 0x2e21_2800 } else { 0x0e21_4800 }) | (second as u32) << 30 | (lane as u32) << 22 | r(rn) << 5 | r(rd)
+}
+
 /// The largest of a vector register's elements, two doubles or four singles, as a
 /// scalar: not a number if any of them is not (FMAXP, FMAXV), and nothing said of a
 /// quiet one.
@@ -658,6 +715,8 @@ pub enum V3 {
     Uzp2 = 0x4e00_5800,
     /// The even elements of the two, in turn (TRN1).
     Trn1 = 0x4e00_2800,
+    /// The odd elements of the two, in turn (TRN2).
+    Trn2 = 0x4e00_6800,
     /// The smaller and the larger of each pair, unsigned.
     Umin = 0x6e20_6c00,
     Umax = 0x6e20_6400,
@@ -1212,6 +1271,37 @@ mod tests {
             (vfcm(Fcm::Gt, true, 16, 1, 17), 0x6ef1e430, "fcmgt v16.2d, v1.2d, v17.2d"),
             (vfcm(Fcm::Gt, false, 16, 17, 1), 0x6ea1e630, "fcmgt v16.4s, v17.4s, v1.4s"),
             (fmax_across(true, 18, 16), 0x7e70fa12, "fmaxp d18, v16.2d"),
+            // (R272; clang on the Mac, 2026-12-14.)
+            (vfcvt(true, 0, 9), 0x0e617920, "fcvtl v0.2d, v9.2s"),
+            (vfcvt(false, 0, 9), 0x0e616920, "fcvtn v0.2s, v9.2d"),
+            (vfrint(Whole::Nearest, false, 0, 9), 0x4e218920, "frintn v0.4s, v9.4s"),
+            (vfrint(Whole::Nearest, true, 0, 9), 0x4e618920, "frintn v0.2d, v9.2d"),
+            (vfrint(Whole::Down, true, 0, 9), 0x4e619920, "frintm v0.2d, v9.2d"),
+            (vfrint(Whole::Up, true, 0, 9), 0x4ee18920, "frintp v0.2d, v9.2d"),
+            (vfrint(Whole::Cut, true, 0, 9), 0x4ee19920, "frintz v0.2d, v9.2d"),
+            (vfrint(Whole::Said, true, 0, 9), 0x6e619920, "frintx v0.2d, v9.2d"),
+            (vfrint(Whole::Said, false, 0, 9), 0x6e219920, "frintx v0.4s, v9.4s"),
+            (frint(Whole::Nearest, true, 0, 9), 0x1e644120, "frintn d0, d9"),
+            (frint(Whole::Nearest, false, 0, 9), 0x1e244120, "frintn s0, s9"),
+            (frint(Whole::Down, true, 0, 9), 0x1e654120, "frintm d0, d9"),
+            (frint(Whole::Up, true, 0, 9), 0x1e64c120, "frintp d0, d9"),
+            (frint(Whole::Cut, true, 0, 9), 0x1e65c120, "frintz d0, d9"),
+            (frint(Whole::Said, true, 0, 9), 0x1e674120, "frintx d0, d9"),
+            (frint(Whole::Said, false, 0, 9), 0x1e274120, "frintx s0, s9"),
+            (vfaddp(true, 0, 9, 17), 0x6e71d520, "faddp v0.2d, v9.2d, v17.2d"),
+            (vfaddp(false, 0, 9, 17), 0x6e31d520, "faddp v0.4s, v9.4s, v17.4s"),
+            (narrow(false, false, Lane::B, 0, 9), 0x0e214920, "sqxtn v0.8b, v9.8h"),
+            (narrow(false, false, Lane::H, 0, 9), 0x0e614920, "sqxtn v0.4h, v9.4s"),
+            (narrow(false, true, Lane::B, 0, 9), 0x4e214920, "sqxtn2 v0.16b, v9.8h"),
+            (narrow(false, true, Lane::H, 0, 9), 0x4e614920, "sqxtn2 v0.8h, v9.4s"),
+            (narrow(true, false, Lane::B, 0, 9), 0x2e212920, "sqxtun v0.8b, v9.8h"),
+            (narrow(true, false, Lane::H, 0, 9), 0x2e612920, "sqxtun v0.4h, v9.4s"),
+            (narrow(true, true, Lane::B, 0, 9), 0x6e212920, "sqxtun2 v0.16b, v9.8h"),
+            (narrow(true, true, Lane::H, 0, 9), 0x6e612920, "sqxtun2 v0.8h, v9.4s"),
+            (vec3(V3::Trn2, Lane::S, 0, 9, 17), 0x4e916920, "trn2 v0.4s, v9.4s, v17.4s"),
+            (dup_low(Lane::D, 0, 9), 0x4e080520, "dup v0.2d, v9.d[0]"),
+            (dup_from(Lane::D, 2, 9), 0x4e080d22, "dup v2.2d, x9"),
+            (fmov_to_fp(true, 2, 9), 0x9e670122, "fmov d2, x9"),
             (fmax_across(false, 18, 16), 0x6e30fa12, "fmaxv s18, v16.4s"),
             (vshift(VShift::Sshr, Lane::D, 16, 5, 63), 0x4f4104b0, "sshr v16.2d, v5.2d, #63"),
             (vshift(VShift::Sshr, Lane::B, 16, 0, 7), 0x4f090410, "sshr v16.16b, v0.16b, #7"),
@@ -1219,7 +1309,7 @@ mod tests {
         for (ours, theirs, name) in cases {
             assert_eq!(ours, theirs, "{name}: {ours:08x}, the assembler {theirs:08x}");
         }
-        assert_eq!(cases.len(), 347);
+        assert_eq!(cases.len(), 377);
     }
 
     #[test]

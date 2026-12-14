@@ -19,7 +19,7 @@
 //!   adds the block's to it, so that a block may go on to the next without Rust
 //!   between (R009).
 
-use super::a64::{self, Aes, Cond, Fcm, Fp, FpSize, Lane, Logic, Mem as Op, Shift, Size, V3, VLogic, VShift};
+use super::a64::{self, Aes, Cond, Fcm, Fp, FpSize, Lane, Logic, Mem as Op, Shift, Size, V3, VLogic, VShift, Whole};
 use super::{BASE, CPU, HOST, KEPT_D8, LEFT_AT_END, LEFT_FOR_THE_INTERPRETER, RAN, REASON, TABLE, TABLE_BITS, XMM_LOADED};
 use crate::cpu::{Cpu, REC_ADC, REC_ADD, REC_ADD_BY_RESULT, REC_BLSI, REC_BLSMSK, REC_BLSR, REC_BSF, REC_BSR, REC_BZHI, REC_CARRY_GIVEN, REC_FLOAT, REC_IMUL, REC_KEEP, REC_LOGIC, REC_MUL, REC_SBB, REC_SHIFT, REC_SIGN_ZERO, REC_SUB, REC_SUB_BY_RESULT, REC_LZCNT, REC_TZCNT, REC_ZERO};
 use crate::mem::{Mem, PAGE};
@@ -69,7 +69,8 @@ fn host_aes() -> bool {
 /// AESENCLAST, AESDEC, AESDECLAST, PCLMULQDQ.
 fn is_three(op: u16) -> bool {
     // (And PABSB, PABSW, PABSD, and those of `one_of_the_hosts`: R129.)
-    matches!(op, 0x200 | 0x30f | 0x322 | 0x21c..=0x21e | 0x30c | 0x30d) || op >= 0x200 && one_of_the_hosts(op).is_some() || matches!(op, 0x2dc..=0x2df | 0x344) && host_aes()
+    // (And ROUNDPS, ROUNDPD, ROUNDSS and ROUNDSD, and PACKUSDW: R272.)
+    matches!(op, 0x200 | 0x30f | 0x322 | 0x21c..=0x21e | 0x30c | 0x30d | 0x308..=0x30b | 0x22b) || op >= 0x200 && one_of_the_hosts(op).is_some() || matches!(op, 0x2dc..=0x2df | 0x344) && host_aes()
 }
 
 /// A block as translated: its code, and for the instruction at each place in it where
@@ -437,6 +438,8 @@ fn is_vex(op: u16) -> bool {
         // VSTMXCSR, VCMPSS and VCMPSD, and VBLENDVPS, VBLENDVPD and VPBLENDVB
         // (R249).
         || matches!(op, 0x1ae | 0x1c2 | 0x34a..=0x34c)
+        // The halves to memory, the sums of neighbours, and ADDSUB (R272).
+        || matches!(op, 0x113 | 0x117 | 0x17c | 0x1d0)
 }
 
 /// BLENDVPS, BLENDVPD and PBLENDVB (R249): the legacy three, which choose by XMM0.
@@ -582,6 +585,9 @@ fn is_sse(op: u16) -> bool {
             | 0x114 | 0x115
             // STMXCSR; CMPSS and CMPSD (R249).
             | 0x1ae | 0x1c2
+            // MOVLPS, MOVLPD, MOVHPS and MOVHPD to memory; HADDPD and HADDPS;
+            // ADDSUBPD and ADDSUBPS (R272).
+            | 0x113 | 0x117 | 0x17c | 0x1d0
     ) || is_packed(op)
 }
 
@@ -591,6 +597,8 @@ fn is_sse(op: u16) -> bool {
 fn is_packed(op: u16) -> bool {
     matches!(op, 0x160..=0x162 | 0x164..=0x166 | 0x168..=0x16a | 0x16c | 0x16d | 0x170..=0x176 | 0x1c6 | 0x1d4 | 0x1da | 0x1de | 0x1f4 | 0x1f8..=0x1fe)
         || one_of_the_hosts(op).is_some()
+        // PACKSSWB, PACKUSWB, PACKSSDW (R272).
+        || matches!(op, 0x163 | 0x167 | 0x16b)
 }
 
 /// The packed instructions of whole numbers that are one instruction of the host's,
@@ -636,7 +644,13 @@ fn sse_with(op: u16, pre: u8) -> bool {
         0x110 | 0x111 => pre < 4,
         // MOVAPS and MOVAPD, UCOMIS and COMIS, and the logic of the whole register;
         // MOVHPS and MOVHPD from memory, MOVLHPS between registers.
-        0x114 | 0x115 | 0x116 | 0x128 | 0x129 | 0x12b | 0x12e | 0x12f | 0x154..=0x157 => pre < 2,
+        0x114 | 0x115 | 0x128 | 0x129 | 0x12b | 0x12e | 0x12f | 0x154..=0x157 => pre < 2,
+        // (And MOVSHDUP, SSE3's, with F3h: R272.)
+        0x116 => pre < 2 || pre == 2 && !crate::cpu::v1(),
+        // The halves to memory (R272).
+        0x113 | 0x117 => pre < 2,
+        // HADDPD and ADDSUBPD (66h), HADDPS and ADDSUBPS (F2h): SSE3's (R272).
+        0x17c | 0x1d0 => matches!(pre, 1 | 3) && !crate::cpu::v1(),
         // MOVDQA and MOVDQU; MOVD and MOVQ out of a register (66h), MOVQ into one
         // (F3h).
         0x16f | 0x17f | 0x17e => pre == 1 || pre == 2,
@@ -645,9 +659,12 @@ fn sse_with(op: u16, pre: u8) -> bool {
         // PMOVMSKB; MOVLPS and MOVLPD from memory.
         0x1d7 => pre == 1,
         0x150 => pre < 2,
-        0x112 => pre < 2,
+        // (And MOVSLDUP with F3h and MOVDDUP with F2h, SSE3's: R272.)
+        0x112 => pre < 2 || pre < 4 && !crate::cpu::v1(),
         // The scalar conversions; the arithmetic, scalar and packed (R255).
-        0x12a | 0x12c | 0x15a => pre == 2 || pre == 3,
+        0x12a | 0x12c => pre == 2 || pre == 3,
+        // (And CVTPS2PD and CVTPD2PS: R272.)
+        0x15a => pre < 4,
         0x151 | 0x158 | 0x159 | 0x15c..=0x15f => true,
         // SHUFPS has no prefix; the packed integers have 66h (without it they are the
         // MMX registers', and PSHUFD is another shuffle with F3h and with F2h).
@@ -667,7 +684,7 @@ fn sse_with(op: u16, pre: u8) -> bool {
 /// point 2), and the smaller and the larger, which are a comparison?
 /// (And a comparison of a kind that the host's does not make as x86's: R269.)
 fn sse_spends_flags(op: u16, imm: i64) -> bool {
-    matches!(op, 0x12c | 0x151 | 0x158..=0x15a | 0x15c..=0x15f) || is_fma(op) || is_fma_packed(op) || op == 0x1c2 && !compares_as_the_hosts(imm as u8)
+    matches!(op, 0x12c | 0x151 | 0x158..=0x15a | 0x15c..=0x15f | 0x17c | 0x1d0 | 0x308..=0x30b) || is_fma(op) || is_fma_packed(op) || op == 0x1c2 && !compares_as_the_hosts(imm as u8)
 }
 
 /// Is this kind of comparison of floats one that the host's instruction makes
@@ -891,6 +908,8 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
         0x300 | 0x301 => (true, 1),
         // (And the blends by a byte and VPERMILPS by one: R269.)
         0x30c | 0x30d | 0x302 | 0x304 => (true, 1),
+        // (And the roundings, by which way: R272.)
+        0x308..=0x30b => (true, 1),
         _ if sse => (true, 0),
         // BMI (R247); RORX has its count in a byte.
         0x4f2 | 0x4f3 | 0x4f5 | 0x4f6 | 0x4f7 => (true, 0),
@@ -991,12 +1010,20 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             // (Fields 3 and 7 of 73h move the whole register by bytes.)
             0x173 => matches!(ins.rm, Rm::Reg(_)) && matches!(ins.reg & 7, 2 | 3 | 6 | 7),
             // (With 66h and a register it is no instruction.)
-            0x116 => pre == 0 || matches!(ins.rm, Rm::Mem { .. }),
+            // (With F3h it is MOVSHDUP, of a register or memory: R272.)
+            0x116 => pre != 1 || matches!(ins.rm, Rm::Mem { .. }),
             // (Of two registers it is MOVHLPS, or no instruction.)
             // (MOVLPS and MOVLPD from memory; of two registers, without 66h, it is
             // MOVHLPS: R129.)
-            0x112 => pre == 0 || matches!(ins.rm, Rm::Mem { .. }),
-            0x12b | 0x1e7 => matches!(ins.rm, Rm::Mem { .. }),
+            // (With F3h and F2h it is MOVSLDUP and MOVDDUP, of either: R272.)
+            0x112 => pre != 1 || matches!(ins.rm, Rm::Mem { .. }),
+            0x12b | 0x1e7 | 0x113 | 0x117 => matches!(ins.rm, Rm::Mem { .. }),
+            // The roundings (R272): those that say nothing of a number that was
+            // not whole (bit 3), by the byte's rounding or MXCSR's; and with it
+            // said, MXCSR's rounding (bit 2) or to the nearest, which is the
+            // host's own in a block. Down, up and cut off with it said are the
+            // interpreter's.
+            0x308..=0x30b => (0..16).contains(&ins.imm) && (ins.imm & 0xc != 0 || ins.imm & 3 == 0),
             0x1d7 | 0x150 => matches!(ins.rm, Rm::Reg(_)),
             // STMXCSR is field 3 of its group, to memory (R249).
             0x1ae => matches!(ins.rm, Rm::Mem { .. }) && ins.reg & 7 == 3,
@@ -1029,6 +1056,12 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
                 // The packed square root has one source; the scalar one keeps the
                 // rest of another.
                 0x151 => pre >= 2,
+                // (R272.) So the conversions between singles and doubles; the
+                // moves that double elements have one source and the loads of
+                // a half two; a half to memory has one; the packed roundings
+                // one and the scalar two.
+                0x15a | 0x112 | 0x116 => if op == 0x15a { pre >= 2 } else { pre < 2 },
+                0x113 | 0x117 | 0x308 | 0x309 => false,
                 _ => true,
             };
             let pre_ok = if op >= 0x200 { pre == 1 } else { sse_with(op, pre) };
@@ -1041,7 +1074,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
         }
         // Those behind 0F 38h and 0F 3Ah are of XMM registers with 66h.
         if op >= 0x200 {
-            return (pre == 1).then_some(ins);
+            return (pre == 1 && shift_ok).then_some(ins);
         }
         return (sse_with(op, pre) && shift_ok).then_some(ins);
     }
@@ -3273,6 +3306,25 @@ impl Emit<'_> {
                 self.at_a_multiple(a);
                 self.fmem(FpSize::Q, false, reg, a);
             }
+            // MOVSHDUP (R272): the odd singles of the operand, each twice.
+            0x116 if pre == 2 => {
+                let b = self.fsrc(ins.rm, FpSize::Q);
+                self.put(a64::vec3(V3::Trn2, Lane::S, reg, b, b));
+            }
+            // MOVLPS and MOVLPD, MOVHPS and MOVHPD to memory (R272): the lower
+            // half, and the upper.
+            0x113 | 0x117 => {
+                let Rm::Mem { base, index, disp } = ins.rm else { unreachable!("a half to a register was read") };
+                written = None;
+                let a = self.fplace(base, index, disp, FpSize::D);
+                let from = if ins.op == 0x113 {
+                    reg
+                } else {
+                    self.put(a64::ext(V0, reg, reg, 8));
+                    V0
+                };
+                self.fmem_at(FpSize::D, false, from, a);
+            }
             // Into the upper half, the lower kept: from memory, or another's lower.
             // (Behind VEX the lower is the first source's: R129.)
             0x116 => {
@@ -3549,6 +3601,90 @@ impl Emit<'_> {
                 self.bail_if_unordered(at, n);
                 self.put(a64::mov(false, reg, T0));
             }
+            // CVTPS2PD and CVTPD2PS (R272): the two singles of the lower half
+            // as doubles; the two doubles as singles in the lower half, the
+            // upper zero. Tested as the packed arithmetic is.
+            0x15a if pre < 2 => {
+                let to_double = pre == 0;
+                let b = self.fsrc(ins.rm, if to_double { FpSize::D } else { FpSize::Q });
+                self.put(a64::vfcvt(to_double, V0, b));
+                self.put(a64::fmax_across(to_double, V2, V0));
+                self.put(a64::fcmp(to_double, V2, V2));
+                self.bail_if_unordered(at, n);
+                self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+            }
+            // The roundings (R272): the host's, by the way the byte names (the
+            // decoder let through those the host has), where what is made is a
+            // number. Of every element; and of the low one, the rest the first
+            // source's.
+            0x308..=0x30b => {
+                let by = ins.imm as u8;
+                let kind = match by {
+                    _ if by & 8 == 0 => Whole::Said,
+                    _ if by & 4 != 0 => Whole::Nearest,
+                    _ => [Whole::Nearest, Whole::Down, Whole::Up, Whole::Cut][(by & 3) as usize],
+                };
+                let double = ins.op & 1 != 0;
+                if ins.op < 0x30a {
+                    let b = self.fsrc(ins.rm, FpSize::Q);
+                    self.put(a64::vfrint(kind, double, V0, b));
+                    self.put(a64::fmax_across(double, V2, V0));
+                    self.put(a64::fcmp(double, V2, V2));
+                    self.bail_if_unordered(at, n);
+                    self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+                } else {
+                    let b = self.fsrc(ins.rm, if double { FpSize::D } else { FpSize::S });
+                    self.put(a64::frint(kind, double, V0, b));
+                    self.put(a64::fcmp(double, V0, V0));
+                    self.bail_if_unordered(at, n);
+                    self.merge_low(double, reg, v, V0);
+                }
+            }
+            // ADDSUBPD and ADDSUBPS (R272): the even elements of the operand are
+            // taken off and the odd ones added. The sign of the even ones is
+            // turned and all are added: a difference is the sum with the other
+            // sign, and no element is computed that x86 does not compute. (What
+            // is not a number would come out with the wrong sign: it is the
+            // interpreter's, as in the arithmetic.)
+            0x1d0 => {
+                let double = pre == 1;
+                let b = self.fsrc(ins.rm, FpSize::Q);
+                if double {
+                    self.put(a64::movz(true, T0, 0x8000, 48));
+                    self.put(a64::fmov_to_fp(true, V2, T0));
+                } else {
+                    self.put(a64::movz(true, T0, 0x8000, 16));
+                    self.put(a64::dup_from(Lane::D, V2, T0));
+                }
+                self.put(a64::vlogic(VLogic::Eor, V2, V2, b));
+                self.put(a64::vfp(double, Fp::Add, V0, v, V2));
+                self.put(a64::fmax_across(double, V2, V0));
+                self.put(a64::fcmp(double, V2, V2));
+                self.bail_if_unordered(at, n);
+                self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+            }
+            // HADDPD and HADDPS (R272): the sums of neighbours, the first
+            // source's and then the operand's.
+            0x17c => {
+                let double = pre == 1;
+                let b = self.fsrc(ins.rm, FpSize::Q);
+                self.put(a64::vfaddp(double, V0, v, b));
+                self.put(a64::fmax_across(double, V2, V0));
+                self.put(a64::fcmp(double, V2, V2));
+                self.bail_if_unordered(at, n);
+                self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+            }
+            // PACKSSWB, PACKSSDW, PACKUSWB, PACKUSDW (R272): each element of
+            // the first source and then of the operand as one of half the
+            // width, what does not fit the nearest that does.
+            0x163 | 0x167 | 0x16b | 0x22b => {
+                let b = self.fsrc(ins.rm, FpSize::Q);
+                let unsigned = matches!(ins.op, 0x167 | 0x22b);
+                let lane = if matches!(ins.op, 0x163 | 0x167) { Lane::B } else { Lane::H };
+                self.put(a64::narrow(unsigned, false, lane, V0, v));
+                self.put(a64::narrow(unsigned, true, lane, V0, b));
+                self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+            }
             // A single to a double (F3h) and a double to a single: the same test as
             // the arithmetic's, since x86 makes what is not a number quiet its own way.
             0x15a => {
@@ -3570,6 +3706,16 @@ impl Emit<'_> {
                 written = None;
                 let Rm::Reg(s) = ins.rm else { unreachable!() };
                 self.mask(reg, s);
+            }
+            // MOVDDUP (R272): the operand's low double, twice (from memory 64
+            // bits are read). MOVSLDUP: its even singles, each twice.
+            0x112 if pre == 3 => {
+                let b = self.fsrc(ins.rm, FpSize::D);
+                self.put(a64::dup_low(Lane::D, reg, b));
+            }
+            0x112 if pre == 2 => {
+                let b = self.fsrc(ins.rm, FpSize::Q);
+                self.put(a64::vec3(V3::Trn1, Lane::S, reg, b, b));
             }
             // MOVLPS and MOVLPD from memory: the lower half, the upper kept.
             0x112 => match ins.rm {

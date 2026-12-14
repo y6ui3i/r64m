@@ -4089,6 +4089,358 @@ mod tests {
     }
 
     #[test]
+    fn conversions_roundings_sums_of_neighbours_packs_and_halves() {
+        // R272. CVTPS2PD and CVTPD2PS; the roundings in every way the host has;
+        // ADDSUB and HADD of doubles and singles; the four packs; MOVDDUP,
+        // MOVSLDUP, MOVSHDUP; a half to memory. Legacy and behind VEX, of
+        // registers (the same one too) and of memory, on numbers, halves, zeros
+        // of both signs, infinities, denormals, what is too large for a single,
+        // and what is not a number, quiet and not. Held to the interpreter.
+        use crate::jit::translate::translate;
+        let loud = f64::from_bits(0x7ff4_0000_0000_0001);
+        let doubles = [1.0f64, -1.5, f64::NAN, 2.5, 0.0, -0.0, f64::INFINITY, 0.5, -f64::NAN, 1e300, f64::NEG_INFINITY, -2.5, 1e-320, 1e-40, loud, -0.5, 4503599627370497.0, 1.0 / 3.0, -1e300];
+        let loud = f32::from_bits(0x7fa0_0001);
+        let singles = [1.0f32, f32::NAN, -0.0, 0.0, 3.5, 1.5, f32::INFINITY, -f32::NAN, -2.5, 0.5, 1e-40, loud, f32::NEG_INFINITY, 8388609.0, -0.5, 1.0 / 3.0, 3e38, -3e38, 2.5];
+        let mut data = Vec::new();
+        for i in 0..8 {
+            data.extend(doubles[(i * 5 + 3) % 19].to_le_bytes());
+        }
+        for i in 0..16 {
+            data.extend(singles[(i * 5 + 1) % 19].to_le_bytes());
+        }
+        data.extend([0x5a; 32]);
+        let with = |mut code: Vec<u8>, byte: u8| {
+            code.push(byte);
+            code
+        };
+        // The ways of rounding that are translated, and those that are not.
+        let ways = [0u8, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        for haswell in [false, true] {
+            crate::cpu::HASWELL_HERE.with(|h| h.set(haswell));
+            let mut code = Vec::new();
+            let mut programs = Vec::new();
+            let mut add = |code: &mut Vec<u8>, kind: u8, one: Vec<u8>| {
+                programs.push((CODE + code.len() as u64, kind));
+                code.extend(one);
+                code.extend([0x0f, 0x05]);
+            };
+            // cvtps2pd xmm1, xmm2; xmm1, xmm1; xmm9, xmm10; xmm1, [rsi + 0x44].
+            // cvtpd2ps xmm1, xmm2; xmm1, xmm1; xmm1, [rsi + 0x10].
+            for one in [&[0x0f, 0x5a, 0xca][..], &[0x0f, 0x5a, 0xc9], &[0x45, 0x0f, 0x5a, 0xca], &[0x0f, 0x5a, 0x4e, 0x44]] {
+                add(&mut code, 1, one.to_vec());
+            }
+            for one in [&[0x66, 0x0f, 0x5a, 0xca][..], &[0x66, 0x0f, 0x5a, 0xc9], &[0x66, 0x0f, 0x5a, 0x4e, 0x10]] {
+                add(&mut code, 0, one.to_vec());
+            }
+            for (reg, rm) in [(1, Ok(2)), (1, Ok(1)), (9, Ok(11)), (1, Err(0x44))] {
+                add(&mut code, 1, vex3(1, 0, false, 0x5a, reg, 0, rm));
+            }
+            for (reg, rm) in [(1, Ok(2)), (1, Ok(1)), (9, Ok(11)), (1, Err(0x13))] {
+                add(&mut code, 0, vex3(1, 1, false, 0x5a, reg, 0, rm));
+            }
+            // roundps, roundpd, roundss, roundsd: xmm1, xmm2; xmm1, xmm1; from
+            // memory (the packed at a multiple of 16).
+            for &way in &ways {
+                for (op, kind, at) in [(0x08, 1, 0x50), (0x09, 0, 0x10), (0x0a, 1, 0x44), (0x0b, 0, 0x18)] {
+                    add(&mut code, kind, vec![0x66, 0x0f, 0x3a, op, 0xca, way]);
+                    add(&mut code, kind, vec![0x66, 0x0f, 0x3a, op, 0xc9, way]);
+                    add(&mut code, kind, vec![0x66, 0x0f, 0x3a, op, 0x4e, at, way]);
+                    let named: &[(u8, u8, Result<u8, u8>)] = if op < 0x0a {
+                        &[(1, 0, Ok(2)), (1, 0, Ok(1)), (9, 0, Ok(11)), (1, 0, Err(at + 4))]
+                    } else {
+                        &[(1, 2, Ok(3)), (1, 1, Ok(3)), (1, 2, Ok(1)), (1, 2, Ok(2)), (9, 10, Ok(11)), (1, 2, Err(at + 4)), (1, 1, Err(at))]
+                    };
+                    for &(reg, v, rm) in named {
+                        add(&mut code, kind, with(vex3(3, 1, false, op, reg, v, rm), way));
+                    }
+                }
+            }
+            // addsubpd, addsubps, haddpd, haddps: xmm1, xmm2; xmm1, xmm1; xmm1,
+            // [rsi + 0x10] and [rsi + 0x40]; and behind VEX.
+            for (pre, pp, op, kind, at) in [(0x66, 1, 0xd0, 0, 0x10), (0xf2, 3, 0xd0, 1, 0x40), (0x66, 1, 0x7c, 0, 0x20), (0xf2, 3, 0x7c, 1, 0x60)] {
+                add(&mut code, kind, vec![pre, 0x0f, op, 0xca]);
+                add(&mut code, kind, vec![pre, 0x0f, op, 0xc9]);
+                add(&mut code, kind, vec![pre, 0x45, 0x0f, op, 0xca]);
+                add(&mut code, kind, vec![pre, 0x0f, op, 0x4e, at]);
+                for (reg, v, rm) in [(1, 2, Ok(3)), (1, 1, Ok(3)), (1, 2, Ok(1)), (1, 2, Ok(2)), (1, 1, Ok(1)), (9, 10, Ok(11)), (1, 2, Err(at + 4)), (1, 1, Err(at))] {
+                    add(&mut code, kind, vex3(1, pp, false, op, reg, v, rm));
+                }
+            }
+            // packsswb, packuswb, packssdw, packusdw.
+            for (map, op) in [(1, 0x63), (1, 0x67), (1, 0x6b), (2, 0x2b)] {
+                let legacy = |rest: &[u8], rex: bool| {
+                    let mut one = vec![0x66];
+                    if rex {
+                        one.push(0x45);
+                    }
+                    one.push(0x0f);
+                    if map == 2 {
+                        one.push(0x38);
+                    }
+                    one.push(op);
+                    one.extend(rest);
+                    one
+                };
+                add(&mut code, 3, legacy(&[0xca], false));
+                add(&mut code, 3, legacy(&[0xc9], false));
+                add(&mut code, 3, legacy(&[0xca], true));
+                add(&mut code, 3, legacy(&[0x4e, 0x30], false));
+                for (reg, v, rm) in [(1, 2, Ok(3)), (1, 1, Ok(3)), (1, 2, Ok(1)), (1, 2, Ok(2)), (1, 1, Ok(1)), (9, 10, Ok(11)), (1, 2, Err(0x33)), (1, 1, Err(0x30))] {
+                    add(&mut code, 3, vex3(map, 1, false, op, reg, v, rm));
+                }
+            }
+            // movddup xmm1, xmm2; xmm1, xmm1; xmm1, [rsi + 0x1c]. movsldup and
+            // movshdup likewise (from memory at a multiple of 16).
+            for (pre, pp, op, at) in [(0xf2, 3, 0x12, 0x1c), (0xf3, 2, 0x12, 0x40), (0xf3, 2, 0x16, 0x50)] {
+                add(&mut code, 2, vec![pre, 0x0f, op, 0xca]);
+                add(&mut code, 2, vec![pre, 0x0f, op, 0xc9]);
+                add(&mut code, 2, vec![pre, 0x45, 0x0f, op, 0xca]);
+                add(&mut code, 2, vec![pre, 0x0f, op, 0x4e, at]);
+                for (reg, rm) in [(1, Ok(2)), (1, Ok(1)), (9, Ok(11)), (1, Err(at + 3))] {
+                    add(&mut code, 2, vex3(1, pp, false, op, reg, 0, rm));
+                }
+            }
+            // movlps, movlpd, movhps, movhpd [rsi + 0x73], xmm1 and xmm9; and
+            // behind VEX. Then what is there is read: movups xmm5, [rsi + 0x70].
+            for op in [0x13, 0x17] {
+                for pre in [None, Some(0x66)] {
+                    for rex in [false, true] {
+                        let mut one: Vec<u8> = pre.into_iter().collect();
+                        if rex {
+                            one.push(0x44);
+                        }
+                        one.extend([0x0f, op, 0x4e, 0x73, 0x0f, 0x10, 0x6e, 0x70]);
+                        add(&mut code, 2, one);
+                        let mut one = vex3(1, pre.is_some() as u8, false, op, if rex { 9 } else { 1 }, 0, Err(0x73));
+                        one.extend([0x0f, 0x10, 0x6e, 0x70]);
+                        add(&mut code, 2, one);
+                    }
+                }
+            }
+            // Flags made before one of those that test what they made are read
+            // after it: cmp eax, ecx; the instruction; sete dl; setb bl.
+            for (kind, one) in [
+                (1, vec![0x0f, 0x5a, 0xca]),
+                (0, vec![0x66, 0x0f, 0x5a, 0xca]),
+                (0, vec![0x66, 0x0f, 0x3a, 0x09, 0xca, 9]),
+                (1, vec![0x66, 0x0f, 0x3a, 0x08, 0xca, 4]),
+                (0, vec![0x66, 0x0f, 0x3a, 0x0b, 0xca, 10]),
+                (1, vec![0x66, 0x0f, 0x3a, 0x0a, 0xca, 0]),
+                (0, vec![0x66, 0x0f, 0xd0, 0xca]),
+                (1, vec![0xf2, 0x0f, 0xd0, 0xca]),
+                (0, vec![0x66, 0x0f, 0x7c, 0xca]),
+                (1, vec![0xf2, 0x0f, 0x7c, 0xca]),
+            ] {
+                let mut all = vec![0x39, 0xc8];
+                all.extend(one);
+                all.extend([0x0f, 0x94, 0xc2, 0x0f, 0x92, 0xc3]);
+                add(&mut code, kind, all);
+            }
+            for check in [true, false] {
+                let mut m = guest(&code, &data);
+                let mut jit = Jit::new(check, 1).unwrap();
+                for seed in [1u64, 40, 77, 103, 2026] {
+                    for &(rip, kind) in &programs {
+                        assert!(translate(&m, rip, false).is_some(), "at {:#x}", rip - CODE);
+                        both(&mut jit, &mut m, rip, &|c| {
+                            c.reg[RSI] = DATA;
+                            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+                            let mut next = || {
+                                x ^= x << 13;
+                                x ^= x >> 7;
+                                x ^= x << 17;
+                                x
+                            };
+                            (c.reg[RAX], c.reg[crate::cpu::RCX]) = [(1, 1), (1, 2), (2, 1), (0, u64::MAX), (7, 7)][(seed % 5) as usize];
+                            for i in 0..32 {
+                                for (half, to) in [&mut c.xmm[i], &mut c.ymm[i]].into_iter().enumerate() {
+                                    let n = next() as usize;
+                                    let at = |j: usize| (i * 3 + half * 5 + j * 7 + seed as usize + n % 4) % 19;
+                                    *to = match kind {
+                                        0 => doubles[at(0)].to_bits(),
+                                        1 => singles[at(0)].to_bits() as u64 | (singles[at(1)].to_bits() as u64) << 32,
+                                        3 => telling(n as u64),
+                                        _ => n as u64,
+                                    };
+                                }
+                            }
+                        });
+                    }
+                }
+                assert!(jit.stats.entered as usize >= programs.len());
+            }
+            // Not translated: the roundings down, up and cut off that say when a
+            // number was not whole, and a byte with more than its four bits.
+            let mut code = Vec::new();
+            let mut starts = Vec::new();
+            for way in [1u8, 2, 3, 0x10, 0x88] {
+                for op in 0x08..=0x0b {
+                    starts.push(CODE + code.len() as u64);
+                    code.extend([0x66, 0x0f, 0x3a, op, 0xca, way, 0x0f, 0x05]);
+                    starts.push(CODE + code.len() as u64);
+                    code.extend(with(vex3(3, 1, false, op, 1, if op < 0x0a { 0 } else { 2 }, Ok(3)), way));
+                    code.extend([0x0f, 0x05]);
+                }
+            }
+            // And behind VEX a first source named where there is none.
+            for one in [vex3(1, 0, false, 0x5a, 1, 2, Ok(3)), vex3(1, 3, false, 0x12, 1, 2, Ok(3)), vex3(1, 0, false, 0x13, 1, 2, Err(0x70)), with(vex3(3, 1, false, 0x09, 1, 2, Ok(3)), 8)] {
+                starts.push(CODE + code.len() as u64);
+                code.extend(one);
+                code.extend([0x0f, 0x05]);
+            }
+            // movlps and movhps of two registers are other instructions; movlpd
+            // and movhpd of two are none. And hadd and addsub without a prefix,
+            // or with F3h, are none.
+            for one in [&[0x66, 0x0f, 0x13, 0xca][..], &[0x66, 0x0f, 0x17, 0xca], &[0x0f, 0x13, 0xca], &[0x0f, 0x17, 0xca], &[0x0f, 0x7c, 0xca], &[0x0f, 0xd0, 0xca], &[0xf3, 0x0f, 0x7c, 0xca], &[0xf3, 0x0f, 0xd0, 0xca]] {
+                starts.push(CODE + code.len() as u64);
+                code.extend(one);
+                code.extend([0x0f, 0x05]);
+            }
+            let m = guest(&code, &data);
+            for rip in starts {
+                assert!(translate(&m, rip, false).is_none(), "at {:#x}", rip - CODE);
+            }
+        }
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+        // Said outright. cvtps2pd xmm1, xmm2 of 1.5 and -2.5 (and two more that
+        // are not read).
+        let (c, _) = checked(&[0x0f, 0x5a, 0xca, 0x0f, 0x05], &[], &|c| {
+            (c.xmm[4], c.xmm[5]) = (1.5f32.to_bits() as u64 | ((-2.5f32).to_bits() as u64) << 32, u64::MAX);
+        });
+        assert_eq!([c.xmm[2], c.xmm[3]], [1.5f64.to_bits(), (-2.5f64).to_bits()]);
+        // cvtpd2ps xmm1, xmm2 of 1.5 and -2.5: two singles, and the upper half zero.
+        let (c, _) = checked(&[0x66, 0x0f, 0x5a, 0xca, 0x0f, 0x05], &[], &|c| {
+            (c.xmm[2], c.xmm[3], c.xmm[4], c.xmm[5]) = (7, 7, 1.5f64.to_bits(), (-2.5f64).to_bits());
+        });
+        assert_eq!([c.xmm[2], c.xmm[3]], [1.5f32.to_bits() as u64 | ((-2.5f32).to_bits() as u64) << 32, 0]);
+        // roundsd xmm1, xmm2 of 2.5: to the nearest even 2, down 2, up 3, cut off
+        // 2; of -2.5: -2, -3, -2, -2. The upper half is kept. And by way 4 (as
+        // MXCSR says, saying when not whole) the flag of what is not exact.
+        for (way, of, to) in [(8, 2.5, 2.0), (9, 2.5, 2.0), (10, 2.5, 3.0), (11, 2.5, 2.0), (12, 2.5, 2.0), (8, -2.5, -2.0), (9, -2.5, -3.0), (10, -2.5, -2.0), (11, -2.5, -2.0), (8, 3.5, 4.0), (4, 3.5, 4.0), (4, 7.0, 7.0)] {
+            let (c, _) = checked(&[0x66, 0x0f, 0x3a, 0x0b, 0xca, way, 0x0f, 0x05], &[], &|c| {
+                (c.xmm[2], c.xmm[3], c.xmm[4], c.xmm[5]) = (7, 9, f64::to_bits(of), 11);
+            });
+            assert_eq!([c.xmm[2], c.xmm[3]], [f64::to_bits(to), 9], "way {way} of {of}");
+            assert_eq!(c.mxcsr & 0x3f, if way == 4 && of != to { 0x20 } else { 0 }, "way {way} of {of}");
+        }
+        // addsubpd xmm1, xmm2 of (5, 7) and (1, 2): 4 and 9. haddpd: 12 and 3.
+        let set = |c: &mut Cpu| (c.xmm[2], c.xmm[3], c.xmm[4], c.xmm[5]) = (5f64.to_bits(), 7f64.to_bits(), 1f64.to_bits(), 2f64.to_bits());
+        let (c, _) = checked(&[0x66, 0x0f, 0xd0, 0xca, 0x0f, 0x05], &[], &set);
+        assert_eq!([c.xmm[2], c.xmm[3]], [4f64.to_bits(), 9f64.to_bits()]);
+        let (c, _) = checked(&[0x66, 0x0f, 0x7c, 0xca, 0x0f, 0x05], &[], &set);
+        assert_eq!([c.xmm[2], c.xmm[3]], [12f64.to_bits(), 3f64.to_bits()]);
+        // packssdw xmm1, xmm2 of (1, -1, 0x12345, -0x12345) and (7, 0x8000,
+        // -0x8001, 0): what does not fit is the largest and the smallest.
+        let set = |c: &mut Cpu| (c.xmm[2], c.xmm[3], c.xmm[4], c.xmm[5]) = (0xffff_ffff_0000_0001, 0xfffe_dcbb_0001_2345, 0x0000_8000_0000_0007, 0x0000_0000_ffff_7fff);
+        let (c, _) = checked(&[0x66, 0x0f, 0x6b, 0xca, 0x0f, 0x05], &[], &set);
+        assert_eq!([c.xmm[2], c.xmm[3]], [0x8000_7fff_ffff_0001, 0x0000_8000_7fff_0007]);
+        // packusdw: below nothing is nothing, above the largest the largest.
+        let (c, _) = checked(&[0x66, 0x0f, 0x38, 0x2b, 0xca, 0x0f, 0x05], &[], &set);
+        assert_eq!([c.xmm[2], c.xmm[3]], [0x0000_ffff_0000_0001, 0x0000_0000_8000_0007]);
+        // movddup xmm1, xmm2; movsldup; movshdup.
+        let set = |c: &mut Cpu| (c.xmm[2], c.xmm[3], c.xmm[4], c.xmm[5]) = (1, 2, 0x2222_2222_1111_1111, 0x4444_4444_3333_3333);
+        let (c, _) = checked(&[0xf2, 0x0f, 0x12, 0xca, 0x0f, 0x05], &[], &set);
+        assert_eq!([c.xmm[2], c.xmm[3]], [0x2222_2222_1111_1111; 2]);
+        let (c, _) = checked(&[0xf3, 0x0f, 0x12, 0xca, 0x0f, 0x05], &[], &set);
+        assert_eq!([c.xmm[2], c.xmm[3]], [0x1111_1111_1111_1111, 0x3333_3333_3333_3333]);
+        let (c, _) = checked(&[0xf3, 0x0f, 0x16, 0xca, 0x0f, 0x05], &[], &set);
+        assert_eq!([c.xmm[2], c.xmm[3]], [0x2222_2222_2222_2222, 0x4444_4444_4444_4444]);
+        // movhps [rsi + 8], xmm1: the upper half, and nothing beside it.
+        let (_, m) = checked(&[0x0f, 0x17, 0x4e, 0x08, 0x0f, 0x05], &[0xee; 24], &|c| (c.reg[RSI], c.xmm[2], c.xmm[3]) = (DATA, 5, 0x0807_0605_0403_0201));
+        let mut got = [0; 24];
+        m.read_bytes(DATA, &mut got).unwrap();
+        assert_eq!(got[..8], [0xee; 8]);
+        assert_eq!(got[8..16], [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(got[16..], [0xee; 8]);
+        // Each that reads or writes memory, at memory neither the guest nor the
+        // host has: the fault is the guest's at the instruction, the registers
+        // as they were. cvtps2pd, cvtpd2ps, roundpd, roundsd, addsubpd, haddps,
+        // packssdw, packusdw, movddup, movsldup, movshdup xmm1, [rsi]; movlps,
+        // movhps, movhpd [rsi], xmm1; vroundss, vaddsubps, vpackuswb.
+        let at = DATA + 16384;
+        let cases: [(&[u8], Access); 17] = [
+            (&[0x0f, 0x5a, 0x0e], Access::Read),
+            (&[0x66, 0x0f, 0x5a, 0x0e], Access::Read),
+            (&[0x66, 0x0f, 0x3a, 0x09, 0x0e, 9], Access::Read),
+            (&[0x66, 0x0f, 0x3a, 0x0b, 0x0e, 4], Access::Read),
+            (&[0x66, 0x0f, 0xd0, 0x0e], Access::Read),
+            (&[0xf2, 0x0f, 0x7c, 0x0e], Access::Read),
+            (&[0x66, 0x0f, 0x6b, 0x0e], Access::Read),
+            (&[0x66, 0x0f, 0x38, 0x2b, 0x0e], Access::Read),
+            (&[0xf2, 0x0f, 0x12, 0x0e], Access::Read),
+            (&[0xf3, 0x0f, 0x12, 0x0e], Access::Read),
+            (&[0xf3, 0x0f, 0x16, 0x0e], Access::Read),
+            (&[0x0f, 0x13, 0x0e], Access::Write),
+            (&[0x0f, 0x17, 0x0e], Access::Write),
+            (&[0x66, 0x0f, 0x17, 0x0e], Access::Write),
+            (&[0xc4, 0xe3, 0x69, 0x0a, 0x0e, 8], Access::Read),
+            (&[0xc5, 0xeb, 0xd0, 0x0e], Access::Read),
+            (&[0xc5, 0xe9, 0x67, 0x0e], Access::Read),
+        ];
+        for (one, access) in cases {
+            let mut code = one.to_vec();
+            code.extend([0x0f, 0x05]);
+            for exact in [true, false] {
+                let mut m = guest(&code, &[0xaa; 4096]);
+                let mut jit = Jit::new(exact, 1).unwrap();
+                let mut c = Cpu::new(CODE, DATA + 4096);
+                c.reg[RSI] = at;
+                (c.xmm[2], c.xmm[3], c.xmm[4], c.ymm[2]) = (1, 2, 3, 4);
+                let Event::Stop(stop) = jit.run(&mut c, &mut m) else { panic!("it went on") };
+                assert_eq!(stop, Stop::Fault(crate::mem::Fault::at(at, access)), "{one:02x?}");
+                assert_eq!((c.rip, c.xmm[2], c.xmm[3], c.xmm[4], c.ymm[2]), (CODE, 1, 2, 3, 4), "{one:02x?}");
+                assert_eq!(jit.stats.faults, 1, "{one:02x?}: the block ran into it");
+            }
+        }
+        // No more of memory is read or written than the instruction's: at the
+        // last bytes that are there. cvtps2pd, movddup, roundsd xmm1, [rsi];
+        // roundss xmm1, [rsi + 4]; movlps, movhpd [rsi], xmm1; vcvtps2pd,
+        // vmovddup, vroundsd, vroundss.
+        for code in [
+            &[0x0f, 0x5a, 0x0e, 0x0f, 0x05][..],
+            &[0xf2, 0x0f, 0x12, 0x0e, 0x0f, 0x05],
+            &[0x66, 0x0f, 0x3a, 0x0b, 0x0e, 9, 0x0f, 0x05],
+            &[0x66, 0x0f, 0x3a, 0x0a, 0x4e, 0x04, 9, 0x0f, 0x05],
+            &[0x0f, 0x13, 0x0e, 0x0f, 0x05],
+            &[0x66, 0x0f, 0x17, 0x0e, 0x0f, 0x05],
+            &[0xc5, 0xf8, 0x5a, 0x0e, 0x0f, 0x05],
+            &[0xc5, 0xfb, 0x12, 0x0e, 0x0f, 0x05],
+            &[0xc4, 0xe3, 0x69, 0x0b, 0x0e, 9, 0x0f, 0x05],
+            &[0xc4, 0xe3, 0x69, 0x0a, 0x4e, 0x04, 9, 0x0f, 0x05],
+        ] {
+            // (To the end of a page of the host's, which may be of 16384 bytes:
+            // what is past it is neither the guest's nor the host's.)
+            let mut m = guest(code, &[0; 4096]);
+            m.map(DATA + 4096, 12288, R | W).unwrap();
+            m.write_bytes(DATA + 16368, &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0, 0, 0xc0, 0x3f, 0, 0, 0x20, 0x40]).unwrap();
+            let mut jit = Jit::new(false, 1).unwrap();
+            let c = both(&mut jit, &mut m, CODE, &|c| (c.reg[RSI], c.xmm[2], c.xmm[3]) = (DATA + 16376, 3, 4));
+            assert_eq!(c.rip, CODE + code.len() as u64, "{code:02x?}");
+            assert_eq!(jit.stats.faults, 0, "{code:02x?}");
+            assert!(jit.stats.entered >= 1, "{code:02x?}");
+        }
+        // roundpd xmm1, [rsi + 8], 9 and packssdw xmm1, [rsi + 8]: not at a
+        // multiple of 16, the interpreter's general protection fault; behind VEX
+        // no fault. movddup xmm1, [rsi + 4] reads 8 bytes from anywhere.
+        for (code, faults) in [
+            (&[0x66, 0x0f, 0x3a, 0x09, 0x4e, 0x08, 9, 0x0f, 0x05][..], true),
+            (&[0x66, 0x0f, 0x6b, 0x4e, 0x08, 0x0f, 0x05][..], true),
+            (&[0xf3, 0x0f, 0x12, 0x4e, 0x08, 0x0f, 0x05][..], true),
+            (&[0xc4, 0xe3, 0x79, 0x09, 0x4e, 0x08, 9, 0x0f, 0x05][..], false),
+            (&[0xc5, 0xf1, 0x6b, 0x4e, 0x08, 0x0f, 0x05][..], false),
+            (&[0xf2, 0x0f, 0x12, 0x4e, 0x04, 0x0f, 0x05][..], false),
+        ] {
+            let mut m = guest(code, &[0; 64]);
+            let mut jit = Jit::new(false, 1).unwrap();
+            let mut c = Cpu::new(CODE, DATA + 4096);
+            c.reg[RSI] = DATA;
+            let event = jit.run(&mut c, &mut m);
+            assert_eq!(matches!(event, Event::Syscall), !faults, "{code:02x?}");
+            assert_eq!(c.rip == CODE, faults, "{code:02x?}");
+        }
+    }
+
+    #[test]
     fn the_sorts_compares_masks_counts_and_blends() {
         // R269. POPCNT; MOVMSKPS and MOVMSKPD of 128 bits and of 256; the compares
         // of floats behind VEX in all 32 kinds, packed of 128 and 256 bits and of
@@ -4796,7 +5148,8 @@ mod tests {
         let not: [&[u8]; 4] = [
             &[0xc5, 0xef, 0x58, 0xcb],
             &[0xc5, 0xe9, 0x51, 0xca],
-            &[0x0f, 0x5a, 0xca],
+            // (CVTPS2PD is translated since R272; CVTDQ2PS is not.)
+            &[0x0f, 0x5b, 0xca],
             &[0x66, 0x0f, 0x5b, 0xca],
         ];
         for code in not {
