@@ -3725,6 +3725,213 @@ mod tests {
     }
 
     #[test]
+    fn integers_and_singles_and_shuffles_of_floats_of_256_bits() {
+        // R282.
+        const SHUT: u64 = DATA + 0x10_0000;
+        let loud = f32::from_bits(0x7fa0_0001);
+        let singles = [
+            1.0f32, -1.0, 0.5, -0.5, 1.5, 2.5, -2.5, 3.5, 0.49999997, 0.0, -0.0, 1e-40, -1e-40, 8388609.0, 16777216.0, 2147483520.0, 2147483648.0, -2147483648.0, -2147483904.0, 4294967296.0, 3e38,
+            -3e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -f32::NAN, loud, 1.0 / 3.0, -7.9, 123456.7, -0.99999994, 2147483392.0,
+        ];
+        let ints = [0i32, 1, -1, 2, 16777216, 16777217, -16777217, 33554435, i32::MAX, i32::MIN, i32::MAX - 64, 0x7fff_ff40, 123456789, -123456789, 0x4000_0001, -0x4000_0001];
+        let fill = |c: &mut Cpu, seed: usize, whole: bool| {
+            c.reg[RSI] = DATA;
+            let one = |k: usize| if whole { ints[k % ints.len()] as u32 as u64 } else { singles[k % singles.len()].to_bits() as u64 };
+            for i in 0..32 {
+                c.xmm[i] = one(i * 5 + seed) | one(i * 11 + seed * 3 + 1) << 32;
+                c.ymm[i] = one(i * 7 + seed * 5 + 2) | one(i * 13 + seed * 7 + 3) << 32;
+            }
+        };
+        let bytes = |seed: usize, whole: bool| -> Vec<u8> {
+            (0..16).flat_map(|k| if whole { ints[(k * 3 + seed) % ints.len()].to_le_bytes() } else { singles[(k * 3 + seed) % singles.len()].to_le_bytes() }).collect()
+        };
+        let gather = |forms: Vec<Vec<u8>>| {
+            let (mut code, mut programs) = (Vec::new(), Vec::new());
+            for form in forms {
+                programs.push(CODE + code.len() as u64);
+                code.extend(form);
+                code.extend([0x0f, 0x05]);
+            }
+            (code, programs)
+        };
+        let run = |code: &[u8], programs: &[u64], data: &[u8], set: &dyn Fn(&mut Cpu)| {
+            for check in [true, false] {
+                let mut m = guest(code, data);
+                let mut jit = Jit::new(check, 1).unwrap();
+                for &rip in programs {
+                    assert_eq!(translate(&m, rip, false).map(|b| b.starts.len()), Some(1), "at {:#x}", rip - CODE);
+                    both(&mut jit, &mut m, rip, set);
+                }
+                assert_eq!(jit.stats.faults, 0);
+                assert!(jit.stats.entered as usize >= programs.len());
+            }
+        };
+        // CVTDQ2PS, CVTPS2DQ, CVTTPS2DQ: xmm1, xmm2; xmm1, xmm1; xmm9, xmm10;
+        // xmm1, [rsi + 0x10]; behind VEX of 128 bits and of 256, from memory at
+        // no multiple. The same to an Ivy Bridge and to a Haswell. Every element
+        // is each of the values in turn; held to the interpreter, MXCSR's flags
+        // with the rest.
+        for haswell in [false, true] {
+            crate::cpu::HASWELL_HERE.with(|h| h.set(haswell));
+            for (pre, pp) in [(None, 0u8), (Some(0x66u8), 1), (Some(0xf3), 2)] {
+                let mut forms = Vec::new();
+                for rest in [&[0x0f, 0x5b, 0xca][..], &[0x0f, 0x5b, 0xc9], &[0x45, 0x0f, 0x5b, 0xca], &[0x0f, 0x5b, 0x4e, 0x10]] {
+                    forms.push(pre.into_iter().chain(rest.iter().copied()).collect());
+                }
+                for long in [false, true] {
+                    for (reg, rm) in [(1, Ok(2)), (1, Ok(1)), (9, Ok(11)), (1, Err(5)), (2, Err(0x1c))] {
+                        forms.push(vex3(1, pp, long, 0x5b, reg, 0, rm));
+                    }
+                }
+                let (code, programs) = gather(forms);
+                for seed in 0..32 {
+                    run(&code, &programs, &bytes(seed, pp == 0), &|c| fill(c, seed, pp == 0));
+                }
+            }
+        }
+        // Said outright. MXCSR's flags: 1 invalid, 20h not exact.
+        let made = |code: &[u8], from: [f32; 4]| {
+            let (c, _) = checked(&[code, &[0x0f, 0x05]].concat(), &[], &|c| {
+                (c.xmm[4], c.xmm[5]) = (from[0].to_bits() as u64 | (from[1].to_bits() as u64) << 32, from[2].to_bits() as u64 | (from[3].to_bits() as u64) << 32);
+            });
+            ([c.xmm[2] as u32, (c.xmm[2] >> 32) as u32, c.xmm[3] as u32, (c.xmm[3] >> 32) as u32], c.mxcsr & 0x3f)
+        };
+        // cvttps2dq xmm1, xmm2: cut off; what does not fit and what is not a
+        // number are 8000_0000h and invalid.
+        assert_eq!(made(&[0xf3, 0x0f, 0x5b, 0xca], [1.9, -1.9, 3e9, f32::NAN]), ([1, -1i32 as u32, 0x8000_0000, 0x8000_0000], 0x21));
+        assert_eq!(made(&[0xf3, 0x0f, 0x5b, 0xca], [2147483520.0, -2147483648.0, -0.0, 7.0]), ([0x7fff_ff80, 0x8000_0000, 0, 7], 0));
+        assert_eq!(made(&[0xf3, 0x0f, 0x5b, 0xca], [2147483648.0, 1.0, 2.0, 3.0]), ([0x8000_0000, 1, 2, 3], 1));
+        assert_eq!(made(&[0xf3, 0x0f, 0x5b, 0xca], [0.5, 1.0, 2.0, 3.0]), ([0, 1, 2, 3], 0x20));
+        // cvtps2dq xmm1, xmm2: to the nearest, the even of two as near.
+        assert_eq!(made(&[0x66, 0x0f, 0x5b, 0xca], [2.5, 3.5, -2.5, -0.5]), ([2, 4, -2i32 as u32, 0], 0x20));
+        assert_eq!(made(&[0x66, 0x0f, 0x5b, 0xca], [4.0, -4.0, 2147483648.0, -f32::NAN]), ([4, -4i32 as u32, 0x8000_0000, 0x8000_0000], 1));
+        assert_eq!(made(&[0x66, 0x0f, 0x5b, 0xca], [4.0, -4.0, 0.0, -2147483648.0]), ([4, -4i32 as u32, 0, 0x8000_0000], 0));
+        // cvtdq2ps xmm1, xmm2: 16,777,217 is not a single.
+        let (c, _) = checked(&[0x0f, 0x5b, 0xca, 0x0f, 0x05], &[], &|c| (c.xmm[4], c.xmm[5]) = (16777217 | (-1i32 as u32 as u64) << 32, i32::MIN as u32 as u64));
+        assert_eq!((c.xmm[2], c.xmm[3], c.mxcsr & 0x3f), (16777216.0f32.to_bits() as u64 | ((-1.0f32).to_bits() as u64) << 32, (-2147483648.0f32).to_bits() as u64, 0x20));
+        // vcvttps2dq ymm1, ymm2: the upper half as the lower, and marked.
+        let (c, _) = checked(&[&vex3(1, 2, true, 0x5b, 1, 0, Ok(2))[..], &[0x0f, 0x05]].concat(), &[], &|c| {
+            let two = |a: f32, b: f32| a.to_bits() as u64 | (b.to_bits() as u64) << 32;
+            (c.xmm[4], c.xmm[5], c.ymm[4], c.ymm[5]) = (two(1.5, -1.5), two(100.0, 3e9), two(f32::NAN, 9.99), two(-3e9, -8.0));
+        });
+        assert_eq!((c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3]), (1 | 0xffff_ffff << 32, 100 | 0x8000_0000 << 32, 0x8000_0000 | 9 << 32, 0x8000_0000 | 0xffff_fff8 << 32));
+        assert_eq!((c.in_use, c.mxcsr & 0x3f), (6, 0x21));
+
+        // VSHUFPD of 256 bits by all sixteen of its byte's four bits (and the four
+        // above them, which it does not read) and VSHUFPS by bytes of every
+        // kind, in every overlap of registers and from memory. An Ivy Bridge's.
+        let mut forms = Vec::new();
+        let overlaps = [(1, 2, Ok(3)), (1, 1, Ok(3)), (1, 2, Ok(1)), (1, 2, Ok(2)), (1, 1, Ok(1)), (9, 10, Ok(11)), (1, 2, Err(5)), (1, 1, Err(8))];
+        for by in (0..16u8).chain([0xf0, 0xa5]) {
+            for (reg, v, rm) in overlaps {
+                forms.push([&vex3(1, 1, true, 0xc6, reg, v, rm)[..], &[by]].concat());
+            }
+        }
+        for by in [0x00u8, 0x1b, 0xe4, 0x4e, 0xdd, 0x88, 0xff, 0x93, 0x27, 0x72] {
+            for (reg, v, rm) in overlaps {
+                forms.push([&vex3(1, 0, true, 0xc6, reg, v, rm)[..], &[by]].concat());
+            }
+        }
+        let (code, programs) = gather(forms);
+        let data: Vec<u8> = (0..64u64).map(|i| (telling(i / 8 + 300) >> (8 * (i % 8))) as u8).collect();
+        for haswell in [false, true] {
+            crate::cpu::HASWELL_HERE.with(|h| h.set(haswell));
+            for seed in [1u64, 77] {
+                run(&code, &programs, &data, &|c| {
+                    c.reg[RSI] = DATA;
+                    for i in 0..32 {
+                        (c.xmm[i], c.ymm[i]) = (telling(i as u64 + seed), telling(i as u64 + seed + 100));
+                    }
+                });
+            }
+        }
+        // Said outright: vshufpd ymm1, ymm2, ymm3, 0101b has the first's low, the
+        // operand's low, the first's upper's high, the operand's upper's low;
+        // vshufps ymm1, ymm2, ymm3, 4Eh has in each half the first's upper two
+        // and the operand's lower two.
+        let regs = |c: &mut Cpu| {
+            (c.xmm[4], c.xmm[5], c.ymm[4], c.ymm[5]) = (0x11, 0x22, 0x33, 0x44);
+            (c.xmm[6], c.xmm[7], c.ymm[6], c.ymm[7]) = (0xaa, 0xbb, 0xcc, 0xdd);
+        };
+        let (c, _) = checked(&[&vex3(1, 1, true, 0xc6, 1, 2, Ok(3))[..], &[0b0101, 0x0f, 0x05]].concat(), &[], &regs);
+        assert_eq!((c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3], c.in_use), (0x22, 0xaa, 0x44, 0xcc, 6));
+        let regs = |c: &mut Cpu| {
+            (c.xmm[4], c.xmm[5], c.ymm[4], c.ymm[5]) = (0x2_0000_0001, 0x4_0000_0003, 0x6_0000_0005, 0x8_0000_0007);
+            (c.xmm[6], c.xmm[7], c.ymm[6], c.ymm[7]) = (0xb_0000_000a, 0xd_0000_000c, 0xf_0000_000e, 0x11_0000_0010);
+        };
+        let (c, _) = checked(&[&vex3(1, 0, true, 0xc6, 1, 2, Ok(3))[..], &[0x4e, 0x0f, 0x05]].concat(), &[], &regs);
+        assert_eq!((c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3], c.in_use), (0x4_0000_0003, 0xb_0000_000a, 0x8_0000_0007, 0xf_0000_000e, 6));
+
+        // The roundings that say (R282's): roundpd xmm1, xmm2 down, up and cut
+        // off, of a number that is whole and one that is not: not exact is said
+        // of the second alone; and roundss of what is not whole.
+        let rounded = |code: &[u8], from: [f64; 2]| {
+            let (c, _) = checked(&[code, &[0x0f, 0x05]].concat(), &[], &|c| (c.xmm[2], c.xmm[3], c.xmm[4], c.xmm[5]) = (9, 9, from[0].to_bits(), from[1].to_bits()));
+            ([f64::from_bits(c.xmm[2]), f64::from_bits(c.xmm[3])], c.mxcsr & 0x3f)
+        };
+        assert_eq!(rounded(&[0x66, 0x0f, 0x3a, 0x09, 0xca, 1], [-1.5, 2.5]), ([-2.0, 2.0], 0x20));
+        assert_eq!(rounded(&[0x66, 0x0f, 0x3a, 0x09, 0xca, 2], [-1.5, 2.5]), ([-1.0, 3.0], 0x20));
+        assert_eq!(rounded(&[0x66, 0x0f, 0x3a, 0x09, 0xca, 3], [-1.5, 2.5]), ([-1.0, 2.0], 0x20));
+        assert_eq!(rounded(&[0x66, 0x0f, 0x3a, 0x09, 0xca, 0], [-1.5, 2.5]), ([-2.0, 2.0], 0x20));
+        for way in 0..4 {
+            assert_eq!(rounded(&[0x66, 0x0f, 0x3a, 0x09, 0xca, way], [-7.0, 1e300]), ([-7.0, 1e300], 0), "{way}");
+            assert_eq!(rounded(&[0x66, 0x0f, 0x3a, 0x09, 0xca, way | 8], [-7.5, 1e300]).1, 0, "{way}");
+            assert_eq!(rounded(&[0x66, 0x0f, 0x3a, 0x0b, 0xca, way], [0.25, 1e300]).1, 0x20, "{way}");
+            assert_eq!(rounded(&[0x66, 0x0f, 0x3a, 0x0b, 0xca, way], [4.0, 0.25]).1, 0, "{way}");
+        }
+        let (c, _) = checked(&[0x66, 0x0f, 0x3a, 0x0a, 0xca, 1, 0x0f, 0x05], &[], &|c| (c.xmm[2], c.xmm[4]) = (0x5555_5555_0000_0000, (-0.5f32).to_bits() as u64));
+        assert_eq!((c.xmm[2], c.mxcsr & 0x3f), (0x5555_5555_0000_0000 | (-1.0f32).to_bits() as u64, 0x20));
+
+        // What begins no block: the opcode with F2h (none of SSE's), and behind
+        // VEX with a first source named; the shuffles of 256 bits with F3h or F2h.
+        let begun = |code: &[u8]| translate(&guest(code, &[]), CODE, false).is_some();
+        for haswell in [false, true] {
+            crate::cpu::HASWELL_HERE.with(|h| h.set(haswell));
+            assert!(begun(&[0x0f, 0x5b, 0xca]) && begun(&[0x66, 0x0f, 0x5b, 0xca]) && begun(&[0xf3, 0x0f, 0x5b, 0xca]) && !begun(&[0xf2, 0x0f, 0x5b, 0xca]));
+            for long in [false, true] {
+                for pp in 0..3 {
+                    assert!(begun(&vex3(1, pp, long, 0x5b, 1, 0, Ok(2))) && !begun(&vex3(1, pp, long, 0x5b, 1, 2, Ok(3))), "{pp} {long}");
+                }
+                assert!(!begun(&vex3(1, 3, long, 0x5b, 1, 0, Ok(2))));
+                for pp in 0..4 {
+                    assert_eq!(begun(&[&vex3(1, pp, long, 0xc6, 1, 2, Ok(3))[..], &[1]].concat()), pp < 2, "{pp} {long}");
+                }
+            }
+        }
+        // Each at memory the guest has not: the fault is the guest's at the
+        // instruction, nothing changed. And the sixteen and the 32 bytes that end
+        // what is mapped are read (a host's page is 16,384 bytes).
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let shuffle = [&vex3(1, 1, true, 0xc6, 1, 2, Err(0))[..], &[5]].concat();
+        for one in [vec![0xf3, 0x0f, 0x5b, 0x0e], vec![0x66, 0x0f, 0x5b, 0x0e], vec![0x0f, 0x5b, 0x0e], vex3(1, 1, false, 0x5b, 1, 0, Err(0)), vex3(1, 2, true, 0x5b, 1, 0, Err(0)), vex3(1, 0, true, 0x5b, 1, 0, Err(0)), shuffle.clone()] {
+            let code = [&one[..], &[0x0f, 0x05]].concat();
+            for exact in [true, false] {
+                let mut m = guest(&code, &[0xaa; 4096]);
+                let mut jit = Jit::new(exact, 1).unwrap();
+                let mut c = Cpu::new(CODE, DATA + 4096);
+                c.reg[RSI] = DATA + 16384;
+                (c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3], c.xmm[4], c.ymm[4]) = (1, 2, 3, 4, 5, 6);
+                let before = c.mxcsr;
+                let Event::Stop(stop) = jit.run(&mut c, &mut m) else { panic!("it went on") };
+                assert_eq!(stop, Stop::Fault(crate::mem::Fault::at(c.reg[RSI], Access::Read)), "{one:02x?}");
+                assert_eq!((c.rip, c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3], c.xmm[4], c.ymm[4], c.mxcsr), (CODE, 1, 2, 3, 4, 5, 6, before), "{one:02x?}");
+            }
+            let long = one[0] == 0xc4 && one[2] & 4 != 0 || one[0] == 0xc5 && one[1] & 4 != 0;
+            let size = if long { 32 } else { 16 };
+            let mut m = guest(&code, &[]);
+            m.map(SHUT, 16384, R | W).unwrap();
+            m.write_bytes(SHUT + 16384 - size, &bytes(3, one == [0x0f, 0x5b, 0x0e] || one == vex3(1, 0, true, 0x5b, 1, 0, Err(0)))[..size as usize]).unwrap();
+            let mut jit = Jit::new(true, 1).unwrap();
+            both(&mut jit, &mut m, CODE, &|c| {
+                fill(c, 4, false);
+                c.reg[RSI] = SHUT + 16384 - size;
+            });
+            assert_eq!((jit.stats.checked, jit.stats.faults), (1, 0), "{one:02x?}");
+        }
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
+    #[test]
     fn counts_of_zeros_as_a_haswell() {
         // TZCNT and LZCNT (R240) of EBX and RBX into EAX and RAX, of a register into
         // itself, of memory; each under every condition. The thread is a Haswell.
@@ -5098,7 +5305,8 @@ mod tests {
             code
         };
         // The ways of rounding that are translated, and those that are not.
-        let ways = [0u8, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        // (R282: all sixteen; down, up and cut off that say "not whole" too.)
+        let ways: Vec<u8> = (0..16).collect();
         for haswell in [false, true] {
             crate::cpu::HASWELL_HERE.with(|h| h.set(haswell));
             let mut code = Vec::new();
@@ -5253,11 +5461,10 @@ mod tests {
                 }
                 assert!(jit.stats.entered as usize >= programs.len());
             }
-            // Not translated: the roundings down, up and cut off that say when a
-            // number was not whole, and a byte with more than its four bits.
+            // Not translated: a byte with more than its four bits.
             let mut code = Vec::new();
             let mut starts = Vec::new();
-            for way in [1u8, 2, 3, 0x10, 0x88] {
+            for way in [0x10u8, 0x88] {
                 for op in 0x08..=0x0b {
                     starts.push(CODE + code.len() as u64);
                     code.extend([0x66, 0x0f, 0x3a, op, 0xca, way, 0x0f, 0x05]);

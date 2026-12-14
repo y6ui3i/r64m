@@ -440,6 +440,8 @@ fn is_vex(op: u16) -> bool {
         || matches!(op, 0x1ae | 0x1c2 | 0x34a..=0x34c)
         // The halves to memory, the sums of neighbours, and ADDSUB (R272).
         || matches!(op, 0x113 | 0x117 | 0x17c | 0x1d0)
+        // The conversions between 32-bit integers and singles (R282).
+        || op == 0x15b
 }
 
 /// BLENDVPS, BLENDVPD and PBLENDVB (R249): the legacy three, which choose by XMM0.
@@ -601,6 +603,8 @@ fn is_sse(op: u16) -> bool {
             // MOVLPS, MOVLPD, MOVHPS and MOVHPD to memory; HADDPD and HADDPS;
             // ADDSUBPD and ADDSUBPS (R272).
             | 0x113 | 0x117 | 0x17c | 0x1d0
+            // CVTDQ2PS, CVTPS2DQ and CVTTPS2DQ (R282).
+            | 0x15b
     ) || is_packed(op)
 }
 
@@ -679,6 +683,8 @@ fn sse_with(op: u16, pre: u8) -> bool {
         0x12a | 0x12c => pre == 2 || pre == 3,
         // (And CVTPS2PD and CVTPD2PS: R272.)
         0x15a => pre < 4,
+        // (And between 32-bit integers and singles, with none, 66h and F3h: R282.)
+        0x15b => pre < 3,
         0x151 | 0x158 | 0x159 | 0x15c..=0x15f => true,
         // SHUFPS has no prefix; the packed integers have 66h (without it they are the
         // MMX registers', and PSHUFD is another shuffle with F3h and with F2h).
@@ -815,6 +821,10 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
                 // (R281: the doubling moves, and VZEROALL.)
                 || matches!(op, 0x112 | 0x116) && pp == 2
                 || op == 0x112 && pp == 3
+                // (R282: the conversions between 32-bit integers and singles,
+                // and the shuffles of floats.)
+                || op == 0x15b && pp < 3
+                || op == 0x1c6 && pp < 2
                 || op == 0x177 && pp == 0;
             // (R257: those that are each half's, the halves of whole numbers and
             // VPERM2I128.)
@@ -1060,9 +1070,9 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             // The roundings (R272): those that say nothing of a number that was
             // not whole (bit 3), by the byte's rounding or MXCSR's; and with it
             // said, MXCSR's rounding (bit 2) or to the nearest, which is the
-            // host's own in a block. Down, up and cut off with it said are the
-            // interpreter's.
-            0x308..=0x30b => (0..16).contains(&ins.imm) && (ins.imm & 0xc != 0 || ins.imm & 3 == 0),
+            // host's own in a block; and down, up and cut off with it said
+            // (R282).
+            0x308..=0x30b => (0..16).contains(&ins.imm),
             0x1d7 | 0x150 => matches!(ins.rm, Rm::Reg(_)),
             // STMXCSR is field 3 of its group, to memory (R249).
             0x1ae => matches!(ins.rm, Rm::Mem { .. }) && ins.reg & 7 == 3,
@@ -1103,6 +1113,8 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
                 // one and the scalar two.
                 0x15a | 0x112 | 0x116 => if op == 0x15a { pre >= 2 } else { pre < 2 },
                 0x113 | 0x117 | 0x308 | 0x309 => false,
+                // (R282.) The conversions between integers and singles have one.
+                0x15b => false,
                 _ => true,
             };
             let pre_ok = if op >= 0x200 { pre == 1 } else { sse_with(op, pre) };
@@ -2644,6 +2656,35 @@ impl Emit<'_> {
                 self.put(half(reg, b));
                 self.upper(false, V0, reg);
             }
+            // The conversions between 32-bit integers and singles (R282): the
+            // upper half where it is, then the lower.
+            0x15b => {
+                self.ints_and_singles(ins.pre, V2, V2, V0, VX);
+                self.ints_and_singles(ins.pre, reg, b, V0, VX);
+                self.upper(false, V2, reg);
+            }
+            // VSHUFPD and VSHUFPS (R282): R204's on each half, the upper into VX
+            // and then the lower into V0. Of doubles each element has a bit of
+            // the byte of its own; of singles both halves are by the same byte.
+            0x1c6 => {
+                let by = ins.imm as u32;
+                self.upper(true, V0, v);
+                if ins.pre == 1 {
+                    self.put(a64::ins_d(VX, 0, V0, by >> 2 & 1));
+                    self.put(a64::ins_d(VX, 1, V2, by >> 3 & 1));
+                    self.put(a64::ins_d(V0, 0, v, by & 1));
+                    self.put(a64::ins_d(V0, 1, b, by >> 1 & 1));
+                } else {
+                    for i in 0..4 {
+                        self.put(a64::ins_s(VX, i, if i < 2 { V0 } else { V2 }, by >> (2 * i) & 3));
+                    }
+                    for i in 0..4 {
+                        self.put(a64::ins_s(V0, i, if i < 2 { v } else { b }, by >> (2 * i) & 3));
+                    }
+                }
+                self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+                self.upper(false, VX, reg);
+            }
             op => {
                 let unsigned = matches!(op, 0x167 | 0x22b);
                 let lane = if matches!(op, 0x163 | 0x167) { Lane::B } else { Lane::H };
@@ -2657,6 +2698,39 @@ impl Emit<'_> {
             }
         }
         self.mark_upper(true);
+    }
+
+    /// CVTDQ2PS (no prefix), CVTPS2DQ (66h) and CVTTPS2DQ (F3h) of the sixteen bytes
+    /// in `s`, into `d`, which may be `s`; `x` and `y` are two of the host's own
+    /// (R282).
+    ///
+    /// To singles: the host's conversion, which rounds as x86 does and says "not
+    /// exact" as it does. To integers: the host's, cut off; for the one that rounds,
+    /// of what the host's rounding that says made (to the nearest, the host's own
+    /// in a block; a single that does not fit is whole, so it says nothing wrong).
+    /// Where an element is not a number the host makes 0, and where it is too
+    /// large 7FFF_FFFFh, which no single that fits makes; x86 makes 8000_0000h of
+    /// both (the host's too small is 8000_0000h already), and the host says
+    /// "invalid" of all three as x86 does. So those elements are found and made
+    /// so, and there is no way out.
+    fn ints_and_singles(&mut self, pre: u8, d: u8, s: u8, x: u8, y: u8) {
+        if pre == 0 {
+            self.put(a64::vscvtf(d, s));
+            return;
+        }
+        if pre == 1 {
+            self.put(a64::vfrint(Whole::Said, false, x, s));
+            self.put(a64::vfcvtzs(x, x));
+        } else {
+            self.put(a64::vfcvtzs(x, s));
+        }
+        // y: the elements made 7FFF_FFFFh. d: those that are numbers, less y's.
+        self.put(a64::movi_top(true, y));
+        self.put(a64::vec3(V3::Cmeq, Lane::S, y, x, y));
+        self.put(a64::vfcm(Fcm::Eq, false, d, s, s));
+        self.put(a64::vlogic(VLogic::Bic, d, d, y));
+        self.put(a64::movi_top(false, y));
+        self.put(a64::bsl(d, x, y));
     }
 
     /// A masked move (R280), of 128 bits or of 256: the elements whose top bit is
@@ -3465,7 +3539,7 @@ impl Emit<'_> {
                     return;
                 }
                 op if is_shift_by_count(op) => self.shift_by_count(ins),
-                0x163 | 0x167 | 0x16b | 0x22b | 0x112 | 0x116 => self.ymm_pack_or_double(ins),
+                0x163 | 0x167 | 0x16b | 0x22b | 0x112 | 0x116 | 0x15b | 0x1c6 => self.ymm_pack_or_double(ins),
                 op if is_ymm_float(op) => self.ymm_float(ins, at, n),
                 op if is_ymm_lane(op) => self.ymm_lane(ins),
                 op if is_ymm_half(op) => self.ymm_half(ins),
@@ -3849,6 +3923,11 @@ impl Emit<'_> {
                 self.bail_if_unordered(at, n);
                 self.put(a64::mov(false, reg, T0));
             }
+            // CVTDQ2PS, CVTPS2DQ and CVTTPS2DQ (R282).
+            0x15b => {
+                let b = self.fsrc(ins.rm, FpSize::Q);
+                self.ints_and_singles(pre, reg, b, V0, V2);
+            }
             // CVTPS2PD and CVTPD2PS (R272): the two singles of the lower half
             // as doubles; the two doubles as singles in the lower half, the
             // upper zero. Tested as the packed arithmetic is.
@@ -3873,9 +3952,18 @@ impl Emit<'_> {
                     _ => [Whole::Nearest, Whole::Down, Whole::Up, Whole::Cut][(by & 3) as usize],
                 };
                 let double = ins.op & 1 != 0;
+                // (R282.) Down, up and cut off with "not whole" said: the host's
+                // three say nothing, so the rounding that says (FRINTX) is made of
+                // the same operand beside them and thrown away. It says so just
+                // when the operand is not whole, whichever way it rounds.
+                let says = by & 0xc == 0 && by & 3 != 0;
+                let kind = if says { [Whole::Nearest, Whole::Down, Whole::Up, Whole::Cut][(by & 3) as usize] } else { kind };
                 if ins.op < 0x30a {
                     let b = self.fsrc(ins.rm, FpSize::Q);
                     self.put(a64::vfrint(kind, double, V0, b));
+                    if says {
+                        self.put(a64::vfrint(Whole::Said, double, V2, b));
+                    }
                     self.put(a64::fmax_across(double, V2, V0));
                     self.put(a64::fcmp(double, V2, V2));
                     self.bail_if_unordered(at, n);
@@ -3883,6 +3971,9 @@ impl Emit<'_> {
                 } else {
                     let b = self.fsrc(ins.rm, if double { FpSize::D } else { FpSize::S });
                     self.put(a64::frint(kind, double, V0, b));
+                    if says {
+                        self.put(a64::frint(Whole::Said, double, V2, b));
+                    }
                     self.put(a64::fcmp(double, V0, V0));
                     self.bail_if_unordered(at, n);
                     self.merge_low(double, reg, v, V0);
