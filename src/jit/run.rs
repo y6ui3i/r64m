@@ -229,6 +229,11 @@ pub struct Jit {
     /// With it: of those, the ones run at an address where no block can begin, which
     /// every way out to it leaves generated code for (R075).
     pub why_stood: Option<HashMap<Vec<u8>, u64>>,
+    /// For `--jit-why` (R283): why the last making of a block made none (1 the
+    /// page is given up, 2 nothing was translated, 3 it could not be kept), and
+    /// that reason for each address marked as standing in.
+    failed: u8,
+    stood_for: HashMap<u64, u8>,
     /// How often an address is arrived at before its block is made.
     hot: u8,
     /// How many blocks made make every arrival hot enough (`LONG`), or never.
@@ -347,6 +352,8 @@ impl Jit {
             check,
             why: None,
             why_stood: None,
+            failed: 0,
+            stood_for: HashMap::new(),
             hot: hot.max(1),
             long: u64::MAX,
             from: 0,
@@ -481,6 +488,9 @@ impl Jit {
                             if self.places.insert(c.rip, Place::StoodIn).is_none() {
                                 self.know(c.rip);
                             }
+                            if self.why_stood.is_some() {
+                                self.stood_for.insert(c.rip, self.failed);
+                            }
                             stands_in = true;
                         }
                     }
@@ -503,6 +513,12 @@ impl Jit {
                 // kind and the width), or none (RFLAGS has them).
                 let mut key = key_of(m, before);
                 key.extend([0xee, (record >> 24) as u8, (record >> 16) as u8, (record >> 8) as u8, record as u8]);
+                // And why (R283): b0, a block is there and RSP is outside the
+                // guest's memory; c1 to c3, what the making of one failed by.
+                key.push(match self.places.get(&before) {
+                    Some(Place::Block(_)) => 0xb0,
+                    _ => 0xc0 | self.stood_for.get(&before).copied().unwrap_or(0),
+                });
                 *why.entry(key).or_insert(0) += 1;
             }
             // An instruction that faults at its store may have changed the flags or a
@@ -859,11 +875,14 @@ impl Jit {
     fn make(&mut self, rip: u64, m: &mut Mem) -> bool {
         let page = m.host_pages(rip, rip + 1).0;
         if self.writes.get(&page).is_some_and(|&n| n >= GIVEN_UP) {
+            self.failed = 1;
             return false;
         }
         let Some(built) = translate::translate_with(m, rip, self.check, self.ordered, &self.refused, &mut self.spare) else {
+            self.failed = 2;
             return false;
         };
+        self.failed = 3;
         self.keep_block(rip, m, built, true)
     }
 
