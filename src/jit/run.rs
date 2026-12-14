@@ -3204,6 +3204,105 @@ mod tests {
     }
 
     #[test]
+    fn movbe_as_a_haswell() {
+        // R278. MOVBE of 32 and 64 bits from memory and to it, into the low and
+        // the high registers, by a base, a displacement and an index; each under
+        // every condition (it leaves the flags). The thread is a Haswell.
+        const SHUT: u64 = DATA + 0x10_0000;
+        const VALUE: u64 = 0x8000_0001_8000_0003;
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let list: &[&[u8]] = &[
+            &[0x0f, 0x38, 0xf0, 0x06],             // movbe eax, [rsi]
+            &[0x48, 0x0f, 0x38, 0xf0, 0x06],       // movbe rax, [rsi]
+            &[0x44, 0x0f, 0x38, 0xf0, 0x46, 0x08], // movbe r8d, [rsi+8]
+            &[0x4c, 0x0f, 0x38, 0xf0, 0x7e, 0x03], // movbe r15, [rsi+3]
+            &[0x48, 0x0f, 0x38, 0xf0, 0x1c, 0x0e], // movbe rbx, [rsi+rcx]
+            &[0x48, 0x0f, 0x38, 0xf0, 0x36],       // movbe rsi, [rsi]
+            &[0x0f, 0x38, 0xf1, 0x06],             // movbe [rsi], eax
+            &[0x48, 0x0f, 0x38, 0xf1, 0x5e, 0x08], // movbe [rsi+8], rbx
+            &[0x4c, 0x0f, 0x38, 0xf1, 0x7e, 0x05], // movbe [rsi+5], r15
+            &[0x44, 0x0f, 0x38, 0xf1, 0x04, 0x4e], // movbe [rsi+rcx*2], r8d
+            &[0x48, 0x0f, 0x38, 0xf1, 0x36],       // movbe [rsi], rsi
+        ];
+        let data: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(37).wrapping_add(0x81)).collect();
+        for code in list {
+            assert!(translate(&guest(code, &[]), CODE, false).is_some(), "{code:02x?}");
+        }
+        for seed in [0x0123_4567_89ab_cdefu64, 0x8000_0000_0000_0001, u64::MAX, 0] {
+            under_every_condition(list, &data, &|c| {
+                // (Not RSP: a block is begun only with it in the guest's memory.)
+                for r in (0..16).filter(|&r| r != 4) {
+                    c.reg[r] = seed.rotate_left(r as u32 * 5) ^ r as u64;
+                }
+                (c.reg[RSI], c.reg[crate::cpu::RCX]) = (DATA, 9);
+            });
+        }
+        // What they make: the bytes in the other order, the upper half of the
+        // register cleared by the one of 32 bits, and nothing but the operand's
+        // bytes written.
+        let code = [&[0x0fu8, 0x38, 0xf0, 0x06][..], &[0x48, 0x0f, 0x38, 0xf0, 0x5e, 0x08], &[0x0f, 0x38, 0xf1, 0x46, 0x10], &[0x48, 0x0f, 0x38, 0xf1, 0x5e, 0x18], &[0x0f, 0x05]].concat();
+        let (c, m) = checked(&code, &data, &|c| (c.reg[RAX], c.reg[RBX], c.reg[RSI]) = (u64::MAX, 7, DATA));
+        let word = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+        assert_eq!(c.reg[RAX], (word(0) as u32).swap_bytes() as u64);
+        assert_eq!(c.reg[RBX], word(8).swap_bytes());
+        let mut there = [0u8; 16];
+        m.read_bytes(DATA + 16, &mut there).unwrap();
+        assert_eq!(u64::from_le_bytes(there[..8].try_into().unwrap()), word(16) & !0xffff_ffff | (c.reg[RAX] as u32).swap_bytes() as u64);
+        assert_eq!(u64::from_le_bytes(there[8..].try_into().unwrap()), c.reg[RBX].swap_bytes());
+        // The one of 32 bits reads four bytes and no more: the last four that
+        // may be read (a host's page is 16,384 bytes; nothing is after this one).
+        let mut m = guest(&[0x0f, 0x38, 0xf0, 0x07, 0x0f, 0x05], &data);
+        m.map(SHUT, 16384, R | W).unwrap();
+        m.write_bytes(SHUT + 16380, &[1, 2, 3, 4]).unwrap();
+        let mut jit = Jit::new(true, 1).unwrap();
+        let c = both(&mut jit, &mut m, CODE, &|c| c.reg[crate::cpu::RDI] = SHUT + 16380);
+        assert_eq!((c.reg[RAX], jit.stats.checked), (0x0102_0304, 1));
+        // What is not read: of 16 bits, between two registers, with RSP, and
+        // CRC32, which is these opcodes with F2h.
+        for code in [&[0x66u8, 0x0f, 0x38, 0xf0, 0x06][..], &[0x0f, 0x38, 0xf0, 0xc3], &[0x0f, 0x38, 0xf1, 0xc3], &[0x48, 0x0f, 0x38, 0xf0, 0x26], &[0x48, 0x0f, 0x38, 0xf1, 0x26], &[0xf2, 0x0f, 0x38, 0xf0, 0x06], &[0xf2, 0x0f, 0x38, 0xf1, 0x06], &[0xf0, 0x0f, 0x38, 0xf1, 0x06]] {
+            assert!(translate(&guest(code, &[]), CODE, false).is_none(), "{code:02x?}");
+        }
+        // One that faults, after a comparison: the load where nothing may be
+        // read and the store where nothing may be written. The fault is the
+        // guest's at the MOVBE, the register and memory as they were, and the
+        // flags the comparison's (MOVBE writes none, so its record is kept).
+        for (movbe, access) in [(&[0x48u8, 0x0f, 0x38, 0xf0, 0x07][..], Access::Read), (&[0x0f, 0x38, 0xf0, 0x07], Access::Read), (&[0x48, 0x0f, 0x38, 0xf1, 0x07], Access::Write), (&[0x0f, 0x38, 0xf1, 0x47, 0x04], Access::Write)] {
+            for by_blocks in [false, true] {
+                let code = [&[0x39u8, 0xc8][..], movbe, &[0x0f, 0x05]].concat();
+                let mut m = guest(&code, &data);
+                m.map(SHUT, 4096, R | W).unwrap();
+                m.write_bytes(SHUT, &VALUE.to_le_bytes()).unwrap();
+                m.protect(SHUT, 4096, if access == Access::Read { 0 } else { R }).unwrap();
+                let mut c = Cpu::new(CODE, DATA + 4096);
+                (c.reg[RAX], c.reg[crate::cpu::RCX], c.reg[crate::cpu::RDI]) = (1, 2, SHUT);
+                let stop = if by_blocks {
+                    let mut jit = Jit::new(false, 1).unwrap();
+                    let Event::Stop(stop) = jit.run(&mut c, &mut m) else { panic!("{movbe:02x?}: it went on") };
+                    assert!(jit.stats.entered >= 1);
+                    cpu::settle(&mut c);
+                    stop
+                } else {
+                    cpu::step(&mut c, &mut m).unwrap();
+                    cpu::step(&mut c, &mut m).expect_err("a fault")
+                };
+                let Stop::Fault(f) = stop else { panic!("{movbe:02x?}: {stop:?}") };
+                assert_eq!((f.access, c.rip, c.reg[RAX], c.rflags & 0x8d5), (access, CODE + 2, 1, 0x95), "{movbe:02x?}, by blocks {by_blocks}");
+                if access == Access::Write {
+                    m.protect(SHUT, 4096, R | W).unwrap();
+                    let mut there = [0u8; 8];
+                    m.read_bytes(SHUT, &mut there).unwrap();
+                    assert_eq!(u64::from_le_bytes(there), VALUE, "{movbe:02x?}");
+                }
+            }
+        }
+        // And to a CPU that is no Haswell it is not read at all.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+        for code in list {
+            assert!(translate(&guest(code, &[]), CODE, false).is_none(), "{code:02x?}");
+        }
+    }
+
+    #[test]
     fn counts_of_zeros_as_a_haswell() {
         // TZCNT and LZCNT (R240) of EBX and RBX into EAX and RAX, of a register into
         // itself, of memory; each under every condition. The thread is a Haswell.

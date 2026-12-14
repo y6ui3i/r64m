@@ -855,10 +855,18 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             // `--cpu=v1`, and only those that are translated.
             (0x0f, map @ (0x38 | 0x3a)) => {
                 let op = (if map == 0x38 { 0x200 } else { 0x300 }) | next(1)? as u16;
-                if crate::cpu::v1() || !(is_three(op) || is_blend_by_xmm0(op)) {
-                    return None;
+                // MOVBE (R278), a Haswell's: of general registers, and so given
+                // numbers among the general ones, which no bytes spell (0F 38h
+                // and 0F 3Ah are the maps). With 66h it is of 16 bits and the
+                // interpreter's; with F2h these are CRC32.
+                if matches!(op, 0x2f0 | 0x2f1) && !(p66 || f3 || f2 || lock) && crate::cpu::haswell() {
+                    if op == 0x2f0 { 0x138 } else { 0x13a }
+                } else {
+                    if crate::cpu::v1() || !(is_three(op) || is_blend_by_xmm0(op)) {
+                        return None;
+                    }
+                    op
                 }
-                op
             }
             (0x0f, second) => 0x100 | second,
             _ => b as u16,
@@ -922,6 +930,8 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
         0x11 | 0x13 | 0x19 | 0x1b => (true, 0),
         0x1c8..=0x1cf => (false, 0),
         0x63 | 0x85 | 0x87 | 0x89 | 0x8b | 0x8d | 0xd1 | 0xd3 | 0xf7 | 0xff => (true, 0),
+        // MOVBE (R278).
+        0x138 | 0x13a => (true, 0),
         // CMPXCHG; MOVS and STOS (with a count: see below).
         0x1b1 => (true, 0),
         0xa5 | 0xab => (false, 0),
@@ -1144,6 +1154,9 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             0xc7 => field != 0,
             // LEA of a register is not an instruction.
             0x8d => register,
+            // Nor is MOVBE between two registers; and not with RSP (its register
+            // holds the host's address: R214).
+            0x138 | 0x13a => register || ins.reg == RSP,
             // POPCNT is with F3h, at 32 and 64 bits, and not of RSP (R269).
             0x1b8 => !f3 || small || ins.reg == RSP || matches!(ins.rm, Rm::Reg(RSP)),
             // The bit tests of a register only (of memory the bit may lie outside
@@ -4919,6 +4932,20 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
                         e.mem_at(size(bits), Op::Store, src, a);
                     }
                 }
+            }
+            // MOVBE (R278): read first, so that nothing is changed if it cannot
+            // be; the bytes turned by the host's instruction, as BSWAP's are.
+            0x138 => {
+                let Rm::Mem { base, index, disp } = ins.rm else { unreachable!() };
+                let a = e.place(base, index, disp, size(bits) as u32);
+                e.mem_at(size(bits), Op::Load, T0, a);
+                e.put(a64::rev(wide, reg, T0));
+            }
+            0x13a => {
+                let Rm::Mem { base, index, disp } = ins.rm else { unreachable!() };
+                e.put(a64::rev(wide, T0, reg));
+                let a = e.place(base, index, disp, size(bits) as u32);
+                e.mem_at(size(bits), Op::Store, T0, a);
             }
             0x8b if small => {
                 let src = e.operand(&ins, ins.rm);
