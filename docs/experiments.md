@@ -308,3 +308,4 @@ number passes the file's last, a new file is begun.
 - R276: an instruction that reads the flags and may fault finds them in the record (2026-12-14)
 - R277: the case `process` waits for its signal without a window (2026-12-14)
 - R278: MOVBE is translated (2026-12-14)
+- R279: where numbers' seconds are now, line by line (2026-12-14)
