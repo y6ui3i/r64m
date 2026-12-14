@@ -39,7 +39,9 @@ a page closed again in the middle of a loop that writes it: opened 2 times, last
 # The flags when an instruction that reads memory, works on it and writes it back
 # faults at the write (R275): they are the flags it began with, and the
 # instruction run again after the handler opened the page takes the carry the
-# program had (hal, 2026-12-14).
+# program had. And (R276) the same of instructions that read the flags a
+# comparison just before them made, at their write and at their read
+# (hal, 2026-12-14).
 $c flags_at_a_fault
 add from 8d5: 1 fault, flags there 8d5, after 084, memory 8000000180000006, rax 3
 add from 000: 1 fault, flags there 000, after 084, memory 8000000180000006, rax 3
@@ -123,6 +125,42 @@ btc from 8d5: 1 fault, flags there 8d5, after 8d4, memory 800000018000000b, rax 
 btc from 000: 1 fault, flags there 000, after 000, memory 800000018000000b, rax 3
 lock_bts from 8d5: 1 fault, flags there 8d5, after 8d4, memory 8000000180000013, rax 3
 lock_bts from 000: 1 fault, flags there 000, after 000, memory 8000000180000013, rax 3
+cmp_adc from 8d5: 1 fault, flags there 081, after 080, memory 8000000180000007, rax 3
+cmp_adc from 000: 1 fault, flags there 081, after 080, memory 8000000180000007, rax 3
+cmp_sbb from 8d5: 1 fault, flags there 081, after 814, memory 800000017fffffff, rax 3
+cmp_sbb from 000: 1 fault, flags there 081, after 814, memory 800000017fffffff, rax 3
+cmp_adc_imm from 8d5: 1 fault, flags there 081, after 084, memory 8000000180000009, rax 3
+cmp_adc_imm from 000: 1 fault, flags there 081, after 084, memory 8000000180000009, rax 3
+cmp_adc_q from 8d5: 1 fault, flags there 081, after 080, memory 8000000180000007, rax 3
+cmp_adc_q from 000: 1 fault, flags there 081, after 080, memory 8000000180000007, rax 3
+cmp_inc from 8d5: 1 fault, flags there 081, after 081, memory 8000000180000004, rax 3
+cmp_inc from 000: 1 fault, flags there 081, after 081, memory 8000000180000004, rax 3
+cmp_dec from 8d5: 1 fault, flags there 081, after 081, memory 8000000180000002, rax 3
+cmp_dec from 000: 1 fault, flags there 081, after 081, memory 8000000180000002, rax 3
+cmp_setc from 8d5: 1 fault, flags there 081, after 081, memory 8000000180000001, rax 3
+cmp_setc from 000: 1 fault, flags there 081, after 081, memory 8000000180000001, rax 3
+cmp_setae from 8d5: 1 fault, flags there 081, after 081, memory 8000000180000000, rax 3
+cmp_setae from 000: 1 fault, flags there 081, after 081, memory 8000000180000000, rax 3
+add_adc from 8d5: 1 fault, flags there 011, after 080, memory 8000000180000007, rax 3
+add_adc from 000: 1 fault, flags there 011, after 080, memory 8000000180000007, rax 3
+cmp_adc_load from 8d5: 1 fault, flags there 081, after 080, memory 8000000180000003, rax 80000007
+cmp_adc_load from 000: 1 fault, flags there 081, after 080, memory 8000000180000003, rax 80000007
+cmp_sbb_load from 8d5: 1 fault, flags there 081, after 015, memory 8000000180000003, rax 7ffffffe7fffffff
+cmp_sbb_load from 000: 1 fault, flags there 081, after 015, memory 8000000180000003, rax 7ffffffe7fffffff
+cmp_cmovb from 8d5: 1 fault, flags there 081, after 081, memory 8000000180000003, rax 80000003
+cmp_cmovb from 000: 1 fault, flags there 081, after 081, memory 8000000180000003, rax 80000003
+cmp_cmovae from 8d5: 1 fault, flags there 081, after 081, memory 8000000180000003, rax 3
+cmp_cmovae from 000: 1 fault, flags there 081, after 081, memory 8000000180000003, rax 3
+cmp_cmovl from 8d5: 1 fault, flags there 081, after 081, memory 8000000180000003, rax 8000000180000003
+cmp_cmovl from 000: 1 fault, flags there 081, after 081, memory 8000000180000003, rax 8000000180000003
+cmp_cmovb_add from 8d5: 1 fault, flags there 081, after 004, memory 8000000180000003, rax 80000003
+cmp_cmovb_add from 000: 1 fault, flags there 081, after 004, memory 8000000180000003, rax 80000003
+cmp_cmovae_add from 8d5: 1 fault, flags there 081, after 004, memory 8000000180000003, rax 3
+cmp_cmovae_add from 000: 1 fault, flags there 081, after 004, memory 8000000180000003, rax 3
+cmp_adc_add from 8d5: 1 fault, flags there 081, after 004, memory 8000000180000007, rax 3
+cmp_adc_add from 000: 1 fault, flags there 081, after 004, memory 8000000180000007, rax 3
+cmp_setc_add from 8d5: 1 fault, flags there 081, after 004, memory 8000000180000001, rax 3
+cmp_setc_add from 000: 1 fault, flags there 081, after 004, memory 8000000180000001, rax 3
 ? 0
 $c far_addresses
 ! strict: addresses that are not canonical reach a page by Arm's ignoring their top byte unless they are looked at first

@@ -5,7 +5,10 @@
  * six arithmetic flags set and from none. The handler of SIGSEGV notes the
  * flags it is handed, opens the page and returns, and the instruction is run
  * again. Each line says: how many faults, the flags at the fault, the flags
- * after the instruction, what memory holds and what RAX does. */
+ * after the instruction, what memory holds and what RAX does.
+ * Then (R276) instructions that read the flags a comparison just before them
+ * made, RCX less RDX with a borrow: at their write to a page that may not be
+ * written, and at their read of one that may not be read. */
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdint.h>
@@ -18,6 +21,7 @@
 #define VALUE 0x8000000180000003UL
 
 static uint64_t *shut;
+static int closed = PROT_READ;
 static volatile int faults;
 static volatile uint64_t there;
 
@@ -82,6 +86,25 @@ OP(bts, "btsl $4, (%%rdi)")
 OP(btr, "btrl $1, (%%rdi)")
 OP(btc, "btcl %%ecx, (%%rdi)")
 OP(lock_bts, "lock btsl $4, (%%rdi)")
+OP(cmp_adc, "cmpq %%rdx, %%rcx\n adcl %%eax, (%%rdi)")
+OP(cmp_sbb, "cmpq %%rdx, %%rcx\n sbbl %%eax, (%%rdi)")
+OP(cmp_adc_imm, "cmpq %%rdx, %%rcx\n adcl $5, (%%rdi)")
+OP(cmp_adc_q, "cmpq %%rdx, %%rcx\n adcq %%rax, (%%rdi)")
+OP(cmp_inc, "cmpq %%rdx, %%rcx\n incl (%%rdi)")
+OP(cmp_dec, "cmpq %%rdx, %%rcx\n decl (%%rdi)")
+OP(cmp_setc, "cmpq %%rdx, %%rcx\n setc (%%rdi)")
+OP(cmp_setae, "cmpq %%rdx, %%rcx\n setae (%%rdi)")
+OP(add_adc, "addq $-1, %%rcx\n adcl %%eax, (%%rdi)")
+OP(cmp_adc_load, "cmpq %%rdx, %%rcx\n adcl (%%rdi), %%eax")
+OP(cmp_sbb_load, "cmpq %%rdx, %%rcx\n sbbq (%%rdi), %%rax")
+OP(cmp_cmovb, "cmpq %%rdx, %%rcx\n cmovbl (%%rdi), %%eax")
+OP(cmp_cmovae, "cmpq %%rdx, %%rcx\n cmovael (%%rdi), %%eax")
+OP(cmp_cmovl, "cmpq %%rdx, %%rcx\n cmovlq (%%rdi), %%rax")
+/* And with what writes all the flags after the one that reads them. */
+OP(cmp_adc_add, "cmpq %%rdx, %%rcx\n adcl %%eax, (%%rdi)\n addq %%rcx, %%rcx")
+OP(cmp_setc_add, "cmpq %%rdx, %%rcx\n setc (%%rdi)\n addq %%rcx, %%rcx")
+OP(cmp_cmovb_add, "cmpq %%rdx, %%rcx\n cmovbl (%%rdi), %%eax\n addq %%rcx, %%rcx")
+OP(cmp_cmovae_add, "cmpq %%rdx, %%rcx\n cmovael (%%rdi), %%eax\n addq %%rcx, %%rcx")
 
 static uint64_t open_page[8];
 
@@ -95,7 +118,7 @@ static void run(const char *what, void (*f)(uint64_t *, uint64_t, uint64_t *, ui
         }
         mprotect(shut, PAGE, PROT_READ | PROT_WRITE);
         shut[0] = VALUE;
-        mprotect(shut, PAGE, PROT_READ);
+        mprotect(shut, PAGE, closed);
         faults = 0;
         there = 0xfff;
         a = rax;
@@ -120,5 +143,11 @@ int main(void) {
     RUN(shld_1, 0x80000000UL); RUN(shrd_1, 1);
     RUN(xadd, 3); RUN(cmpxchg, 0x80000003UL); RUN(lock_add, 3); RUN(lock_adc, 3); RUN(lock_inc, 3); RUN(lock_xadd, 3); RUN(lock_cmpxchg, 0x80000003UL);
     RUN(bts, 3); RUN(btr, 3); RUN(btc, 3); RUN(lock_bts, 3);
+    RUN(cmp_adc, 3); RUN(cmp_sbb, 3); RUN(cmp_adc_imm, 3); RUN(cmp_adc_q, 3); RUN(cmp_inc, 3); RUN(cmp_dec, 3); RUN(cmp_setc, 3); RUN(cmp_setae, 3); RUN(add_adc, 3);
+    closed = PROT_NONE;
+    RUN(cmp_adc_load, 3); RUN(cmp_sbb_load, 3); RUN(cmp_cmovb, 3); RUN(cmp_cmovae, 3); RUN(cmp_cmovl, 3);
+    RUN(cmp_cmovb_add, 3); RUN(cmp_cmovae_add, 3);
+    closed = PROT_READ;
+    RUN(cmp_adc_add, 3); RUN(cmp_setc_add, 3);
     return 0;
 }
