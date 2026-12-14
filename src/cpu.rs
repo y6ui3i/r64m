@@ -772,6 +772,12 @@ struct Run<'a> {
 /// Runs the instruction at RIP.
 pub fn step(c: &mut Cpu, m: &mut Mem) -> R<Step> {
     let rip = c.rip;
+    // The flags as the instruction finds them: put back if it faults (R275). An
+    // instruction that reads memory, works on it and writes it back has its
+    // flags worked out before the write, and a real CPU's fault leaves it not
+    // begun: a handler that opens the page and returns has it run again, and
+    // ADC, SBB, RCL and RCR are then to take the carry the program had.
+    let rflags = c.rflags;
     // Fewer than fifteen bytes may be there before memory that cannot be run; the
     // instruction faults only if it needs one of the missing ones.
     let (code, have) = m.code_at(rip);
@@ -805,6 +811,10 @@ pub fn step(c: &mut Cpu, m: &mut Mem) -> R<Step> {
                 if let Some((reg, rflags)) = run.kept {
                     (c.reg, c.rflags) = (reg, rflags);
                 }
+            }
+            Err(stop @ (Stop::Fault(_) | Stop::Divide | Stop::Protection | Stop::Undefined)) => {
+                c.rflags = rflags;
+                return Err(stop);
             }
             done => {
                 let (next, what) = done?;
@@ -1545,13 +1555,19 @@ impl Run<'_> {
                 self.sr(self.reg, osz, self.off);
             }
             0x8f => {
-                // The operand's address is worked out with RSP already moved.
+                // The operand's address is worked out with RSP already moved; if
+                // the instruction ends in a fault RSP is as it was (R275).
+                let sp = self.c.reg[RSP];
                 let v = self.pop(self.ssz())?;
-                self.modrm(0)?;
-                if self.reg & 7 != 0 {
-                    return Err(Stop::Undefined);
+                let done = match self.modrm(0) {
+                    Err(stop) => Err(stop),
+                    Ok(_) if self.reg & 7 != 0 => Err(Stop::Undefined),
+                    Ok(_) => self.rm_set(self.ssz(), v),
+                };
+                if done.is_err() {
+                    self.c.reg[RSP] = sp;
                 }
-                self.rm_set(self.ssz(), v)?;
+                done?;
             }
             // 90h alone is NOP (and PAUSE with F3h); with REX.B it is XCHG with R8.
             0x90 if self.rex & 1 == 0 => {}
@@ -1909,8 +1925,16 @@ impl Run<'_> {
                         self.modrm(0)?;
                         let (a, b) = (self.rm_get(w2)?, self.gr(self.reg, w2));
                         let r = self.alu(0, a, b, w2);
-                        self.sr(self.reg, w2, a);
-                        self.rm_set(w2, r)?;
+                        // Of memory the write comes first: if it faults the
+                        // register is to be as it was (R275). Of one register
+                        // with itself the sum is what is left.
+                        if self.md == 3 {
+                            self.sr(self.reg, w2, a);
+                            self.rm_set(w2, r)?;
+                        } else {
+                            self.rm_set(w2, r)?;
+                            self.sr(self.reg, w2, a);
+                        }
                     }
                     0xc7 => {
                         // CMPXCHG8B and, with a 64-bit operand size, CMPXCHG16B.
