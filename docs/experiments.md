@@ -303,6 +303,7 @@ number passes the file's last, a new file is begun.
 - R271: an access the host refused for its alignment is translated again with a barrier (2026-12-13)
 - R272: what numbers leaves to the interpreter as either CPU: packed conversions, roundings, ADDSUB, HADD, the packs, four moves (2026-12-14)
 - R273: a block that begins with a jump after a comparison of floats makes the host's flags again from the record (2026-12-14)
+- R274: the shuffles of four words and the shifts of memory by a constant are translated (2026-12-14)
 - R275: the flags are as they were when an instruction faults (2026-12-14)
 - R276: an instruction that reads the flags and may fault finds them in the record (2026-12-14)
 - R277: the case `process` waits for its signal without a window (2026-12-14)
