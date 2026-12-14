@@ -3518,6 +3518,213 @@ mod tests {
     }
 
     #[test]
+    fn shifts_by_a_registers_count_packs_doubling_moves_and_vzeroall() {
+        // R281.
+        const SHUT: u64 = DATA + 0x10_0000;
+        let fill = |c: &mut Cpu, seed: u64| {
+            c.reg[RSI] = DATA;
+            for i in 0..32 {
+                c.xmm[i] = telling(i as u64 + seed);
+                c.ymm[i] = telling(i as u64 + seed + 100);
+            }
+        };
+        let run = |code: &[u8], programs: &[u64], data: &[u8], set: &dyn Fn(&mut Cpu)| {
+            for check in [true, false] {
+                let mut m = guest(code, data);
+                let mut jit = Jit::new(check, 1).unwrap();
+                for &rip in programs {
+                    assert_eq!(translate(&m, rip, false).map(|b| b.starts.len()), Some(1), "at {:#x}", rip - CODE);
+                    both(&mut jit, &mut m, rip, set);
+                }
+                assert!(jit.stats.entered as usize >= programs.len());
+            }
+        };
+        let gather = |forms: Vec<Vec<u8>>| {
+            let (mut code, mut programs) = (Vec::new(), Vec::new());
+            for form in forms {
+                programs.push(CODE + code.len() as u64);
+                code.extend(form);
+                code.extend([0x0f, 0x05]);
+            }
+            (code, programs)
+        };
+        // The eight shifts by a count: legacy, of XMM1 by XMM3, by itself, of
+        // XMM9 by XMM11 and by 16 bytes of memory; behind VEX of 128 bits, and to
+        // a Haswell of 256, the count in XMM3, in the register written, in a
+        // high register and in memory at no multiple. The count is nothing, less
+        // than each width, each width, more, and more than 64 bits' low byte
+        // says; the 64 bits above it are not nothing.
+        let shifts = [0xd1u8, 0xd2, 0xd3, 0xe1, 0xe2, 0xf1, 0xf2, 0xf3];
+        let counts = [0u64, 1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 255, 256, 0x1_0000_0004, 1 << 63, u64::MAX];
+        for haswell in [false, true] {
+            crate::cpu::HASWELL_HERE.with(|h| h.set(haswell));
+            let mut forms = Vec::new();
+            for op in shifts {
+                forms.extend([vec![0x66, 0x0f, op, 0xcb], vec![0x66, 0x0f, op, 0xc9], vec![0x66, 0x45, 0x0f, op, 0xcb], vec![0x66, 0x0f, op, 0x4e, 0x10]]);
+                for long in [false, true] {
+                    if long && !haswell {
+                        continue;
+                    }
+                    for (reg, v, rm) in [(1, 2, Ok(3)), (1, 1, Ok(1)), (1, 3, Ok(3)), (9, 10, Ok(11)), (1, 2, Err(5)), (2, 2, Err(0x10))] {
+                        forms.push(vex3(1, 1, long, op, reg, v, rm));
+                    }
+                }
+            }
+            let (code, programs) = gather(forms);
+            for (i, &count) in counts.iter().enumerate() {
+                let mut data = vec![0x5au8; 64];
+                data[5..13].copy_from_slice(&count.to_le_bytes());
+                data[16..24].copy_from_slice(&count.to_le_bytes());
+                run(&code, &programs, &data, &|c| {
+                    fill(c, i as u64 * 3);
+                    // (XMM3 and XMM11 hold the count; XMM1 too, every other
+                    // time, for the forms that shift a register by itself.)
+                    (c.xmm[6], c.xmm[22]) = (count, count);
+                    if i % 2 == 1 {
+                        c.xmm[2] = count;
+                    }
+                });
+            }
+        }
+        // Said outright: psllq xmm1, xmm3 by 4; psrad by 40 leaves the signs;
+        // psrlw by 16 nothing; vpsrlq ymm1, ymm2, xmm3 by 1 moves all four.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let one = |form: &[u8], count: u64, value: [u64; 4]| {
+            let code = [form, &[0x0f, 0x05]].concat();
+            let (c, _) = checked(&code, &[], &|c| {
+                (c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3]) = (value[0], value[1], 0, 0);
+                (c.xmm[4], c.xmm[5], c.ymm[4], c.ymm[5]) = (value[0], value[1], value[2], value[3]);
+                (c.xmm[6], c.xmm[7]) = (count, 0xdead_beef);
+            });
+            [c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3]]
+        };
+        let value = [0x8000_0001_0000_00ff, 0x7fff_ffff_ffff_fff0, 0xffff_0000_8000_0002, 3];
+        assert_eq!(one(&[0x66, 0x0f, 0xf3, 0xcb], 4, value), [0x0000_0010_0000_0ff0, 0xffff_ffff_ffff_ff00, 0, 0]);
+        assert_eq!(one(&[0x66, 0x0f, 0xe2, 0xcb], 40, value), [0xffff_ffff_0000_0000, 0x0000_0000_ffff_ffff, 0, 0]);
+        assert_eq!(one(&[0x66, 0x0f, 0xd1, 0xcb], 16, value), [0, 0, 0, 0]);
+        assert_eq!(one(&vex3(1, 1, true, 0xd3, 1, 2, Ok(3)), 1, value), [0x4000_0000_8000_007f, 0x3fff_ffff_ffff_fff8, 0x7fff_8000_4000_0001, 1]);
+        assert_eq!(one(&vex3(1, 1, false, 0xd3, 1, 2, Ok(3)), 1, value), [0x4000_0000_8000_007f, 0x3fff_ffff_ffff_fff8, 0, 0]);
+        // Of 256 bits the count in memory is 16 bytes and no more: the last 16
+        // that may be read (a host's page is 16,384 bytes; nothing is after).
+        let code = [&vex3(1, 1, true, 0xf3, 1, 2, Err(0))[..], &[0x0f, 0x05]].concat();
+        let mut m = guest(&code, &[]);
+        m.map(SHUT, 16384, R | W).unwrap();
+        m.write_bytes(SHUT + 16384 - 16, &3u64.to_le_bytes()).unwrap();
+        let mut jit = Jit::new(true, 1).unwrap();
+        let c = both(&mut jit, &mut m, CODE, &|c| {
+            fill(c, 9);
+            c.reg[RSI] = SHUT + 16384 - 16;
+        });
+        assert_eq!((c.xmm[2], c.ymm[3], jit.stats.checked), (telling(4 + 9) << 3, telling(5 + 9 + 100) << 3, 1));
+
+        // The four packs of 256 bits, a Haswell's; the three doubling moves of
+        // 256 bits, an Ivy Bridge's too.
+        let packs: Vec<Vec<u8>> = [(1u8, 0x63u8), (1, 0x67), (1, 0x6b), (2, 0x2b)]
+            .iter()
+            .flat_map(|&(map, op)| [(1, 2, Ok(3)), (1, 1, Ok(3)), (1, 2, Ok(1)), (1, 1, Ok(1)), (9, 10, Ok(11)), (1, 2, Err(8)), (1, 1, Err(5))].map(|(reg, v, rm)| vex3(map, 1, true, op, reg, v, rm)))
+            .collect();
+        let doubling: Vec<Vec<u8>> = [(2u8, 0x12u8), (2, 0x16), (3, 0x12)]
+            .iter()
+            .flat_map(|&(pp, op)| [(1, Ok(3)), (1, Ok(1)), (9, Ok(11)), (1, Err(8)), (1, Err(5))].map(|(reg, rm)| vex3(1, pp, true, op, reg, 0, rm)))
+            .collect();
+        let data: Vec<u8> = (0..64u64).map(|i| (telling(i / 8 + 300) >> (8 * (i % 8))) as u8).collect();
+        for haswell in [false, true] {
+            crate::cpu::HASWELL_HERE.with(|h| h.set(haswell));
+            let forms = if haswell { [packs.clone(), doubling.clone()].concat() } else { doubling.clone() };
+            let (code, programs) = gather(forms);
+            for seed in [1, 40, 77, 123] {
+                run(&code, &programs, &data, &|c| fill(c, seed));
+            }
+        }
+        // Said outright, as a Haswell: vpackssdw ymm1, ymm2, ymm3 has in each
+        // half the four of YMM2's half and then the four of YMM3's, each cut to
+        // what 16 bits hold; vmovddup ymm1, ymm3 the even doubles twice,
+        // vmovsldup the even singles and vmovshdup the odd.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let regs = |c: &mut Cpu| {
+            (c.xmm[4], c.xmm[5], c.ymm[4], c.ymm[5]) = (0x0000_8000_0000_0001, 0xffff_7fff_ffff_ffff, 0x0001_0000_0000_7fff, 0x8000_0000_ffff_8000);
+            (c.xmm[6], c.xmm[7], c.ymm[6], c.ymm[7]) = (0x2222_2222_1111_1111, 0x4444_4444_3333_3333, 0x6666_6666_5555_5555, 0x8888_8888_7777_7777);
+        };
+        let made = |form: Vec<u8>| {
+            let code = [&form[..], &[0x0f, 0x05]].concat();
+            let (c, _) = checked(&code, &[], &regs);
+            assert_eq!(c.in_use, 6);
+            [c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3]]
+        };
+        let cut = |q: u64| {
+            let one = |d: u32| (d as i32).clamp(-32768, 32767) as u16 as u64;
+            one(q as u32) | one((q >> 32) as u32) << 16
+        };
+        let mut c = Cpu::new(CODE, DATA + 4096);
+        regs(&mut c);
+        let pack = |a: &[u64], b: &[u64]| [cut(a[0]) | cut(a[1]) << 32, cut(b[0]) | cut(b[1]) << 32];
+        let (low, high) = (pack(&c.xmm[4..6], &c.xmm[6..8]), pack(&c.ymm[4..6], &c.ymm[6..8]));
+        assert_eq!(low[0], 0x8000_ffff_7fff_0001);
+        assert_eq!(made(vex3(1, 1, true, 0x6b, 1, 2, Ok(3))), [low[0], low[1], high[0], high[1]]);
+        assert_eq!(made(vex3(1, 3, true, 0x12, 1, 0, Ok(3))), [0x2222_2222_1111_1111, 0x2222_2222_1111_1111, 0x6666_6666_5555_5555, 0x6666_6666_5555_5555]);
+        assert_eq!(made(vex3(1, 2, true, 0x12, 1, 0, Ok(3))), [0x1111_1111_1111_1111, 0x3333_3333_3333_3333, 0x5555_5555_5555_5555, 0x7777_7777_7777_7777]);
+        assert_eq!(made(vex3(1, 2, true, 0x16, 1, 0, Ok(3))), [0x2222_2222_2222_2222, 0x4444_4444_4444_4444, 0x6666_6666_6666_6666, 0x8888_8888_8888_8888]);
+
+        // VZEROALL, to either CPU: every register nothing, and a register kept
+        // from before it in the block is nothing after:
+        //   vmovups ymm1, [rsi]; vzeroall; vmovups [rsi + 32], ymm1; syscall
+        for haswell in [false, true] {
+            crate::cpu::HASWELL_HERE.with(|h| h.set(haswell));
+            let (c, _) = checked(&[0xc5, 0xfc, 0x77, 0x0f, 0x05], &[], &|c| fill(c, 5));
+            assert!(c.xmm.iter().chain(&c.ymm).all(|&x| x == 0));
+            let (c, m) = checked(&[0xc5, 0xfc, 0x10, 0x0e, 0xc5, 0xfc, 0x77, 0xc5, 0xfc, 0x11, 0x4e, 0x20, 0x0f, 0x05], &data, &|c| fill(c, 5));
+            assert!(c.xmm.iter().chain(&c.ymm).all(|&x| x == 0));
+            let mut there = [0xffu8; 32];
+            m.read_bytes(DATA + 32, &mut there).unwrap();
+            assert_eq!(there, [0; 32]);
+        }
+
+        // What begins no block: the shifts and the packs of 256 bits to an Ivy
+        // Bridge; to neither, a doubling move with a first source named,
+        // VZEROALL and VZEROUPPER with a prefix or a register named, and the
+        // shifts of the MMX registers (the same bytes without 66h).
+        let begun = |code: &[u8]| translate(&guest(code, &[]), CODE, false).is_some();
+        for haswell in [false, true] {
+            crate::cpu::HASWELL_HERE.with(|h| h.set(haswell));
+            for op in shifts {
+                assert!(begun(&[0x66, 0x0f, op, 0xcb]) && begun(&vex3(1, 1, false, op, 1, 2, Ok(3))), "{op:02x}");
+                assert_eq!(begun(&vex3(1, 1, true, op, 1, 2, Ok(3))), haswell, "{op:02x}");
+                assert!(!begun(&[0x0f, op, 0xcb]) && !begun(&vex3(1, 0, false, op, 1, 2, Ok(3))) && !begun(&vex3(1, 2, true, op, 1, 2, Ok(3))), "{op:02x}");
+            }
+            for form in &packs {
+                assert_eq!(begun(form), haswell, "{form:02x?}");
+            }
+            for form in &doubling {
+                let mut named = form.clone();
+                named[2] &= !0x08;
+                assert!(begun(form) && !begun(&named), "{form:02x?}");
+            }
+            assert!(begun(&[0xc5, 0xfc, 0x77]) && begun(&[0xc5, 0xf8, 0x77]));
+            for code in [[0xc5u8, 0xfd, 0x77], [0xc5, 0xfe, 0x77], [0xc5, 0xf4, 0x77], [0xc5, 0xf9, 0x77], [0xc5, 0xf0, 0x77]] {
+                assert!(!begun(&code), "{code:02x?}");
+            }
+        }
+        // Each at memory the guest has not: the fault is the guest's at the
+        // instruction, the registers and their upper halves as they were.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        for one in [vec![0x66, 0x0f, 0xf3, 0x0e], vex3(1, 1, false, 0xd2, 1, 2, Err(0)), vex3(1, 1, true, 0xe2, 1, 2, Err(0)), vex3(1, 1, true, 0x6b, 1, 2, Err(0)), vex3(1, 1, true, 0x63, 1, 1, Err(0)), vex3(1, 3, true, 0x12, 1, 0, Err(0)), vex3(1, 2, true, 0x16, 1, 0, Err(0))] {
+            let mut code = one.clone();
+            code.extend([0x0f, 0x05]);
+            for exact in [true, false] {
+                let mut m = guest(&code, &[0xaa; 4096]);
+                let mut jit = Jit::new(exact, 1).unwrap();
+                let mut c = Cpu::new(CODE, DATA + 4096);
+                c.reg[RSI] = DATA + 16384;
+                (c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3], c.xmm[4], c.ymm[4]) = (1, 2, 3, 4, 5, 6);
+                let Event::Stop(stop) = jit.run(&mut c, &mut m) else { panic!("it went on") };
+                assert_eq!(stop, Stop::Fault(crate::mem::Fault::at(c.reg[RSI], Access::Read)), "{one:02x?}");
+                assert_eq!((c.rip, c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3], c.xmm[4], c.ymm[4]), (CODE, 1, 2, 3, 4, 5, 6), "{one:02x?}");
+            }
+        }
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
+    #[test]
     fn counts_of_zeros_as_a_haswell() {
         // TZCNT and LZCNT (R240) of EBX and RBX into EAX and RAX, of a register into
         // itself, of memory; each under every condition. The thread is a Haswell.
