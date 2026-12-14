@@ -502,6 +502,13 @@ fn is_ymm_across(op: u16) -> bool {
     matches!(op, 0x216 | 0x236 | 0x300 | 0x301)
 }
 
+/// The masked moves (R280), behind VEX alone and with memory: VMASKMOVPS and
+/// VMASKMOVPD from memory (2Ch, 2Dh) and to it (2Eh, 2Fh), AVX's; VPMASKMOVD and
+/// VPMASKMOVQ from it (8Ch) and to it (8Eh), a Haswell's, W saying quads.
+fn is_masked_move(op: u16) -> bool {
+    matches!(op, 0x22c..=0x22f | 0x28c | 0x28e)
+}
+
 /// 128 bits of memory to both halves, of 256 bits alone (R262): VBROADCASTF128
 /// (AVX's) and VBROADCASTI128 (AVX2's).
 fn is_ymm_twice(op: u16) -> bool {
@@ -795,7 +802,9 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
                 // (R269: the masks of signs and the compares of floats; the
                 // blends of floats by a byte and VPERMILPS by one.)
                 || matches!(op, 0x150 | 0x1c2) && pp < 2
-                || matches!(op, 0x30c | 0x30d | 0x304) && pp == 1;
+                || matches!(op, 0x30c | 0x30d | 0x304) && pp == 1
+                // (R280: the masked moves of floats.)
+                || matches!(op, 0x22c..=0x22f) && pp == 1;
             // (R257: those that are each half's, the halves of whole numbers and
             // VPERM2I128.)
             // (R258: the FMAs of every element, and the blend of bytes.)
@@ -808,7 +817,9 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
                 // (R268: the permutes across the halves.)
                 || is_ymm_across(op) && pp == 1
                 // (R269: VPBLENDD.)
-                || op == 0x302 && pp == 1;
+                || op == 0x302 && pp == 1
+                // (R280: the masked moves of whole numbers.)
+                || matches!(op, 0x28c | 0x28e) && pp == 1;
             if !(avx || avx2 && crate::cpu::haswell()) {
                 return None;
             }
@@ -824,7 +835,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             let len = at;
             return Some(Ins { op, len, size: 32, rex: false, reg: 0, rm: Rm::Reg(0), imm: 0, seg: 0, pre: 0, vex: false, v: 0, long: false });
         }
-        if !(general || is_vex(op) || op == 0x304 || (is_broadcast(op) || is_fma(op) || is_fma_packed(op) || op == 0x302) && crate::cpu::haswell() || long && (is_ymm_own(op) || is_ymm_half(op) || is_ymm_twice(op) || is_ymm_across(op) || op == 0x346)) {
+        if !(general || is_vex(op) || op == 0x304 || (is_broadcast(op) || is_fma(op) || is_fma_packed(op) || op == 0x302) && crate::cpu::haswell() || long && (is_ymm_own(op) || is_ymm_half(op) || is_ymm_twice(op) || is_ymm_across(op) || op == 0x346) || is_masked_move(op) && (op < 0x280 || crate::cpu::haswell())) {
             return None;
         }
         // (The permutes across the halves are of 256 bits alone; the two by a
@@ -837,7 +848,8 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
         // register); before any other it is the interpreter's.
         if !general && b == 0xc4 && last & 0x80 != 0 {
             // (And an FMA's, where it says doubles: R248.)
-            if !(matches!(op, 0x12a | 0x12c | 0x16e | 0x300 | 0x301) || op == 0x17e && last & 3 == 1 || is_fma(op) || is_fma_packed(op)) {
+            // (And VPMASKMOV's, where it says quads: R280.)
+            if !(matches!(op, 0x12a | 0x12c | 0x16e | 0x300 | 0x301 | 0x28c | 0x28e) || op == 0x17e && last & 3 == 1 || is_fma(op) || is_fma_packed(op)) {
                 return None;
             }
             rex |= 8;
@@ -1047,6 +1059,8 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             0x218 | 0x219 => matches!(ins.rm, Rm::Mem { .. }) || crate::cpu::haswell(),
             // VBROADCASTF128 and VBROADCASTI128 are from memory alone.
             0x21a | 0x25a => matches!(ins.rm, Rm::Mem { .. }),
+            // The masked moves are with memory alone (R280).
+            op if is_masked_move(op) => matches!(ins.rm, Rm::Mem { .. }),
             _ => true,
         };
         // Behind VEX: 66h for all but the two moves; a register in vvvv only where
@@ -2562,6 +2576,80 @@ impl Emit<'_> {
         self.mark_upper(true);
     }
 
+    /// A masked move (R280), of 128 bits or of 256: the elements whose top bit is
+    /// set in the first source's are moved.
+    ///
+    /// From memory: the whole width is read into the host's own registers (a fault
+    /// there has changed nothing, and the interpreter reads only what the mask
+    /// names), and what the mask does not name is made zero.
+    ///
+    /// To memory: one element at a time behind a test of its mask's top bit, by
+    /// general registers (T2 the mask's 64 bits, T3 the register's, T0 the
+    /// address), so that nothing is written where the mask names nothing and an
+    /// ordered block's stores are ordered ones. Where the whole width lies across
+    /// two of the guest's pages the instruction is the interpreter's: within one
+    /// page every store can be made or none, and a fault finds nothing written.
+    fn masked(&mut self, ins: &Ins) {
+        let (reg, v) = (ins.reg, ins.v);
+        let Rm::Mem { base, index, disp } = ins.rm else { unreachable!("a masked move is with memory") };
+        let store = matches!(ins.op, 0x22e | 0x22f | 0x28e);
+        let quads = if ins.op >= 0x280 { ins.size == 64 } else { ins.op & 1 == 1 };
+        let (lane, top) = if quads { (Lane::D, 63) } else { (Lane::S, 31) };
+        let a = self.address(base, index, disp);
+        if !store {
+            if ins.long {
+                self.pair(a, V0, V1);
+            } else {
+                self.fmem(FpSize::Q, true, V0, a);
+            }
+            self.put(a64::vshift(VShift::Sshr, lane, V2, v, top));
+            self.put(a64::vlogic(VLogic::And, V0, V0, V2));
+            if ins.long {
+                self.upper(true, V2, v);
+                self.put(a64::vshift(VShift::Sshr, lane, V2, V2, top));
+                self.put(a64::vlogic(VLogic::And, V1, V1, V2));
+                self.upper(false, V1, reg);
+                self.mark_upper(true);
+            }
+            self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+            return;
+        }
+        let halves = if ins.long { 2 } else { 1 };
+        let (at, n) = self.now;
+        self.put(a64::arith_imm(true, false, false, T0, a, 16 * halves - 1, false));
+        self.put(a64::logic(true, Logic::Eor, T0, T0, a));
+        self.put(a64::lsr(true, T0, T0, 12));
+        self.bails.push((self.w.len(), at, n));
+        self.put(a64::cbz(true, true, T0, 0));
+        for h in 0..halves {
+            let (mask, from) = if h == 0 {
+                (v, reg)
+            } else {
+                self.upper(true, V0, v);
+                self.upper(true, V1, reg);
+                (V0, V1)
+            };
+            for q in 0..2 {
+                self.put(if q == 0 { a64::fmov_from_fp(true, T2, mask) } else { a64::high_to(T2, mask) });
+                self.put(if q == 0 { a64::fmov_from_fp(true, T3, from) } else { a64::high_to(T3, from) });
+                let first = 16 * h + 8 * q;
+                // The elements of this 64 bits: one of 64, or two of 32 (the upper
+                // moved down once the lower is stored).
+                let elements: &[(u32, u32)] = if quads { &[(63, 0)] } else { &[(31, 0), (63, 4)] };
+                for &(bit, more) in elements {
+                    let skip = self.w.len();
+                    self.put(0);
+                    if more != 0 {
+                        self.put(a64::lsr(true, T3, T3, 32));
+                    }
+                    self.put(a64::arith_imm(true, false, false, T0, a, first + more, false));
+                    self.mem(if quads { Size::X } else { Size::W }, Op::Store, T3, T0);
+                    self.w[skip] = a64::tbz(T2, bit, (self.w.len() - skip) as i32);
+                }
+            }
+        }
+    }
+
     /// The upper half of YMM register `i`, into the host's `rt` or from it. From
     /// the CPU's record the first time in a block, and after that from the
     /// register of the host's it is kept in (R264); a store is to both.
@@ -3284,6 +3372,7 @@ impl Emit<'_> {
         if ins.long {
             self.vex = false;
             match ins.op {
+                op if is_masked_move(op) => self.masked(ins),
                 op if is_ymm_float(op) => self.ymm_float(ins, at, n),
                 op if is_ymm_lane(op) => self.ymm_lane(ins),
                 op if is_ymm_half(op) => self.ymm_half(ins),
@@ -3316,6 +3405,13 @@ impl Emit<'_> {
         let double = pre == 3;
         let low = if double { FpSize::D } else { FpSize::S };
         match ins.op {
+            // The masked moves (R280); a store writes no register.
+            op if is_masked_move(op) => {
+                if matches!(op, 0x22e | 0x22f | 0x28e) {
+                    written = None;
+                }
+                self.masked(ins);
+            }
             // Into a register: all of it, or the low element (from a register the
             // rest of the one written is kept; from memory it is zero).
             0x110 | 0x128 | 0x16f => match (ins.rm, ins.op == 0x110 && pre >= 2) {

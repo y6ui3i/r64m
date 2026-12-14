@@ -3303,6 +3303,221 @@ mod tests {
     }
 
     #[test]
+    fn masked_moves() {
+        // R280. VMASKMOVPS and VMASKMOVPD from memory and to it (an Ivy Bridge's
+        // too), VPMASKMOVD and VPMASKMOVQ (a Haswell's): of 128 and of 256 bits,
+        // the mask the register written, another, a high one; at four distances,
+        // two of them no multiple of anything. By blocks checked, by blocks
+        // joined, and by ordered blocks; with masks of every kind, with every
+        // element named and with none.
+        const SHUT: u64 = DATA + 0x10_0000;
+        let data: Vec<u8> = (0..4096u64).map(|i| (telling(i / 8 + 500) >> (8 * (i % 8))) as u8).collect();
+        let with_w = |mut code: Vec<u8>| {
+            code[2] |= 0x80;
+            code
+        };
+        for haswell in [false, true] {
+            crate::cpu::HASWELL_HERE.with(|h| h.set(haswell));
+            let (mut code, mut programs) = (Vec::new(), Vec::new());
+            for long in [false, true] {
+                for (reg, v) in [(1, 2), (1, 1), (9, 10), (2, 1)] {
+                    for at in [0u8, 8, 5, 0x3b] {
+                        let mut forms: Vec<Vec<u8>> = [0x2c, 0x2d, 0x2e, 0x2f].iter().map(|&op| vex3(2, 1, long, op, reg, v, Err(at))).collect();
+                        if haswell {
+                            for op in [0x8c, 0x8e] {
+                                forms.push(vex3(2, 1, long, op, reg, v, Err(at)));
+                                forms.push(with_w(vex3(2, 1, long, op, reg, v, Err(at))));
+                            }
+                        }
+                        for form in forms {
+                            programs.push(CODE + code.len() as u64);
+                            code.extend(form);
+                            code.extend([0x0f, 0x05]);
+                        }
+                    }
+                }
+            }
+            for (check, ordered) in [(true, false), (false, false), (false, true)] {
+                let mut m = guest(&code, &data);
+                let mut jit = Jit::new(check, 1).unwrap();
+                jit.ordered = ordered;
+                for kind in 0..5u64 {
+                    for &rip in &programs {
+                        assert_eq!(translate(&m, rip, ordered).map(|b| b.starts.len()), Some(1), "at {:#x}", rip - CODE);
+                        both(&mut jit, &mut m, rip, &|c| {
+                            c.reg[RSI] = DATA + 64;
+                            for i in 0..32 {
+                                c.xmm[i] = telling(i as u64 + 7 * kind);
+                                c.ymm[i] = telling(i as u64 + 7 * kind + 100);
+                            }
+                            // Every element named, and none.
+                            for i in [2, 3, 4, 5, 20, 21] {
+                                match kind {
+                                    3 => (c.xmm[i], c.ymm[i]) = (c.xmm[i] | 0x8000_0000_8000_0000, c.ymm[i] | 0x8000_0000_8000_0000),
+                                    4 => (c.xmm[i], c.ymm[i]) = (c.xmm[i] & 0x7fff_ffff_7fff_ffff, c.ymm[i] & 0x7fff_ffff_7fff_ffff),
+                                    _ => {}
+                                }
+                            }
+                        });
+                    }
+                }
+                assert!(jit.stats.entered as usize >= 5 * programs.len());
+            }
+        }
+        // Said outright. vmaskmovps ymm1, ymm2, [rsi] with the singles 0, 3 and 5
+        // named has those of memory and nothing in the rest; of 128 bits the
+        // upper half is nothing after.
+        let word = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+        let mask = |c: &mut Cpu| (c.xmm[4], c.xmm[5], c.ymm[4], c.ymm[5]) = (0x7fff_ffff_8000_0000, 0x8000_0000_0000_0001, 0xffff_ffff_7fff_ffff, 0x7000_0000_7000_0000);
+        let mut code = vex3(2, 1, true, 0x2c, 1, 2, Err(0));
+        code.extend([0x0f, 0x05]);
+        let (c, _) = checked(&code, &data, &|c| {
+            c.reg[RSI] = DATA;
+            mask(c);
+        });
+        assert_eq!([c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3]], [word(0) & 0xffff_ffff, word(8) & !0xffff_ffff, word(16) & !0xffff_ffff, 0]);
+        assert_eq!(c.in_use, 6);
+        let mut code = vex3(2, 1, false, 0x2c, 1, 2, Err(0));
+        code.extend([0x0f, 0x05]);
+        let (c, _) = checked(&code, &data, &|c| {
+            c.reg[RSI] = DATA;
+            mask(c);
+            (c.ymm[2], c.ymm[3]) = (5, 6);
+        });
+        assert_eq!([c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3]], [word(0) & 0xffff_ffff, word(8) & !0xffff_ffff, 0, 0]);
+        // vmaskmovpd [rsi + 8], ymm2, ymm1 with the doubles 1 and 2 named writes
+        // those two of YMM1 and not a byte beside them.
+        let mut code = vex3(2, 1, true, 0x2f, 1, 2, Err(8));
+        code.extend([0x0f, 0x05]);
+        let (_, m) = checked(&code, &data, &|c| {
+            c.reg[RSI] = DATA;
+            mask(c);
+            (c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3]) = (11, 12, 13, 14);
+        });
+        let mut there = [0u8; 48];
+        m.read_bytes(DATA, &mut there).unwrap();
+        let after: Vec<u64> = there.chunks(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
+        assert_eq!(after, [word(0), word(8), 12, 13, word(32), word(40)]);
+        // And vmaskmovps [rsi + 8], ymm2, ymm1 the singles 0, 3 and 5.
+        let mut code = vex3(2, 1, true, 0x2e, 1, 2, Err(8));
+        code.extend([0x0f, 0x05]);
+        let (_, m) = checked(&code, &data, &|c| {
+            c.reg[RSI] = DATA;
+            mask(c);
+            (c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3]) = (0x2222_2222_1111_1111, 0x4444_4444_3333_3333, 0x6666_6666_5555_5555, 0x8888_8888_7777_7777);
+        });
+        m.read_bytes(DATA, &mut there).unwrap();
+        let after: Vec<u64> = there.chunks(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
+        let (low, high) = (0xffff_ffffu64, !0xffff_ffffu64);
+        assert_eq!(after, [word(0), word(8) & high | 0x1111_1111, word(16) & low | 0x4444_4444 << 32, word(24) & low | 0x6666_6666 << 32, word(32), word(40)]);
+
+        // What begins no block: between registers, the floats' with W, without
+        // 66h, the legacy bytes; and VPMASKMOV to a CPU that is no Haswell.
+        let begun = |code: &[u8]| translate(&guest(code, &[]), CODE, false).is_some();
+        for haswell in [false, true] {
+            crate::cpu::HASWELL_HERE.with(|h| h.set(haswell));
+            for op in [0x2c, 0x2d, 0x2e, 0x2f, 0x8c, 0x8e] {
+                for long in [false, true] {
+                    assert_eq!(begun(&vex3(2, 1, long, op, 1, 2, Err(0))), op < 0x80 || haswell, "{op:02x}");
+                    assert_eq!(begun(&with_w(vex3(2, 1, long, op, 1, 2, Err(0)))), op >= 0x80 && haswell, "{op:02x} with W");
+                    assert!(!begun(&vex3(2, 1, long, op, 1, 2, Ok(3))), "{op:02x} between registers");
+                    assert!(!begun(&vex3(2, 0, long, op, 1, 2, Err(0))), "{op:02x} without 66h");
+                    assert!(!begun(&vex3(2, 2, long, op, 1, 2, Err(0))), "{op:02x} with F3h");
+                }
+                assert!(!begun(&[0x66, 0x0f, 0x38, op, 0x0e]), "{op:02x} without VEX");
+            }
+        }
+
+        // At the end of what is mapped, where nothing is mapped, and where
+        // nothing may be written (a host's page is 16,384 bytes; nothing is
+        // after this one): by the interpreter and by blocks the same fault or
+        // none, the same registers and the same memory. `named` is which of the
+        // eight singles' top bits are set in the mask.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let outcome = |form: &[u8], named: u8, rsi: u64, shut: bool, by_blocks: bool| {
+            let code = [form, &[0x0f, 0x05]].concat();
+            let mut m = guest(&code, &data);
+            m.map(SHUT, 16384, R | W).unwrap();
+            m.write_bytes(SHUT + 16384 - 4096, &data).unwrap();
+            if shut {
+                m.protect(SHUT, 16384, R).unwrap();
+            }
+            let mut c = Cpu::new(CODE, DATA + 4096);
+            c.reg[RSI] = rsi;
+            for i in 0..32 {
+                c.xmm[i] = telling(i as u64 + 900) & 0x7fff_ffff_7fff_ffff;
+                c.ymm[i] = telling(i as u64 + 950) & 0x7fff_ffff_7fff_ffff;
+            }
+            for e in (0..8).filter(|e| named >> e & 1 != 0) {
+                let half = if e < 4 { &mut c.xmm } else { &mut c.ymm };
+                half[4 + (e % 4) / 2] |= 1 << (31 + 32 * (e % 2));
+            }
+            let stop = if by_blocks {
+                let mut jit = Jit::new(false, 1).unwrap();
+                let stop = match jit.run(&mut c, &mut m) {
+                    Event::Syscall => None,
+                    Event::Stop(stop) => Some(stop),
+                    _ => panic!("{form:02x?}: neither a fault nor the end"),
+                };
+                assert!(jit.stats.entered >= 1, "{form:02x?}");
+                cpu::settle(&mut c);
+                stop
+            } else {
+                loop {
+                    match cpu::step(&mut c, &mut m) {
+                        Ok(Step::Syscall) => break None,
+                        Ok(_) => {}
+                        Err(stop) => break Some(stop),
+                    }
+                }
+            };
+            m.protect(SHUT, 16384, R | W).unwrap();
+            let mut there = vec![0u8; 16384];
+            m.read_bytes(SHUT, &mut there).unwrap();
+            (stop, c.rip, [c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3]], there)
+        };
+        let mut forms: Vec<(Vec<u8>, bool)> = Vec::new();
+        for long in [false, true] {
+            for op in [0x2c, 0x2d, 0x2e, 0x2f, 0x8c, 0x8e] {
+                forms.push((vex3(2, 1, long, op, 1, 2, Err(0)), long));
+                if op >= 0x80 {
+                    forms.push((with_w(vex3(2, 1, long, op, 1, 2, Err(0))), long));
+                }
+            }
+        }
+        for (form, long) in &forms {
+            let store = matches!(form[3], 0x2e | 0x2f | 0x8e);
+            let width = if *long { 32 } else { 16 };
+            // (Which singles lie past the end: the upper half of them.)
+            let past = if *long { 0xf0u8 } else { 0x0c };
+            // (The last two lie across two of the guest's pages; the two before
+            // them within one, at no multiple of anything.)
+            for (rsi, shut) in [(SHUT + 16384 - width / 2, false), (SHUT + 16384, false), (SHUT + 16384 - 64, true), (SHUT + 8192 + 21, false), (SHUT + 8192 + 21, true), (SHUT + 16384 - 4096 - 12, false), (SHUT + 16384 - 4096 - 12, true)] {
+                for named in [0u8, 0x03, 0x0f, 0x0c, 0x30, 0xc0, 0xc3, 0xff, 0x55, 0xaa] {
+                    let alone = outcome(form, named, rsi, shut, false);
+                    let blocks = outcome(form, named, rsi, shut, true);
+                    assert_eq!(alone, blocks, "{form:02x?}, named {named:#x}, at {rsi:#x}, shut {shut}");
+                    // A fault leaves the registers and memory as they were.
+                    if alone.0.is_some() {
+                        assert_eq!((alone.1, &alone.3[16384 - 4096..]), (CODE, &data[..]), "{form:02x?}, named {named:#x}");
+                        assert!(alone.3[..16384 - 4096].iter().all(|&b| b == 0), "{form:02x?}, named {named:#x}");
+                    }
+                    // Nothing named is no fault anywhere; and at the end of
+                    // what is mapped, nothing named past it is none.
+                    let live = if *long { named } else { named & 0x0f };
+                    if live == 0 || rsi == SHUT + 16384 - width / 2 && live & past == 0 {
+                        assert_eq!(alone.0, None, "{form:02x?}, named {named:#x}, at {rsi:#x}");
+                    }
+                    if !store && shut {
+                        assert_eq!(alone.0, None, "{form:02x?}: a load of what may be read");
+                    }
+                }
+            }
+        }
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
+    #[test]
     fn counts_of_zeros_as_a_haswell() {
         // TZCNT and LZCNT (R240) of EBX and RBX into EAX and RAX, of a register into
         // itself, of memory; each under every condition. The thread is a Haswell.

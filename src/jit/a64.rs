@@ -336,6 +336,12 @@ pub fn tbnz_top(rt: u8, words: i32) -> u32 {
     0xb7f8_0000 | (words as u32 & 0x3fff) << 5 | r(rt)
 }
 
+/// A jump by `words` if bit `bit` of a register is clear.
+pub fn tbz(rt: u8, bit: u32, words: i32) -> u32 {
+    debug_assert!(bit < 64 && (-(1 << 13)..1 << 13).contains(&words));
+    0x3600_0000 | (bit >> 5) << 31 | (bit & 31) << 19 | (words as u32 & 0x3fff) << 5 | r(rt)
+}
+
 pub fn br(rn: u8) -> u32 {
     0xd61f_0000 | r(rn) << 5
 }
@@ -1315,11 +1321,15 @@ mod tests {
             (fmax_across(false, 18, 16), 0x6e30fa12, "fmaxv s18, v16.4s"),
             (vshift(VShift::Sshr, Lane::D, 16, 5, 63), 0x4f4104b0, "sshr v16.2d, v5.2d, #63"),
             (vshift(VShift::Sshr, Lane::B, 16, 0, 7), 0x4f090410, "sshr v16.16b, v0.16b, #7"),
+            // (Apple clang, 2026-12-14.)
+            (tbz(25, 63, 2), 0xb6f80059, "tbz x25, #63, .+8"),
+            (tbz(25, 31, 4), 0x36f80099, "tbz w25, #31, .+16"),
+            (tbz(26, 63, 10), 0xb6f8015a, "tbz x26, #63, .+40"),
         ];
         for (ours, theirs, name) in cases {
             assert_eq!(ours, theirs, "{name}: {ours:08x}, the assembler {theirs:08x}");
         }
-        assert_eq!(cases.len(), 381);
+        assert_eq!(cases.len(), 384);
     }
 
     #[test]
