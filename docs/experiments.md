@@ -307,3 +307,4 @@ number passes the file's last, a new file is begun.
 - R275: the flags are as they were when an instruction faults (2026-12-14)
 - R276: an instruction that reads the flags and may fault finds them in the record (2026-12-14)
 - R277: the case `process` waits for its signal without a window (2026-12-14)
+- R278: MOVBE is translated (2026-12-14)
