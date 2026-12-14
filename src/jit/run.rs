@@ -4205,6 +4205,98 @@ mod tests {
     }
 
     #[test]
+    fn an_instruction_that_faults_at_its_write_changes_nothing() {
+        // R275. Each instruction that writes memory, where memory may be read
+        // and not written: the interpreter's fault leaves the flags, every
+        // register and memory as they were, from all six flags set and from
+        // none. And by a block: the same.
+        const SHUT: u64 = DATA + 0x10_0000;
+        const VALUE: u64 = 0x8000_0001_8000_0003;
+        let cases: &[(&str, &[u8])] = &[
+            ("add [rdi], eax", &[0x01, 0x07]), ("or", &[0x09, 0x07]), ("adc", &[0x11, 0x07]), ("sbb", &[0x19, 0x07]),
+            ("and", &[0x21, 0x07]), ("sub", &[0x29, 0x07]), ("xor", &[0x31, 0x07]),
+            ("add [rdi], 5", &[0x83, 0x07, 5]), ("adc [rdi], 5", &[0x83, 0x17, 5]), ("sub [rdi], 5", &[0x83, 0x2f, 5]), ("and [rdi], 5", &[0x83, 0x27, 5]),
+            ("add of 8 bits", &[0x00, 0x07]), ("add of 16", &[0x66, 0x01, 0x07]), ("add of 64", &[0x48, 0x01, 0x07]), ("adc of 64", &[0x48, 0x11, 0x07]),
+            ("inc", &[0xff, 0x07]), ("dec", &[0xff, 0x0f]), ("inc of 8 bits", &[0xfe, 0x07]), ("neg", &[0xf7, 0x1f]), ("not", &[0xf7, 0x17]),
+            ("shl by 1", &[0xd1, 0x27]), ("shr by 1", &[0xd1, 0x2f]), ("sar by 1", &[0xd1, 0x3f]), ("shl by 3", &[0xc1, 0x27, 3]), ("shr by cl", &[0xd3, 0x2f]), ("shr of 8 bits", &[0xd0, 0x2f]), ("shr of 64", &[0x48, 0xd1, 0x2f]),
+            ("rol by 1", &[0xd1, 0x07]), ("ror by 3", &[0xc1, 0x0f, 3]), ("rcl by 1", &[0xd1, 0x17]), ("rcr by 1", &[0xd1, 0x1f]),
+            ("shld by 3", &[0x0f, 0xa4, 0x07, 3]), ("shrd by 3", &[0x0f, 0xac, 0x07, 3]), ("shld by cl", &[0x0f, 0xa5, 0x07]),
+            ("xadd [rdi], edx", &[0x0f, 0xc1, 0x17]), ("xadd of 8 bits", &[0x0f, 0xc0, 0x17]), ("cmpxchg", &[0x0f, 0xb1, 0x17]), ("cmpxchg, not the same", &[0x0f, 0xb1, 0x0f]),
+            ("lock add", &[0xf0, 0x01, 0x07]), ("lock adc", &[0xf0, 0x11, 0x07]), ("lock inc", &[0xf0, 0xff, 0x07]), ("lock xadd", &[0xf0, 0x0f, 0xc1, 0x17]), ("lock cmpxchg", &[0xf0, 0x0f, 0xb1, 0x17]),
+            ("lock cmpxchg, not the same", &[0xf0, 0x0f, 0xb1, 0x0f]), ("lock neg", &[0xf0, 0xf7, 0x1f]),
+            ("bts", &[0x0f, 0xab, 0x0f]), ("btr", &[0x0f, 0xb3, 0x0f]), ("btc", &[0x0f, 0xbb, 0x0f]), ("bts by 4", &[0x0f, 0xba, 0x2f, 4]), ("lock bts", &[0xf0, 0x0f, 0xab, 0x0f]),
+            ("xchg", &[0x87, 0x07]), ("mov", &[0x89, 0x07]), ("movsd", &[0xa5]), ("stosd", &[0xab]), ("rep movsq", &[0xf3, 0x48, 0xa5]), ("rep stosb", &[0xf3, 0xaa]),
+            ("cmpxchg8b", &[0x0f, 0xc7, 0x0f]), ("cmpxchg16b", &[0x48, 0x0f, 0xc7, 0x0f]),
+            ("setc [rdi]", &[0x0f, 0x92, 0x07]), ("pop [rdi]", &[0x8f, 0x07]), ("movnti", &[0x0f, 0xc3, 0x07]),
+            // With RSP where nothing may be written.
+            ("push rax", &[0x50]), ("push 5", &[0x6a, 0x05]), ("push [rsi]", &[0xff, 0x36]), ("call rsi", &[0xff, 0xd6]), ("call +0", &[0xe8, 0, 0, 0, 0]), ("pushfq", &[0x9c]),
+        ];
+        for &(name, one) in cases {
+            let on_stack = matches!(one[0], 0x50 | 0x6a | 0x9c | 0xe8) || one == [0xff, 0x36] || one == [0xff, 0xd6];
+            let mut code = one.to_vec();
+            code.extend([0x0f, 0x05]);
+            for flags in [0x8d5u64, 0] {
+                for by_blocks in [false, true] {
+                    let mut m = guest(&code, &[0x33; 64]);
+                    m.map(SHUT, 4096, R | W).unwrap();
+                    m.write_bytes(SHUT, &VALUE.to_le_bytes()).unwrap();
+                    m.write_bytes(SHUT + 8, &0x1111_2222_3333_4444u64.to_le_bytes()).unwrap();
+                    m.protect(SHUT, 4096, R).unwrap();
+                    let mut c = Cpu::new(CODE, DATA + 4096);
+                    for r in 0..16 {
+                        c.reg[r] = 0x0101_0101_0101_0101 * (r as u64 + 2);
+                    }
+                    // EDX:EAX is what CMPXCHG and its two find there; RCX is small,
+                    // a count and a bit's number.
+                    (c.reg[RAX], c.reg[RDX], c.reg[crate::cpu::RCX], c.reg[crate::cpu::RDI], c.reg[RSI]) = (0x8000_0003, 0x8000_0001, 3, SHUT, DATA);
+                    if name.ends_with("not the same") {
+                        c.reg[RAX] = 77;
+                    }
+                    c.reg[crate::cpu::RSP] = if on_stack { SHUT + 4096 } else { DATA + 2048 };
+                    if one == [0x8f, 0x07] {
+                        m.write_bytes(DATA + 2048, &5u64.to_le_bytes()).unwrap();
+                    }
+                    c.rflags = 0x202 | flags;
+                    let before = (c.reg, c.rflags, c.rip);
+                    let stop = if by_blocks {
+                        let mut jit = Jit::new(false, 1).unwrap();
+                        let Event::Stop(stop) = jit.run(&mut c, &mut m) else { panic!("{name}: it went on") };
+                        cpu::settle(&mut c);
+                        stop
+                    } else {
+                        cpu::step(&mut c, &mut m).expect_err(name)
+                    };
+                    let Stop::Fault(f) = stop else { panic!("{name}: {stop:?}") };
+                    assert_eq!(f.access, Access::Write, "{name}");
+                    assert_eq!(c.rip, before.2, "{name}: RIP");
+                    assert_eq!(c.rflags & 0x8d5, flags, "{name} from {flags:#x}, by blocks {by_blocks}: the flags");
+                    for r in 0..16 {
+                        assert_eq!(c.reg[r], before.0[r], "{name}, by blocks {by_blocks}: register {r}");
+                    }
+                    let mut there = [0u8; 16];
+                    m.read_bytes(SHUT, &mut there).unwrap();
+                    assert_eq!(u64::from_le_bytes(there[..8].try_into().unwrap()), VALUE, "{name}: memory");
+                }
+            }
+        }
+        // And where memory may be written the two that were mended do what they
+        // did: pop [rdi] moves RSP and writes what was there; xadd [rdi], edx
+        // leaves the sum in memory and what memory held in the register, and of
+        // a register with itself (xadd edx, edx) the sum.
+        let code = [0x8f, 0x07, 0x0f, 0xc1, 0x57, 0x08, 0x0f, 0xc1, 0xd2, 0x0f, 0x05];
+        let mut m = guest(&code, &[0x33; 64]);
+        let mut c = Cpu::new(CODE, DATA + 4096);
+        (c.reg[crate::cpu::RDI], c.reg[crate::cpu::RSP], c.reg[RDX]) = (DATA + 16, DATA, 5);
+        while cpu::step(&mut c, &mut m).unwrap() != Step::Syscall {}
+        let mut there = [0u8; 16];
+        m.read_bytes(DATA + 16, &mut there).unwrap();
+        assert_eq!(c.reg[crate::cpu::RSP], DATA + 8);
+        assert_eq!(there[..8], [0x33; 8]);
+        assert_eq!(u32::from_le_bytes(there[8..12].try_into().unwrap()), 0x3333_3338);
+        assert_eq!(c.reg[RDX], 0x6666_6666);
+    }
+
+    #[test]
     fn conversions_roundings_sums_of_neighbours_packs_and_halves() {
         // R272. CVTPS2PD and CVTPD2PS; the roundings in every way the host has;
         // ADDSUB and HADD of doubles and singles; the four packs; MOVDDUP,

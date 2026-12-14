@@ -36,6 +36,94 @@ store of 8 over the edge onto read only: signal 11, code 2, at +4096
 opened by the handler 1 times; the store's first half 4 of 4, second half 4 of 4
 a page closed again in the middle of a loop that writes it: opened 2 times, last byte 1
 ? 0
+# The flags when an instruction that reads memory, works on it and writes it back
+# faults at the write (R275): they are the flags it began with, and the
+# instruction run again after the handler opened the page takes the carry the
+# program had (hal, 2026-12-14).
+$c flags_at_a_fault
+add from 8d5: 1 fault, flags there 8d5, after 084, memory 8000000180000006, rax 3
+add from 000: 1 fault, flags there 000, after 084, memory 8000000180000006, rax 3
+or_ from 8d5: 1 fault, flags there 8d5, after 084, memory 8000000180000003, rax 3
+or_ from 000: 1 fault, flags there 000, after 084, memory 8000000180000003, rax 3
+adc from 8d5: 1 fault, flags there 8d5, after 080, memory 8000000180000007, rax 3
+adc from 000: 1 fault, flags there 000, after 084, memory 8000000180000006, rax 3
+sbb from 8d5: 1 fault, flags there 8d5, after 814, memory 800000017fffffff, rax 3
+sbb from 000: 1 fault, flags there 000, after 084, memory 8000000180000000, rax 3
+and_ from 8d5: 1 fault, flags there 8d5, after 004, memory 8000000100000003, rax 3
+and_ from 000: 1 fault, flags there 000, after 004, memory 8000000100000003, rax 3
+sub from 8d5: 1 fault, flags there 8d5, after 084, memory 8000000180000000, rax 3
+sub from 000: 1 fault, flags there 000, after 084, memory 8000000180000000, rax 3
+xor_ from 8d5: 1 fault, flags there 8d5, after 084, memory 8000000180000000, rax 3
+xor_ from 000: 1 fault, flags there 000, after 084, memory 8000000180000000, rax 3
+add_imm from 8d5: 1 fault, flags there 8d5, after 080, memory 8000000180000008, rax 3
+add_imm from 000: 1 fault, flags there 000, after 080, memory 8000000180000008, rax 3
+adc_imm from 8d5: 1 fault, flags there 8d5, after 084, memory 8000000180000009, rax 3
+adc_imm from 000: 1 fault, flags there 000, after 080, memory 8000000180000008, rax 3
+add_b from 8d5: 1 fault, flags there 8d5, after 055, memory 8000000180000000, rax fd
+add_b from 000: 1 fault, flags there 000, after 055, memory 8000000180000000, rax fd
+add_w from 8d5: 1 fault, flags there 8d5, after 055, memory 8000000180000000, rax fffd
+add_w from 000: 1 fault, flags there 000, after 055, memory 8000000180000000, rax fffd
+add_q from 8d5: 1 fault, flags there 8d5, after 015, memory 0000000100000000, rax 7fffffff7ffffffd
+add_q from 000: 1 fault, flags there 000, after 015, memory 0000000100000000, rax 7fffffff7ffffffd
+adc_q from 8d5: 1 fault, flags there 8d5, after 015, memory 0000000100000000, rax 7fffffff7ffffffc
+adc_q from 000: 1 fault, flags there 000, after 005, memory 00000000ffffffff, rax 7fffffff7ffffffc
+inc from 8d5: 1 fault, flags there 8d5, after 081, memory 8000000180000004, rax 3
+inc from 000: 1 fault, flags there 000, after 080, memory 8000000180000004, rax 3
+dec from 8d5: 1 fault, flags there 8d5, after 081, memory 8000000180000002, rax 3
+dec from 000: 1 fault, flags there 000, after 080, memory 8000000180000002, rax 3
+neg from 8d5: 1 fault, flags there 8d5, after 011, memory 800000017ffffffd, rax 3
+neg from 000: 1 fault, flags there 000, after 011, memory 800000017ffffffd, rax 3
+not_ from 8d5: 1 fault, flags there 8d5, after 8d5, memory 800000017ffffffc, rax 3
+not_ from 000: 1 fault, flags there 000, after 000, memory 800000017ffffffc, rax 3
+shl_1 from 8d5: 1 fault, flags there 8d5, after 805, memory 8000000100000006, rax 3
+shl_1 from 000: 1 fault, flags there 000, after 805, memory 8000000100000006, rax 3
+shr_1 from 8d5: 1 fault, flags there 8d5, after 801, memory 8000000140000001, rax 3
+shr_1 from 000: 1 fault, flags there 000, after 801, memory 8000000140000001, rax 3
+sar_1 from 8d5: 1 fault, flags there 8d5, after 081, memory 80000001c0000001, rax 3
+sar_1 from 000: 1 fault, flags there 000, after 081, memory 80000001c0000001, rax 3
+shr_1q from 8d5: 1 fault, flags there 8d5, after 801, memory 40000000c0000001, rax 3
+shr_1q from 000: 1 fault, flags there 000, after 801, memory 40000000c0000001, rax 3
+shr_1b from 8d5: 1 fault, flags there 8d5, after 001, memory 8000000180000001, rax 3
+shr_1b from 000: 1 fault, flags there 000, after 001, memory 8000000180000001, rax 3
+shl_cl from 8d5: 1 fault, flags there 8d5, after 804, memory 8000000100000018, rax 3
+shl_cl from 000: 1 fault, flags there 000, after 804, memory 8000000100000018, rax 3
+rol_1 from 8d5: 1 fault, flags there 8d5, after 8d5, memory 8000000100000007, rax 3
+rol_1 from 000: 1 fault, flags there 000, after 801, memory 8000000100000007, rax 3
+ror_1 from 8d5: 1 fault, flags there 8d5, after 0d5, memory 80000001c0000001, rax 3
+ror_1 from 000: 1 fault, flags there 000, after 001, memory 80000001c0000001, rax 3
+rcl_1 from 8d5: 1 fault, flags there 8d5, after 8d5, memory 8000000100000007, rax 3
+rcl_1 from 000: 1 fault, flags there 000, after 801, memory 8000000100000006, rax 3
+rcr_1 from 8d5: 1 fault, flags there 8d5, after 0d5, memory 80000001c0000001, rax 3
+rcr_1 from 000: 1 fault, flags there 000, after 801, memory 8000000140000001, rax 3
+rcr_1q from 8d5: 1 fault, flags there 8d5, after 0d5, memory c0000000c0000001, rax 3
+rcr_1q from 000: 1 fault, flags there 000, after 801, memory 40000000c0000001, rax 3
+shld_1 from 8d5: 1 fault, flags there 8d5, after 801, memory 8000000100000007, rax 80000000
+shld_1 from 000: 1 fault, flags there 000, after 801, memory 8000000100000007, rax 80000000
+shrd_1 from 8d5: 1 fault, flags there 8d5, after 081, memory 80000001c0000001, rax 1
+shrd_1 from 000: 1 fault, flags there 000, after 081, memory 80000001c0000001, rax 1
+xadd from 8d5: 1 fault, flags there 8d5, after 084, memory 8000000180000006, rax 80000003
+xadd from 000: 1 fault, flags there 000, after 084, memory 8000000180000006, rax 80000003
+cmpxchg from 8d5: 1 fault, flags there 8d5, after 044, memory 8000000100000011, rax 80000003
+cmpxchg from 000: 1 fault, flags there 000, after 044, memory 8000000100000011, rax 80000003
+lock_add from 8d5: 1 fault, flags there 8d5, after 084, memory 8000000180000006, rax 3
+lock_add from 000: 1 fault, flags there 000, after 084, memory 8000000180000006, rax 3
+lock_adc from 8d5: 1 fault, flags there 8d5, after 080, memory 8000000180000007, rax 3
+lock_adc from 000: 1 fault, flags there 000, after 084, memory 8000000180000006, rax 3
+lock_inc from 8d5: 1 fault, flags there 8d5, after 081, memory 8000000180000004, rax 3
+lock_inc from 000: 1 fault, flags there 000, after 080, memory 8000000180000004, rax 3
+lock_xadd from 8d5: 1 fault, flags there 8d5, after 084, memory 8000000180000006, rax 80000003
+lock_xadd from 000: 1 fault, flags there 000, after 084, memory 8000000180000006, rax 80000003
+lock_cmpxchg from 8d5: 1 fault, flags there 8d5, after 044, memory 8000000100000011, rax 80000003
+lock_cmpxchg from 000: 1 fault, flags there 000, after 044, memory 8000000100000011, rax 80000003
+bts from 8d5: 1 fault, flags there 8d5, after 8d4, memory 8000000180000013, rax 3
+bts from 000: 1 fault, flags there 000, after 000, memory 8000000180000013, rax 3
+btr from 8d5: 1 fault, flags there 8d5, after 8d5, memory 8000000180000001, rax 3
+btr from 000: 1 fault, flags there 000, after 001, memory 8000000180000001, rax 3
+btc from 8d5: 1 fault, flags there 8d5, after 8d4, memory 800000018000000b, rax 3
+btc from 000: 1 fault, flags there 000, after 000, memory 800000018000000b, rax 3
+lock_bts from 8d5: 1 fault, flags there 8d5, after 8d4, memory 8000000180000013, rax 3
+lock_bts from 000: 1 fault, flags there 000, after 000, memory 8000000180000013, rax 3
+? 0
 $c far_addresses
 ! strict: addresses that are not canonical reach a page by Arm's ignoring their top byte unless they are looked at first
 read of 0x8000000000010000: signal 11, code 128, at 0
