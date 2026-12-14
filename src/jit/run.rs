@@ -7912,8 +7912,8 @@ mod tests {
             assert!(translate(&guest(code, &[]), CODE, true).is_none(), "{code:02x?}");
         }
         // Nor the instructions of the MMX registers, which these opcodes are without
-        // 66h, nor the other shuffles behind PSHUFD's opcode.
-        for code in [&[0x0fu8, 0xfe, 0xca][..], &[0x0f, 0x72, 0xd1, 1], &[0xf3, 0x0f, 0x70, 0xca, 0], &[0xf2, 0x0f, 0x70, 0xca, 0]] {
+        // 66h (PSHUFW among them; PSHUFHW and PSHUFLW are read since R274).
+        for code in [&[0x0fu8, 0xfe, 0xca][..], &[0x0f, 0x72, 0xd1, 1], &[0x0f, 0x70, 0xca, 0]] {
             assert!(translate(&guest(code, &[]), CODE, true).is_none(), "{code:02x?}");
         }
     }

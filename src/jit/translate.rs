@@ -5751,7 +5751,9 @@ mod tests {
         no(&[0x66, 0xf7, 0xe3]); // a 16-bit MUL
         no(&[0xf6, 0xf3]); // an 8-bit DIV
         no(&[0x66, 0x0f, 0xc8]); // a 16-bit BSWAP
-        no(&[0xc1, 0x26, 0x03]); // a shift of memory
+        no(&[0xc1, 0x0e, 0x03]); // a rotation of memory (a shift of it by a constant is read: R274)
+        no(&[0xc1, 0x26, 0x20]); // a shift of memory by nothing
+        no(&[0x66, 0xc1, 0x26, 0x03]); // a shift of 16 bits of memory
         no(&[0xd1, 0xd0]); // RCL
         no(&[0xf7, 0x1e]); // NEG of memory
         no(&[0xf6, 0xdb]); // NEG of a byte
