@@ -64,9 +64,15 @@ int main(int argc, char **argv) {
     pipe(ready);
     pid_t child = fork();
     if (child == 0) {
+        /* The signal is held until the child waits for it: between a test of
+         * the flag and pause() it would be waited for again, for ever (R277). */
+        sigset_t held, before_it;
+        sigemptyset(&held);
+        sigaddset(&held, SIGUSR1);
+        sigprocmask(SIG_BLOCK, &held, &before_it);
         signal(SIGUSR1, child_told);
         write(ready[1], "r", 1);
-        while (!child_got) pause();
+        while (!child_got) sigsuspend(&before_it);
         _exit(child_got);
     }
     char c;
