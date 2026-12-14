@@ -3376,6 +3376,7 @@ mod tests {
             mask(c);
         });
         assert_eq!([c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3]], [word(0) & 0xffff_ffff, word(8) & !0xffff_ffff, word(16) & !0xffff_ffff, 0]);
+        assert_eq!(c.in_use, 6);
         let mut code = vex3(2, 1, false, 0x2c, 1, 2, Err(0));
         code.extend([0x0f, 0x05]);
         let (c, _) = checked(&code, &data, &|c| {
@@ -3397,6 +3398,18 @@ mod tests {
         m.read_bytes(DATA, &mut there).unwrap();
         let after: Vec<u64> = there.chunks(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
         assert_eq!(after, [word(0), word(8), 12, 13, word(32), word(40)]);
+        // And vmaskmovps [rsi + 8], ymm2, ymm1 the singles 0, 3 and 5.
+        let mut code = vex3(2, 1, true, 0x2e, 1, 2, Err(8));
+        code.extend([0x0f, 0x05]);
+        let (_, m) = checked(&code, &data, &|c| {
+            c.reg[RSI] = DATA;
+            mask(c);
+            (c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3]) = (0x2222_2222_1111_1111, 0x4444_4444_3333_3333, 0x6666_6666_5555_5555, 0x8888_8888_7777_7777);
+        });
+        m.read_bytes(DATA, &mut there).unwrap();
+        let after: Vec<u64> = there.chunks(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
+        let (low, high) = (0xffff_ffffu64, !0xffff_ffffu64);
+        assert_eq!(after, [word(0), word(8) & high | 0x1111_1111, word(16) & low | 0x4444_4444 << 32, word(24) & low | 0x6666_6666 << 32, word(32), word(40)]);
 
         // What begins no block: between registers, the floats' with W, without
         // 66h, the legacy bytes; and VPMASKMOV to a CPU that is no Haswell.
@@ -3459,8 +3472,8 @@ mod tests {
                 }
             };
             m.protect(SHUT, 16384, R | W).unwrap();
-            let mut there = vec![0u8; 4096];
-            m.read_bytes(SHUT + 16384 - 4096, &mut there).unwrap();
+            let mut there = vec![0u8; 16384];
+            m.read_bytes(SHUT, &mut there).unwrap();
             (stop, c.rip, [c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3]], there)
         };
         let mut forms: Vec<(Vec<u8>, bool)> = Vec::new();
@@ -3477,14 +3490,17 @@ mod tests {
             let width = if *long { 32 } else { 16 };
             // (Which singles lie past the end: the upper half of them.)
             let past = if *long { 0xf0u8 } else { 0x0c };
-            for (rsi, shut) in [(SHUT + 16384 - width / 2, false), (SHUT + 16384, false), (SHUT + 16384 - 64, true), (SHUT + 16384 - 4096 - 12, false), (SHUT + 16384 - 4096 - 12, true)] {
+            // (The last two lie across two of the guest's pages; the two before
+            // them within one, at no multiple of anything.)
+            for (rsi, shut) in [(SHUT + 16384 - width / 2, false), (SHUT + 16384, false), (SHUT + 16384 - 64, true), (SHUT + 8192 + 21, false), (SHUT + 8192 + 21, true), (SHUT + 16384 - 4096 - 12, false), (SHUT + 16384 - 4096 - 12, true)] {
                 for named in [0u8, 0x03, 0x0f, 0x0c, 0x30, 0xc0, 0xc3, 0xff, 0x55, 0xaa] {
                     let alone = outcome(form, named, rsi, shut, false);
                     let blocks = outcome(form, named, rsi, shut, true);
                     assert_eq!(alone, blocks, "{form:02x?}, named {named:#x}, at {rsi:#x}, shut {shut}");
                     // A fault leaves the registers and memory as they were.
                     if alone.0.is_some() {
-                        assert_eq!((alone.1, &alone.3), (CODE, &data), "{form:02x?}, named {named:#x}");
+                        assert_eq!((alone.1, &alone.3[16384 - 4096..]), (CODE, &data[..]), "{form:02x?}, named {named:#x}");
+                        assert!(alone.3[..16384 - 4096].iter().all(|&b| b == 0), "{form:02x?}, named {named:#x}");
                     }
                     // Nothing named is no fault anywhere; and at the end of
                     // what is mapped, nothing named past it is none.
