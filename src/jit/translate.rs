@@ -670,6 +670,8 @@ fn sse_with(op: u16, pre: u8) -> bool {
         // MMX registers', and PSHUFD is another shuffle with F3h and with F2h).
         // (And SHUFPD, with 66h: R204.)
         0x1c6 => pre <= 1,
+        // (R274.) PSHUFD with 66h; with F3h PSHUFHW and with F2h PSHUFLW.
+        0x170 => matches!(pre, 1..=3),
         // STMXCSR has no prefix; the comparisons are of one number with F3h and
         // F2h, and packed without and with 66h (R255).
         0x1ae => pre == 0,
@@ -1065,6 +1067,10 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
                 _ => true,
             };
             let pre_ok = if op >= 0x200 { pre == 1 } else { sse_with(op, pre) };
+            // (R274.) The shuffles of four words are translated of 128 bits.
+            if op == 0x170 && pre >= 2 && ins.long {
+                return None;
+            }
             // VPERMILPS by a byte is PSHUFD's shuffle (of 256 bits an Ivy
             // Bridge's too), and is translated as it from here on (R269).
             if op == 0x304 {
@@ -1154,7 +1160,10 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             0xf7 => !(matches!(field, 0 | 2) || field == 3 && register && !small || field >= 4 && !small),
             // The shifts and rotations of a register, not through the carry; of 8 and
             // 16 bits the shifts by a constant only.
-            0xc1 | 0xd1 | 0xd3 => !register || matches!(field, 2 | 3) || small && (op == 0xd3 || field < 2),
+            // (R274: and SHL, SHR and SAR of memory of 32 and 64 bits by a constant
+            // that is not nothing.)
+            0xc1 | 0xd1 | 0xd3 if !register => small || op == 0xd3 || field < 4 || op == 0xc1 && ins.imm as u32 & (size - 1) == 0,
+            0xc1 | 0xd1 | 0xd3 => matches!(field, 2 | 3) || small && (op == 0xd3 || field < 2),
             // SHLD and SHRD of a register, at 32 and 64 bits, by a constant that is
             // not nothing.
             0x1a4 | 0x1ac => !register || small || ins.imm as u32 & (size - 1) == 0,
@@ -2772,6 +2781,22 @@ impl Emit<'_> {
         match ins.op {
             // PSHUFD: each element is the operand's element that two bits of the
             // constant name.
+            // (R274.) PSHUFLW (F2h) and PSHUFHW (F3h): the same of the four
+            // 16-bit elements of the lower half, or of the upper; the other half
+            // is the operand's. The operand whole, then the elements that are
+            // not their own.
+            0x170 if ins.pre >= 2 => {
+                let first = if ins.pre == 2 { 4 } else { 0 };
+                let pick = |i: u32| by >> (2 * i) & 3;
+                let to = if b == d { t } else { d };
+                self.put(a64::vlogic(VLogic::Orr, to, b, b));
+                for i in (0..4).filter(|&i| pick(i) != i) {
+                    self.put(a64::ins_h(to, first + i, b, first + pick(i)));
+                }
+                if to != d {
+                    self.put(a64::vlogic(VLogic::Orr, d, to, to));
+                }
+            }
             0x170 => {
                 let pick = |i: u32| by >> (2 * i) & 3;
                 if (1..4).all(|i| pick(i) == pick(0)) {
@@ -4592,6 +4617,29 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
                 }
                 e.flags = Some(HostFlags::Bit);
             }
+            // (R274.) A shift of memory by a constant: memory in T2, what is made
+            // of it in T0 and from there to memory, and then the record, of what
+            // was shifted and by how much (as the arithmetic to memory has it:
+            // the store may fault, and then nothing is to have been done).
+            0xc1 | 0xd1 if matches!(ins.rm, Rm::Mem { .. }) => {
+                let Rm::Mem { base, index, disp } = ins.rm else { unreachable!() };
+                let n = if ins.op == 0xc1 { ins.imm as u32 & (bits - 1) } else { 1 };
+                let kind = if field == 6 { 4 } else { field } as u64;
+                let at = e.place(base, index, disp, size(bits) as u32);
+                e.mem_at(size(bits), Op::Load, T2, at);
+                e.put(match kind {
+                    4 => a64::lsl(wide, T0, T2, n),
+                    5 => a64::lsr(wide, T0, T2, n),
+                    _ => a64::asr(wide, T0, T2, n),
+                });
+                e.mem_at(size(bits), Op::Store, T0, at);
+                if !e.skip {
+                    e.constant(T3, n as u64);
+                }
+                e.record(REC_SHIFT + kind, bits, T2, Some(T3));
+                e.put(a64::logic(wide, Logic::Ands, a64::ZR, T0, T0));
+                e.flags = Some(HostFlags::ZeroSign);
+            }
             0xc1 | 0xd1 | 0xd3 => {
                 let Rm::Reg(d) = ins.rm else { unreachable!() };
                 let by_cl = ins.op == 0xd3;
@@ -5703,7 +5751,9 @@ mod tests {
         no(&[0x66, 0xf7, 0xe3]); // a 16-bit MUL
         no(&[0xf6, 0xf3]); // an 8-bit DIV
         no(&[0x66, 0x0f, 0xc8]); // a 16-bit BSWAP
-        no(&[0xc1, 0x26, 0x03]); // a shift of memory
+        no(&[0xc1, 0x0e, 0x03]); // a rotation of memory (a shift of it by a constant is read: R274)
+        no(&[0xc1, 0x26, 0x20]); // a shift of memory by nothing
+        no(&[0x66, 0xc1, 0x26, 0x03]); // a shift of 16 bits of memory
         no(&[0xd1, 0xd0]); // RCL
         no(&[0xf7, 0x1e]); // NEG of memory
         no(&[0xf6, 0xdb]); // NEG of a byte

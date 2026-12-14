@@ -761,6 +761,11 @@ pub fn ins_s(rd: u8, i: u32, rn: u8, j: u32) -> u32 {
     0x6e00_0400 | (i << 3 | 4) << 16 | j << 13 | r(rn) << 5 | r(rd)
 }
 
+/// 16-bit element `j` of `rn` to element `i` of `rd`, the rest of it kept (R274).
+pub fn ins_h(rd: u8, i: u32, rn: u8, j: u32) -> u32 {
+    0x6e00_0400 | (i << 2 | 2) << 16 | j << 12 | r(rn) << 5 | r(rd)
+}
+
 /// 64-bit element `j` of `rn` to element `i` of `rd`, the other kept (R204).
 pub fn ins_d(rd: u8, i: u32, rn: u8, j: u32) -> u32 {
     0x6e00_0400 | (i << 4 | 8) << 16 | j << 14 | r(rn) << 5 | r(rd)
@@ -1155,6 +1160,11 @@ mod tests {
             (addv_8b(16, 16), 0x0e31ba10, "addv b16, v16.8b"),
             (xtn_2d(17, 17), 0x0ea12a31, "xtn v17.2s, v17.2d"),
             (umull_2d(1, 16, 17), 0x2eb1c201, "umull v1.2d, v16.2s, v17.2s"),
+            // (clang, 2026-12-14: R274.)
+            (ins_h(16, 0, 2, 3), 0x6e023450, "mov v16.h[0], v2.h[3]"),
+            (ins_h(16, 7, 17, 1), 0x6e1e1630, "mov v16.h[7], v17.h[1]"),
+            (ins_h(1, 2, 2, 0), 0x6e0a0441, "mov v1.h[2], v2.h[0]"),
+            (ins_h(3, 5, 18, 6), 0x6e166643, "mov v3.h[5], v18.h[6]"),
             (ins_s(16, 0, 2, 2), 0x6e044450, "mov v16.s[0], v2.s[2]"),
             (ins_s(16, 3, 17, 1), 0x6e1c2630, "mov v16.s[3], v17.s[1]"),
             (ins_s(1, 2, 2, 0), 0x6e140441, "mov v1.s[2], v2.s[0]"),
@@ -1309,7 +1319,7 @@ mod tests {
         for (ours, theirs, name) in cases {
             assert_eq!(ours, theirs, "{name}: {ours:08x}, the assembler {theirs:08x}");
         }
-        assert_eq!(cases.len(), 377);
+        assert_eq!(cases.len(), 381);
     }
 
     #[test]

@@ -4218,7 +4218,7 @@ mod tests {
             ("add [rdi], 5", &[0x83, 0x07, 5]), ("adc [rdi], 5", &[0x83, 0x17, 5]), ("sub [rdi], 5", &[0x83, 0x2f, 5]), ("and [rdi], 5", &[0x83, 0x27, 5]),
             ("add of 8 bits", &[0x00, 0x07]), ("add of 16", &[0x66, 0x01, 0x07]), ("add of 64", &[0x48, 0x01, 0x07]), ("adc of 64", &[0x48, 0x11, 0x07]),
             ("inc", &[0xff, 0x07]), ("dec", &[0xff, 0x0f]), ("inc of 8 bits", &[0xfe, 0x07]), ("neg", &[0xf7, 0x1f]), ("not", &[0xf7, 0x17]),
-            ("shl by 1", &[0xd1, 0x27]), ("shr by 1", &[0xd1, 0x2f]), ("sar by 1", &[0xd1, 0x3f]), ("shl by 3", &[0xc1, 0x27, 3]), ("shr by cl", &[0xd3, 0x2f]), ("shr of 8 bits", &[0xd0, 0x2f]), ("shr of 64", &[0x48, 0xd1, 0x2f]),
+            ("shl by 1", &[0xd1, 0x27]), ("shr by 1", &[0xd1, 0x2f]), ("sar by 1", &[0xd1, 0x3f]), ("shl by 3", &[0xc1, 0x27, 3]), ("sar of 64 by 3", &[0x48, 0xc1, 0x3f, 3]), ("shr by cl", &[0xd3, 0x2f]), ("shr of 8 bits", &[0xd0, 0x2f]), ("shr of 64", &[0x48, 0xd1, 0x2f]),
             ("rol by 1", &[0xd1, 0x07]), ("ror by 3", &[0xc1, 0x0f, 3]), ("rcl by 1", &[0xd1, 0x17]), ("rcr by 1", &[0xd1, 0x1f]),
             ("shld by 3", &[0x0f, 0xa4, 0x07, 3]), ("shrd by 3", &[0x0f, 0xac, 0x07, 3]), ("shld by cl", &[0x0f, 0xa5, 0x07]),
             ("xadd [rdi], edx", &[0x0f, 0xc1, 0x17]), ("xadd of 8 bits", &[0x0f, 0xc0, 0x17]), ("cmpxchg", &[0x0f, 0xb1, 0x17]), ("cmpxchg, not the same", &[0x0f, 0xb1, 0x0f]),
@@ -4381,6 +4381,174 @@ mod tests {
         // Most of them met their fault in a block (a reader that the host's
         // flags do not answer is the interpreter's from the start).
         assert!(ran > 600, "{ran}");
+    }
+
+    #[test]
+    fn shuffles_of_four_words_and_shifts_of_memory() {
+        // R274. PSHUFLW and PSHUFHW by every byte, of registers (the same one
+        // too), of memory, and behind VEX; SHL, SHR and SAR of memory of 32 and
+        // 64 bits by one and by a constant, with every flag asked after them in
+        // two orders. Held to the interpreter. Then what is not translated, and
+        // a store that faults.
+        use crate::jit::translate::translate;
+        let with = |mut code: Vec<u8>, byte: u8| {
+            code.push(byte);
+            code
+        };
+        let values: [u64; 12] = [
+            0x8000_0001, u64::MAX, 1, 0, 0x7fff_ffff_ffff_ffff, 0x4000_0000_4000_0000,
+            0x8000_0000_0000_0000, 0xffff_ffff, 0x0123_4567_89ab_cdef, 2, 0x8000_0000_8000_0000, 0xc000_0000_0000_0003,
+        ];
+        let mut data = Vec::new();
+        for v in values {
+            data.extend(v.to_le_bytes());
+        }
+        for i in 0..64u64 {
+            data.extend(telling(i + 9).to_le_bytes());
+        }
+        let mut code = Vec::new();
+        let mut programs = Vec::new();
+        let mut add = |code: &mut Vec<u8>, one: Vec<u8>| {
+            programs.push(CODE + code.len() as u64);
+            code.extend(one);
+            code.extend([0x0f, 0x05]);
+        };
+        for (pre, pp) in [(0xf2, 3), (0xf3, 2)] {
+            // pshuflw / pshufhw xmm1, xmm2, by every byte.
+            for by in 0..=255u8 {
+                add(&mut code, vec![pre, 0x0f, 0x70, 0xca, by]);
+            }
+            for by in [0u8, 0x1b, 0xe4, 0x4e, 0xff, 0x39, 0x93, 0x6c, 0xb1] {
+                // xmm1, xmm1; xmm9, xmm10; xmm1, [rsi + 0x70]; and behind VEX,
+                // from anywhere in memory.
+                add(&mut code, vec![pre, 0x0f, 0x70, 0xc9, by]);
+                add(&mut code, vec![pre, 0x45, 0x0f, 0x70, 0xca, by]);
+                add(&mut code, vec![pre, 0x0f, 0x70, 0x4e, 0x70, by]);
+                for (reg, rm) in [(1, Ok(2)), (1, Ok(1)), (9, Ok(11)), (1, Err(0x73))] {
+                    add(&mut code, with(vex3(1, pp, false, 0x70, reg, 0, rm), by));
+                }
+            }
+        }
+        let shuffles = 2 * (256 + 9 * 7);
+        // The shifts: of [rsi + disp8], then the flags asked.
+        let asked: [&[u8]; 3] = [
+            // setz dl; sets bl; setc cl; seto al; setp dil.
+            &[0x0f, 0x94, 0xc2, 0x0f, 0x98, 0xc3, 0x0f, 0x92, 0xc1, 0x0f, 0x90, 0xc0, 0x40, 0x0f, 0x9a, 0xc7],
+            // setc dl; seto bl; setz cl; sets al.
+            &[0x0f, 0x92, 0xc2, 0x0f, 0x90, 0xc3, 0x0f, 0x94, 0xc1, 0x0f, 0x98, 0xc0],
+            // jmp +0; setbe dl; setl bl; setg cl (a block that begins after it).
+            &[0xeb, 0x00, 0x0f, 0x96, 0xc2, 0x0f, 0x9c, 0xc3, 0x0f, 0x9f, 0xc1],
+        ];
+        for wide in [false, true] {
+            for field in [4u8, 5, 7, 6] {
+                for by in [None, Some(1u8), Some(3), Some(31), Some(33), Some(63), Some(0x81)] {
+                    for (i, disp) in [0u8, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 0x23, 0x0d].into_iter().enumerate() {
+                        let mut one = if wide { vec![0x48] } else { vec![] };
+                        one.extend([if by.is_some() { 0xc1 } else { 0xd1 }, 0x46 | field << 3, disp]);
+                        one.extend(by);
+                        // What is there after it: mov r9, [rsi + disp8].
+                        one.extend([0x4c, 0x8b, 0x4e, disp]);
+                        one.extend(asked[(i + field as usize + wide as usize) % 3]);
+                        add(&mut code, one);
+                    }
+                }
+            }
+        }
+        for check in [true, false] {
+            let mut m = guest(&code, &data);
+            let mut jit = Jit::new(check, 1).unwrap();
+            jit.why = Some(Default::default());
+            for seed in [1u64, 40, 2026] {
+                for (i, &rip) in programs.iter().enumerate() {
+                    assert!(translate(&m, rip, false).is_some(), "at {:#x}", rip - CODE);
+                    // Memory as it began: a shift is of what the last one left
+                    // otherwise, and soon of nothing.
+                    m.write_bytes(DATA, &data).unwrap();
+                    both(&mut jit, &mut m, rip, &|c| {
+                        c.reg[RSI] = DATA;
+                        for r in 0..32 {
+                            c.xmm[r] = telling(seed * 131 + r as u64 * 7 + i as u64);
+                            c.ymm[r] = telling(seed * 17 + r as u64 * 3 + i as u64 + 5);
+                        }
+                    });
+                }
+            }
+            assert!(jit.stats.entered as usize >= programs.len());
+            // Neither a shuffle nor a shift was the interpreter's.
+            let ran: Vec<_> = jit.why.as_ref().unwrap().keys().filter(|k| k.contains(&0x70) && k.len() <= 4 || matches!(k.first(), Some(0xc1 | 0xd1)) || matches!(k.get(1), Some(0xc1 | 0xd1))).collect();
+            assert!(ran.is_empty(), "the interpreter ran {ran:02x?}");
+        }
+        assert!(shuffles > 600 && programs.len() - shuffles > 700);
+        // Not translated: the shuffles of 256 bits; the shifts of memory by
+        // nothing, by CL, of 8 and 16 bits, and the rotations of memory.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let not: Vec<Vec<u8>> = vec![
+            with(vex3(1, 3, true, 0x70, 1, 0, Ok(2)), 0x1b),
+            with(vex3(1, 2, true, 0x70, 1, 0, Ok(2)), 0x1b),
+            vec![0xc1, 0x6e, 0x10, 0],
+            vec![0xc1, 0x6e, 0x10, 32],
+            vec![0x48, 0xc1, 0x6e, 0x10, 64],
+            vec![0xd3, 0x6e, 0x10],
+            vec![0x48, 0xd3, 0x66, 0x10],
+            vec![0xd0, 0x6e, 0x10],
+            vec![0xc0, 0x6e, 0x10, 3],
+            vec![0x66, 0xd1, 0x6e, 0x10],
+            vec![0x66, 0xc1, 0x66, 0x10, 3],
+            vec![0xd1, 0x46, 0x10],
+            vec![0xd1, 0x4e, 0x10],
+            vec![0xc1, 0x46, 0x10, 3],
+            vec![0xd1, 0x56, 0x10],
+            vec![0xd1, 0x5e, 0x10],
+        ];
+        let mut code = Vec::new();
+        let mut starts = Vec::new();
+        for one in &not {
+            starts.push(CODE + code.len() as u64);
+            code.extend(one);
+            code.extend([0x0f, 0x05]);
+        }
+        let mut m = guest(&code, &data);
+        for (&rip, one) in starts.iter().zip(&not) {
+            assert!(translate(&m, rip, false).is_none(), "{one:02x?} is translated");
+        }
+        // And each of them runs, as the interpreter's.
+        let mut jit = Jit::new(false, 1).unwrap();
+        for &rip in &starts {
+            both(&mut jit, &mut m, rip, &|c| {
+                c.reg[RSI] = DATA;
+                c.reg[crate::cpu::RCX] = 3;
+                c.xmm[2] = telling(3);
+                c.ymm[2] = telling(4);
+            });
+        }
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+        // A store that faults: cmp eax, ecx; shr dword [rdi], 1 (of 64 bits; by
+        // 3), where memory may be read and not written. The fault is the
+        // guest's at the shift and memory is as it was. (The flags there are
+        // not the comparison's: the shift writes them all, so the comparison's
+        // record is left out, which is ADR 0019's known limit, as with ADD to
+        // memory. Alone in its block the shift leaves them as they were.)
+        const SHUT: u64 = DATA + 0x10_0000;
+        for shift in [&[0xd1, 0x2f][..], &[0x48, 0xd1, 0x2f], &[0xc1, 0x27, 3], &[0x48, 0xc1, 0x3f, 3]] {
+            let mut code = vec![0x39, 0xc8];
+            code.extend(shift);
+            code.extend([0x0f, 0x05]);
+            for exact in [true, false] {
+                let mut m = guest(&code, &data);
+                m.map(SHUT, 4096, R | W).unwrap();
+                m.write_bytes(SHUT, &0x8000_0000_0000_0003u64.to_le_bytes()).unwrap();
+                m.protect(SHUT, 4096, R).unwrap();
+                let mut jit = Jit::new(exact, 1).unwrap();
+                let mut c = Cpu::new(CODE, DATA + 4096);
+                (c.reg[RAX], c.reg[crate::cpu::RCX], c.reg[crate::cpu::RDI]) = (1, 2, SHUT);
+                let Event::Stop(stop) = jit.run(&mut c, &mut m) else { panic!("it went on") };
+                assert_eq!(stop, Stop::Fault(crate::mem::Fault::at(SHUT, Access::Write)), "{shift:02x?}");
+                assert_eq!(c.rip, CODE + 2, "{shift:02x?}");
+                let mut there = [0u8; 8];
+                m.read_bytes(SHUT, &mut there).unwrap();
+                assert_eq!(u64::from_le_bytes(there), 0x8000_0000_0000_0003, "{shift:02x?}");
+            }
+        }
     }
 
     #[test]
@@ -7744,8 +7912,8 @@ mod tests {
             assert!(translate(&guest(code, &[]), CODE, true).is_none(), "{code:02x?}");
         }
         // Nor the instructions of the MMX registers, which these opcodes are without
-        // 66h, nor the other shuffles behind PSHUFD's opcode.
-        for code in [&[0x0fu8, 0xfe, 0xca][..], &[0x0f, 0x72, 0xd1, 1], &[0xf3, 0x0f, 0x70, 0xca, 0], &[0xf2, 0x0f, 0x70, 0xca, 0]] {
+        // 66h (PSHUFW among them; PSHUFHW and PSHUFLW are read since R274).
+        for code in [&[0x0fu8, 0xfe, 0xca][..], &[0x0f, 0x72, 0xd1, 1], &[0x0f, 0x70, 0xca, 0]] {
             assert!(translate(&guest(code, &[]), CODE, true).is_none(), "{code:02x?}");
         }
     }
