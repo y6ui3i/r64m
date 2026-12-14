@@ -3178,6 +3178,11 @@ mod tests {
                             c.reg[RDX] = 0x8000_0001;
                             c.reg[crate::cpu::RCX] = count;
                             c.rflags = flags;
+                            // With no record its two other words are whatever was
+                            // left: a rotation that told "no record" of its carry
+                            // without saying the flags are kept would have them
+                            // read as a shift's operands.
+                            c.flag_rec = [0, 0x8000_0000_0000_0001, 7];
                         });
                     }
                 }
