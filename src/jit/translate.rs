@@ -4939,11 +4939,71 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
                 let Rm::Reg(d) = ins.rm else { unreachable!() };
                 let by_cl = ins.op == 0xd3;
                 let n = if ins.op == 0xc1 { ins.imm as u32 & (bits - 1) } else { 1 };
-                if field < 2 {
-                    // ROL and ROR: translated only where their flags are not read.
-                    if !e.dead(next, None, room) {
-                        not_here = true;
-                    } else if by_cl && field == 0 {
+                if field < 2 && !e.dead(next, None, room) {
+                    // ROL and ROR whose flags may be read (R284): the carry is the
+                    // bit that came round, and by one or by CL the overflow is what
+                    // the operand's ends make it (the top and the one below it to
+                    // the left, the top and the lowest to the right: at every count
+                    // what a count of one would give, as the interpreter has it);
+                    // the other flags are left. So the record is told, above its
+                    // kind, that its carry and its overflow were given since, as a
+                    // bit test tells it of the carry (R031). By nothing, nothing; by
+                    // a constant larger than one the overflow is left too.
+                    let left = field == 0;
+                    let says_overflow = by_cl || n == 1;
+                    if by_cl || n != 0 {
+                        if says_overflow {
+                            // The overflow, alone, in T3: of the operand as it was.
+                            if left {
+                                e.put(a64::lsl(wide, T3, d, 1));
+                                e.put(a64::logic(wide, Logic::Eor, T3, T3, d));
+                                e.put(a64::ubfx(T3, T3, bits - 1, 1));
+                            } else {
+                                e.put(a64::lsr(wide, T3, d, bits - 1));
+                                e.put(a64::logic(wide, Logic::Eor, T3, T3, d));
+                                e.put(a64::ubfx(T3, T3, 0, 1));
+                            }
+                        }
+                        let mut over = None;
+                        if by_cl {
+                            e.put(a64::ubfx(T1, RCX, 0, if wide { 6 } else { 5 }));
+                            if left {
+                                // To the left by CL is to the right by its negative.
+                                e.put(a64::arith(false, true, false, T4, a64::ZR, RCX, 0));
+                                e.put(a64::shift_reg(wide, Shift::Ror, d, d, T4));
+                            } else {
+                                e.put(a64::shift_reg(wide, Shift::Ror, d, d, RCX));
+                            }
+                            // By nothing: over what is said of the flags.
+                            over = Some(e.w.len());
+                            e.put(a64::nop());
+                        } else {
+                            e.put(a64::ror(wide, d, d, if left { bits - n } else { n }));
+                        }
+                        // The carry, alone, in T0: the lowest bit of what went to
+                        // the left, the top of what went to the right.
+                        e.put(a64::ubfx(T0, d, if left { 0 } else { bits - 1 }, 1));
+                        // No record is "the flags as RFLAGS has them".
+                        e.put(a64::cbz(true, true, REC_KIND, 2));
+                        e.put(a64::movz(true, REC_KIND, (REC_KEEP << 8) as u16, 0));
+                        let given = REC_CARRY_GIVEN.trailing_zeros();
+                        e.put(a64::movz(true, T2, 1, 0));
+                        e.put(a64::bfi(REC_KIND, T2, given, 1));
+                        e.put(a64::bfi(REC_KIND, T0, given + 1, 1));
+                        if says_overflow {
+                            e.put(a64::bfi(REC_KIND, T2, given + 2, 1));
+                            e.put(a64::bfi(REC_KIND, T3, given + 3, 1));
+                        }
+                        if let Some(over) = over {
+                            e.w[over] = a64::cbz(true, false, T1, (e.w.len() - over) as i32);
+                        }
+                    } else if !wide {
+                        e.put(a64::mov(false, d, d));
+                    }
+                    e.flags = None;
+                } else if field < 2 {
+                    // ROL and ROR where their flags are not read.
+                    if by_cl && field == 0 {
                         // To the left by CL is to the right by its negative.
                         e.put(a64::arith(false, true, false, T1, a64::ZR, RCX, 0));
                         e.put(a64::shift_reg(wide, Shift::Ror, d, d, T1));

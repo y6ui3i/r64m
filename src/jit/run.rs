@@ -3135,10 +3135,63 @@ mod tests {
             translate(&m, CODE, false).map(|b| b.starts.len())
         };
         assert_eq!(block_of(&[0xc1, 0xc0, 0x07, 0x39, 0xd8, 0x75, 0x00, 0x0f, 0x05]), Some(3));
-        assert_eq!(block_of(&[0x89, 0xd8, 0xc1, 0xc0, 0x07, 0x72, 0x00, 0x0f, 0x05]), Some(1));
-        assert_eq!(block_of(&[0xc1, 0xc0, 0x07, 0x72, 0x00, 0x0f, 0x05]), None);
+        // (Until R284 the second was not in a block and the third made none: now the
+        // rotation says its carry beside the record, and the jump that reads it is
+        // where the block ends.)
+        assert_eq!(block_of(&[0x89, 0xd8, 0xc1, 0xc0, 0x07, 0x72, 0x00, 0x0f, 0x05]), Some(2));
+        assert_eq!(block_of(&[0xc1, 0xc0, 0x07, 0x72, 0x00, 0x0f, 0x05]), Some(1));
         // A shift by CL between may leave the flags: the rotation's are not dead.
-        assert_eq!(block_of(&[0x89, 0xd8, 0xc1, 0xc0, 0x07, 0xd3, 0xe0, 0x0f, 0x05]), Some(1));
+        assert_eq!(block_of(&[0x89, 0xd8, 0xc1, 0xc0, 0x07, 0xd3, 0xe0, 0x0f, 0x05]), Some(3));
+    }
+
+    #[test]
+    fn rotations_that_say_their_carry_and_overflow() {
+        // (R284.) ROL and ROR of EAX and RAX by constants, by one and by CL, where
+        // their flags are read: after nothing (RFLAGS has the flags, clear or all
+        // set), after a comparison, an addition, a test, a shift, a bit test, INC,
+        // ADC and another rotation (each a record of its own kind, or what is said
+        // beside one); and before nothing, a bit test (which gives the carry again),
+        // DEC and ADC (which read the carry given), SETO, and a rotation by more
+        // than one (which leaves the overflow given). Each under every condition,
+        // held to the interpreter.
+        let before: [&[u8]; 9] = [&[], &[0x39, 0xd3], &[0x01, 0xd3], &[0x85, 0xdb], &[0xc1, 0xe3, 0x03], &[0x0f, 0xba, 0xe3, 0x05], &[0xff, 0xc3], &[0x48, 0x11, 0xd3], &[0xd1, 0xc3]];
+        let after: [&[u8]; 6] = [&[], &[0x0f, 0xba, 0xe3, 0x02], &[0xff, 0xcb], &[0x11, 0xd3], &[0x0f, 0x90, 0xc3], &[0x48, 0xc1, 0xcb, 0x05]];
+        let mut turns: Vec<Vec<u8>> = Vec::new();
+        for field in [0u8, 1] {
+            for rex in [&[][..], &[0x48][..]] {
+                for n in [0u8, 1, 5, 31, 32, 63] {
+                    turns.push([rex, &[0xc1, 0xc0 | field << 3, n]].concat());
+                }
+                turns.push([rex, &[0xd1, 0xc0 | field << 3]].concat());
+                turns.push([rex, &[0xd3, 0xc0 | field << 3]].concat());
+            }
+        }
+        for b in before {
+            for a in after {
+                let list: Vec<Vec<u8>> = turns.iter().map(|t| [b, t.as_slice(), a].concat()).collect();
+                let list: Vec<&[u8]> = list.iter().map(|v| v.as_slice()).collect();
+                for (value, flags) in [(0x8000_0001u64, 0x202u64), (0x4000_0000_c000_0002, 0xad7), (0x9234_5678_1abc_def1, 0x202)] {
+                    for count in [0u64, 1, 37] {
+                        under_every_condition(&list, &[], &|c| {
+                            c.reg[RAX] = value;
+                            c.reg[RBX] = 0x7fff_ffff;
+                            c.reg[RDX] = 0x8000_0001;
+                            c.reg[crate::cpu::RCX] = count;
+                            c.rflags = flags;
+                        });
+                    }
+                }
+            }
+        }
+        // And they are in blocks: ror rax, cl; ret, which is how numpy's random
+        // numbers turn a word, was the interpreter's a million times in the numbers
+        // work (R283).
+        let block_of = |code: &[u8]| {
+            let m = guest(code, &[]);
+            translate(&m, CODE, false).map(|b| b.starts.len())
+        };
+        assert_eq!(block_of(&[0x48, 0xd3, 0xc8, 0xc3]), Some(2));
+        assert_eq!(block_of(&[0xd1, 0xc0, 0x70, 0x00, 0x0f, 0x05]), Some(1));
     }
 
     #[test]
@@ -8710,7 +8763,9 @@ mod tests {
             c.reg[RBX] = 1;
         });
         assert_eq!((c.reg[crate::cpu::RDI], c.reg[RDX], c.steps), (0x80c0_0000, 1, 66));
-        assert_eq!((shape(&code, true).0, shape(&code, false).0), (63, 64));
+        // (Since R284 it is in the block either way: its carry is said beside the
+        // record, and the check compares it.)
+        assert_eq!((shape(&code, true).0, shape(&code, false).0), (64, 64));
     }
     #[test]
     fn operands_relative_to_fs_and_gs() {
