@@ -553,6 +553,24 @@ pub fn fmax_across(double: bool, rd: u8, rn: u8) -> u32 {
     (if double { 0x7e70_f800 } else { 0x6e30_f800 }) | r(rn) << 5 | r(rd)
 }
 
+/// Four 32-bit integers as singles (SCVTF), rounded as the host is set to; and
+/// four singles as integers, cut off toward zero (FCVTZS): what does not fit is the
+/// largest or the smallest integer and what is not a number is zero, as of one
+/// float (R282).
+pub fn vscvtf(rd: u8, rn: u8) -> u32 {
+    0x4e21_d800 | r(rn) << 5 | r(rd)
+}
+
+pub fn vfcvtzs(rd: u8, rn: u8) -> u32 {
+    0x4ea1_b800 | r(rn) << 5 | r(rd)
+}
+
+/// Each of four elements of 32 bits 8000_0000h (MOVI), or with `turned`
+/// 7FFF_FFFFh (MVNI) (R282).
+pub fn movi_top(turned: bool, rd: u8) -> u32 {
+    0x4f04_6400 | (turned as u32) << 29 | r(rd)
+}
+
 /// Every bit of a vector register turned.
 pub fn vnot(rd: u8, rn: u8) -> u32 {
     0x6e20_5800 | r(rn) << 5 | r(rd)
@@ -1336,11 +1354,17 @@ mod tests {
             (arith(true, true, false, 25, ZR, 25, 0), 0xcb1903f9, "neg x25, x25"),
             (dup_from(Lane::H, 18, 25), 0x4e020f32, "dup v18.8h, w25"),
             (dup_from(Lane::S, 18, 25), 0x4e040f32, "dup v18.4s, w25"),
+            // R282.
+            (movi_top(false, 18), 0x4f046412, "movi v18.4s, #0x80, lsl #24"),
+            (movi_top(true, 16), 0x6f046410, "mvni v16.4s, #0x80, lsl #24"),
+            (vscvtf(1, 17), 0x4e21da21, "scvtf v1.4s, v17.4s"),
+            (vfcvtzs(16, 17), 0x4ea1ba30, "fcvtzs v16.4s, v17.4s"),
+            (vlogic(VLogic::Bic, 2, 2, 18), 0x4e721c42, "bic v2.16b, v2.16b, v18.16b"),
         ];
         for (ours, theirs, name) in cases {
             assert_eq!(ours, theirs, "{name}: {ours:08x}, the assembler {theirs:08x}");
         }
-        assert_eq!(cases.len(), 390);
+        assert_eq!(cases.len(), 395);
     }
 
     #[test]

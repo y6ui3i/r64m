@@ -311,3 +311,4 @@ number passes the file's last, a new file is begun.
 - R279: where numbers' seconds are now, line by line (2026-12-14)
 - R280: the masked moves are translated (2026-12-14)
 - R281: the shifts by a register's count, and a Haswell's packs, doubling moves and VZEROALL (2026-12-14)
+- R282: the conversions between 32-bit integers and singles, the roundings that say, and the shuffles of floats of 256 bits (2026-12-14)
