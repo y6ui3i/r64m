@@ -310,3 +310,4 @@ number passes the file's last, a new file is begun.
 - R278: MOVBE is translated (2026-12-14)
 - R279: where numbers' seconds are now, line by line (2026-12-14)
 - R280: the masked moves are translated (2026-12-14)
+- R281: the shifts by a register's count, and a Haswell's packs, doubling moves and VZEROALL (2026-12-14)
