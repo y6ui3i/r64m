@@ -502,6 +502,12 @@ fn is_ymm_across(op: u16) -> bool {
     matches!(op, 0x216 | 0x236 | 0x300 | 0x301)
 }
 
+/// The shifts of every element by a count in a register or in memory (R281):
+/// PSRLW, PSRLD, PSRLQ; PSRAW, PSRAD; PSLLW, PSLLD, PSLLQ.
+fn is_shift_by_count(op: u16) -> bool {
+    matches!(op, 0x1d1..=0x1d3 | 0x1e1 | 0x1e2 | 0x1f1..=0x1f3)
+}
+
 /// The masked moves (R280), behind VEX alone and with memory: VMASKMOVPS and
 /// VMASKMOVPD from memory (2Ch, 2Dh) and to it (2Eh, 2Fh), AVX's; VPMASKMOVD and
 /// VPMASKMOVQ from it (8Ch) and to it (8Eh), a Haswell's, W saying quads.
@@ -606,6 +612,7 @@ fn is_packed(op: u16) -> bool {
         || one_of_the_hosts(op).is_some()
         // PACKSSWB, PACKUSWB, PACKSSDW (R272).
         || matches!(op, 0x163 | 0x167 | 0x16b)
+        || is_shift_by_count(op)
 }
 
 /// The packed instructions of whole numbers that are one instruction of the host's,
@@ -804,7 +811,11 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
                 || matches!(op, 0x150 | 0x1c2) && pp < 2
                 || matches!(op, 0x30c | 0x30d | 0x304) && pp == 1
                 // (R280: the masked moves of floats.)
-                || matches!(op, 0x22c..=0x22f) && pp == 1;
+                || matches!(op, 0x22c..=0x22f) && pp == 1
+                // (R281: the doubling moves, and VZEROALL.)
+                || matches!(op, 0x112 | 0x116) && pp == 2
+                || op == 0x112 && pp == 3
+                || op == 0x177 && pp == 0;
             // (R257: those that are each half's, the halves of whole numbers and
             // VPERM2I128.)
             // (R258: the FMAs of every element, and the blend of bytes.)
@@ -819,7 +830,9 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
                 // (R269: VPBLENDD.)
                 || op == 0x302 && pp == 1
                 // (R280: the masked moves of whole numbers.)
-                || matches!(op, 0x28c | 0x28e) && pp == 1;
+                || matches!(op, 0x28c | 0x28e) && pp == 1
+                // (R281: the packs, and the shifts by a count.)
+                || (matches!(op, 0x163 | 0x167 | 0x16b | 0x22b) || is_shift_by_count(op)) && pp == 1;
             if !(avx || avx2 && crate::cpu::haswell()) {
                 return None;
             }
@@ -828,12 +841,14 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
         // VZEROUPPER (R241; an Ivy Bridge's too, R256): nothing follows the
         // opcode, and it is not one of the vector instructions here (it loads no
         // XMM register).
+        // (VZEROALL, R281, is the same bytes with L set, and is one of the
+        // vector instructions: it writes every XMM register.)
         if op == 0x177 {
-            if last & 7 != 0 || last >> 3 & 15 != 15 {
+            if last & 3 != 0 || last >> 3 & 15 != 15 {
                 return None;
             }
             let len = at;
-            return Some(Ins { op, len, size: 32, rex: false, reg: 0, rm: Rm::Reg(0), imm: 0, seg: 0, pre: 0, vex: false, v: 0, long: false });
+            return Some(Ins { op, len, size: 32, rex: false, reg: 0, rm: Rm::Reg(0), imm: 0, seg: 0, pre: 0, vex: long, v: 0, long });
         }
         if !(general || is_vex(op) || op == 0x304 || (is_broadcast(op) || is_fma(op) || is_fma_packed(op) || op == 0x302) && crate::cpu::haswell() || long && (is_ymm_own(op) || is_ymm_half(op) || is_ymm_twice(op) || is_ymm_across(op) || op == 0x346) || is_masked_move(op) && (op < 0x280 || crate::cpu::haswell())) {
             return None;
@@ -2576,6 +2591,74 @@ impl Emit<'_> {
         self.mark_upper(true);
     }
 
+    /// A shift of every element by a count in a register or in memory (R281), of
+    /// 128 bits or of 256. The count is the operand's low 64 bits (of memory 16
+    /// bytes are read, whatever the width); over 127 it is made 127, by a jump
+    /// and not a comparison, and the host's shift by a register is then x86's:
+    /// left by the count, right by its negative, and at the element's width and
+    /// over nothing left, or the sign. The host's flags are not touched.
+    fn shift_by_count(&mut self, ins: &Ins) {
+        let (reg, v) = (ins.reg, ins.v);
+        let lane = lane_of(ins.op & 3);
+        let left = ins.op >= 0x1f0;
+        let shift = if matches!(ins.op, 0x1e1 | 0x1e2) { V3::Sshl } else { V3::Ushl };
+        let long = ins.long;
+        // (Of 256 bits the operand is of 128 all the same, and anywhere.)
+        self.vex = ins.vex || long;
+        let b = self.fsrc(ins.rm, FpSize::Q);
+        self.vex = ins.vex && !long;
+        self.put(a64::fmov_from_fp(true, T2, b));
+        self.put(a64::lsr(true, T3, T2, 7));
+        self.put(a64::cbz(true, false, T3, 2));
+        self.put(a64::movz(true, T2, 127, 0));
+        if !left {
+            self.put(a64::arith(true, true, false, T2, a64::ZR, T2, 0));
+        }
+        self.put(a64::dup_from(lane, V2, T2));
+        if long {
+            self.upper(true, V0, v);
+            self.put(a64::vec3(shift, lane, V0, V0, V2));
+        }
+        self.put(a64::vec3(shift, lane, reg, v, V2));
+        if long {
+            self.upper(false, V0, reg);
+            self.mark_upper(true);
+        }
+    }
+
+    /// The packs and the doubling moves of 256 bits (R281): R272's of 128 bits on
+    /// each half, the upper made in the host's own register before the register
+    /// written is touched. (The doubles' doubling move reads all 32 bytes of
+    /// memory here, where that of 128 bits reads eight.)
+    fn ymm_pack_or_double(&mut self, ins: &Ins) {
+        let (reg, v) = (ins.reg, ins.v);
+        let b = self.ymm_operand(ins.rm);
+        match ins.op {
+            0x112 | 0x116 => {
+                let half = |d: u8, s: u8| match (ins.op, ins.pre) {
+                    (0x112, 3) => a64::dup_low(Lane::D, d, s),
+                    (0x112, _) => a64::vec3(V3::Trn1, Lane::S, d, s, s),
+                    _ => a64::vec3(V3::Trn2, Lane::S, d, s, s),
+                };
+                self.put(half(V0, V2));
+                self.put(half(reg, b));
+                self.upper(false, V0, reg);
+            }
+            op => {
+                let unsigned = matches!(op, 0x167 | 0x22b);
+                let lane = if matches!(op, 0x163 | 0x167) { Lane::B } else { Lane::H };
+                self.upper(true, V0, v);
+                self.put(a64::narrow(unsigned, false, lane, VX, V0));
+                self.put(a64::narrow(unsigned, true, lane, VX, V2));
+                self.put(a64::narrow(unsigned, false, lane, V0, v));
+                self.put(a64::narrow(unsigned, true, lane, V0, b));
+                self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+                self.upper(false, VX, reg);
+            }
+        }
+        self.mark_upper(true);
+    }
+
     /// A masked move (R280), of 128 bits or of 256: the elements whose top bit is
     /// set in the first source's are moved.
     ///
@@ -3373,6 +3456,16 @@ impl Emit<'_> {
             self.vex = false;
             match ins.op {
                 op if is_masked_move(op) => self.masked(ins),
+                // VZEROALL (R281).
+                0x177 => {
+                    for i in 0..16 {
+                        self.put(a64::movi_16b(i, 0));
+                    }
+                    self.vzeroupper();
+                    return;
+                }
+                op if is_shift_by_count(op) => self.shift_by_count(ins),
+                0x163 | 0x167 | 0x16b | 0x22b | 0x112 | 0x116 => self.ymm_pack_or_double(ins),
                 op if is_ymm_float(op) => self.ymm_float(ins, at, n),
                 op if is_ymm_lane(op) => self.ymm_lane(ins),
                 op if is_ymm_half(op) => self.ymm_half(ins),
@@ -3405,6 +3498,8 @@ impl Emit<'_> {
         let double = pre == 3;
         let low = if double { FpSize::D } else { FpSize::S };
         match ins.op {
+            // The shifts by a register's count (R281).
+            op if is_shift_by_count(op) => self.shift_by_count(ins),
             // The masked moves (R280); a store writes no register.
             op if is_masked_move(op) => {
                 if matches!(op, 0x22e | 0x22f | 0x28e) {
@@ -5309,7 +5404,7 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
                 }
             }
             // VZEROUPPER (R241).
-            0x177 => e.vzeroupper(),
+            0x177 if !ins.long => e.vzeroupper(),
             op if is_sse(op) || ins.vex || op >= 0x200 => {
                 sse = true;
                 e.sse(&ins, at, starts.len() - 1);

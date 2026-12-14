@@ -739,6 +739,11 @@ pub enum V3 {
     Urhadd = 0x6e20_1400,
     /// The lower half of each product.
     Mul = 0x4e20_9c00,
+    /// Each element moved by the count in the low byte of the other's, left if
+    /// that is positive and right by its negative if not: without the sign, and
+    /// with it. At the element's width and over, nothing is left (or the sign).
+    Ushl = 0x6e20_4400,
+    Sshl = 0x4e20_4400,
 }
 
 /// The absolute value of each element (ABS).
@@ -1325,11 +1330,17 @@ mod tests {
             (tbz(25, 63, 2), 0xb6f80059, "tbz x25, #63, .+8"),
             (tbz(25, 31, 4), 0x36f80099, "tbz w25, #31, .+16"),
             (tbz(26, 63, 10), 0xb6f8015a, "tbz x26, #63, .+40"),
+            (vec3(V3::Ushl, Lane::D, 1, 2, 18), 0x6ef24441, "ushl v1.2d, v2.2d, v18.2d"),
+            (vec3(V3::Sshl, Lane::S, 16, 5, 18), 0x4eb244b0, "sshl v16.4s, v5.4s, v18.4s"),
+            (vec3(V3::Ushl, Lane::H, 1, 2, 18), 0x6e724441, "ushl v1.8h, v2.8h, v18.8h"),
+            (arith(true, true, false, 25, ZR, 25, 0), 0xcb1903f9, "neg x25, x25"),
+            (dup_from(Lane::H, 18, 25), 0x4e020f32, "dup v18.8h, w25"),
+            (dup_from(Lane::S, 18, 25), 0x4e040f32, "dup v18.4s, w25"),
         ];
         for (ours, theirs, name) in cases {
             assert_eq!(ours, theirs, "{name}: {ours:08x}, the assembler {theirs:08x}");
         }
-        assert_eq!(cases.len(), 384);
+        assert_eq!(cases.len(), 390);
     }
 
     #[test]
