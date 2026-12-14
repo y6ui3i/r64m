@@ -302,3 +302,4 @@ number passes the file's last, a new file is begun.
 - R270: where numbers' seconds are on the Graviton, line by line (2026-12-13)
 - R271: an access the host refused for its alignment is translated again with a barrier (2026-12-13)
 - R272: what numbers leaves to the interpreter as either CPU: packed conversions, roundings, ADDSUB, HADD, the packs, four moves (2026-12-14)
+- R273: a block that begins with a jump after a comparison of floats makes the host's flags again from the record (2026-12-14)

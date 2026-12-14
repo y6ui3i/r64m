@@ -1530,6 +1530,122 @@ mod tests {
     }
 
     #[test]
+    fn a_block_that_begins_after_a_comparison_of_floats() {
+        // R273. UCOMISD, COMISD, UCOMISS or COMISS in one block, and what asks its
+        // flags begins the next: its flags are made again from the record, the two
+        // numbers compared once more. With each condition:
+        //   cmp; jmp +0; jcc taken; mov edx, 1; jmp end; taken: mov edx, 2; end: syscall
+        //   cmp; jp +0; jcc taken; ...      (as compiled code has it: two jumps)
+        //   cmp; jmp +0; cmovcc rdx, rcx; setcc r8b; syscall
+        //   cmp; jmp +0; setcc r8b; cmovcc rdx, rcx; syscall
+        use crate::cpu::RCX;
+        let compares: [&[u8]; 4] = [&[0x66, 0x0f, 0x2e, 0xc1], &[0x66, 0x0f, 0x2f, 0xc1], &[0x0f, 0x2e, 0xc1], &[0x0f, 0x2f, 0xc1]];
+        let mut code = Vec::new();
+        let mut programs = Vec::new();
+        for (i, compare) in compares.iter().enumerate() {
+            for cc in 0..16u8 {
+                for between in [[0xeb, 0], [0x7a, 0]] {
+                    programs.push((CODE + code.len() as u64, i < 2));
+                    code.extend(*compare);
+                    code.extend(between);
+                    code.extend([0x70 | cc, 7, 0xba, 1, 0, 0, 0, 0xeb, 5, 0xba, 2, 0, 0, 0, 0x0f, 0x05]);
+                }
+                programs.push((CODE + code.len() as u64, i < 2));
+                code.extend(*compare);
+                code.extend([0xeb, 0, 0x48, 0x0f, 0x40 | cc, 0xd1, 0x41, 0x0f, 0x90 | cc, 0xc0, 0x0f, 0x05]);
+                programs.push((CODE + code.len() as u64, i < 2));
+                code.extend(*compare);
+                code.extend([0xeb, 0, 0x41, 0x0f, 0x90 | cc, 0xc0, 0x48, 0x0f, 0x40 | cc, 0xd1, 0x0f, 0x05]);
+            }
+        }
+        // Numbers: less, equal, greater, of both signs, zeros of both signs (which
+        // are equal), infinities, a denormal.
+        let numbers: &[(f64, f64)] = &[
+            (1.0, 2.0), (2.0, 1.0), (1.5, 1.5), (-1.0, 1.0), (1.0, -1.0), (-2.0, -1.0), (-1.0, -2.0), (0.0, -0.0), (-0.0, 0.0),
+            (f64::INFINITY, 1.0), (1.0, f64::INFINITY), (f64::NEG_INFINITY, f64::INFINITY), (f64::INFINITY, f64::INFINITY), (1e-40, 0.0), (-3.5, -3.5),
+        ];
+        let run = |jit: &mut Jit, m: &mut Mem, pairs: &[(f64, f64)]| {
+            let mut outcomes = std::collections::HashSet::new();
+            for &(a, b) in pairs {
+                for &(rip, double) in &programs {
+                    let c = both(jit, m, rip, &|c: &mut Cpu| {
+                        let bits = |x: f64| if double { x.to_bits() } else { (x as f32).to_bits() as u64 | 0xdead_beef << 32 };
+                        (c.xmm[0], c.xmm[2]) = (bits(a), bits(b));
+                        c.reg[RCX] = 2;
+                        c.reg[RDX] = 0x5555_6666_7777_8888;
+                        c.reg[8] = 0xaaaa_bbbb_cccc_dddd;
+                    });
+                    outcomes.insert((c.reg[RDX], c.reg[8]));
+                }
+            }
+            outcomes.len()
+        };
+        let mut m = guest(&code, &[]);
+        let mut jit = Jit::new(false, 1).unwrap();
+        jit.why = Some(Default::default());
+        let seen = run(&mut jit, &mut m, numbers);
+        // (Taken and not, by a jump; and by a CMOVcc with a SETcc.)
+        assert_eq!(seen, 4, "the programs do not tell the conditions apart");
+        // Once in each program at the most, before its second block was made: the
+        // host's flags after a comparison of floats answer every condition.
+        let first = jit.stats.left_for_interpreter;
+        assert!(first as usize <= programs.len(), "left for the interpreter {first} times");
+        run(&mut jit, &mut m, numbers);
+        assert_eq!(jit.stats.left_for_interpreter, first, "a block that begins after a comparison of floats was left");
+        // And the interpreter ran nothing but each program's SYSCALL: what asks
+        // the flags begins a block every time.
+        let ran: Vec<_> = jit.why.as_ref().unwrap().keys().filter(|k| k[..] != [0x0f, 0x05]).collect();
+        assert!(ran.is_empty(), "the interpreter ran {ran:02x?}");
+        // With one that is not a number the comparison is the interpreter's and the
+        // flags are in RFLAGS: the block supposed a record of floats, and what
+        // asks is the interpreter's too. All as the interpreter has it; and the
+        // numbers after go on in blocks.
+        let nans: &[(f64, f64)] = &[(f64::NAN, 1.0), (1.0, f64::NAN), (f64::NAN, f64::NAN), (f64::from_bits(0x7ff4_0000_0000_0001), 1.0)];
+        run(&mut jit, &mut m, nans);
+        let after = jit.stats.left_for_interpreter;
+        assert!(after > first);
+        run(&mut jit, &mut m, numbers);
+        assert_eq!(jit.stats.left_for_interpreter, after);
+        // What is not a number first: the blocks suppose no record, and with one
+        // the instruction is the interpreter's. And each block checked as it is
+        // made, numbers first.
+        let mut m = guest(&code, &[]);
+        let mut jit = Jit::new(false, 1).unwrap();
+        run(&mut jit, &mut m, nans);
+        run(&mut jit, &mut m, numbers);
+        let mut m = guest(&code, &[]);
+        let mut jit = Jit::new(true, 1).unwrap();
+        run(&mut jit, &mut m, numbers);
+        run(&mut jit, &mut m, nans);
+        assert!(jit.stats.checked as usize >= programs.len());
+        // One jump reached from a comparison of doubles, of singles and of whole
+        // numbers in turn: the block supposes the first's record.
+        //   a: ucomisd xmm0, xmm1; jmp x   b: ucomiss xmm0, xmm1; jmp x   c: cmp eax, ebx; jmp x
+        //   x: ja taken; mov edx, 1; jmp end; taken: mov edx, 2; end: syscall
+        let code = [0x66, 0x0f, 0x2e, 0xc1, 0xeb, 0x09, 0x0f, 0x2e, 0xc1, 0xeb, 0x04, 0x39, 0xd8, 0xeb, 0x00, 0x77, 7, 0xba, 1, 0, 0, 0, 0xeb, 5, 0xba, 2, 0, 0, 0, 0x0f, 0x05];
+        for order in [[0u64, 6, 11], [6, 11, 0], [11, 0, 6]] {
+            let mut m = guest(&code, &[]);
+            let mut jit = Jit::new(false, 1).unwrap();
+            for round in 0..3 {
+                for at in order {
+                    // As doubles 2 and 1; as singles their lower halves, which
+                    // are a small number and a larger one.
+                    let c = both(&mut jit, &mut m, CODE + at, &|c: &mut Cpu| {
+                        (c.xmm[0], c.xmm[2]) = (2f64.to_bits() | 1, 1f64.to_bits() | 0x4000_0000);
+                        (c.reg[RAX], c.reg[RBX]) = (round, 1);
+                    });
+                    let above = match at {
+                        0 => true,
+                        6 => false,
+                        _ => round > 1,
+                    };
+                    assert_eq!(c.reg[RDX], if above { 2 } else { 1 }, "from {at} in round {round}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_block_that_begins_with_a_cmov_or_a_setcc() {
         // R260. As R203's, with what asks the flags a CMOVcc or a SETcc, in both
         // orders (the second of the two is answered by the flags the first had made

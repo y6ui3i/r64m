@@ -1896,7 +1896,8 @@ impl Emit<'_> {
     /// jump, CMOVcc or SETcc of condition `cc` that a block begins with (R203, R260).
     /// `record` is the record's first word as it was when the block was asked for: if
     /// it is an addition's, a subtraction's or a logical operation's (with nothing
-    /// said of the carry beside), or there is none (RFLAGS has the flags), the block
+    /// said of the carry beside), or a comparison of floats' (R273), or there is
+    /// none (RFLAGS has the flags), the block
     /// supposes it is the same each time: where it is not, the instruction is the
     /// interpreter's, as it was before; where it is, the operation is done again on
     /// the record's operands, which are in their registers, or the host's flags are
@@ -1930,6 +1931,8 @@ impl Emit<'_> {
             REC_ADD | REC_ADD_BY_RESULT => HostFlags::Add,
             REC_SUB | REC_SUB_BY_RESULT => HostFlags::Sub,
             REC_LOGIC => HostFlags::Logic,
+            // (R273.) Of two floats, singles or doubles, both of them numbers.
+            REC_FLOAT if matches!(bits, 32 | 64) => HostFlags::Float,
             _ => return,
         };
         if !matches!(bits, 8 | 16 | 32 | 64) || condition(cc, host).is_none() {
@@ -1947,6 +1950,14 @@ impl Emit<'_> {
             // The result alone: an addition to nothing has its sign and zero, and
             // neither carry nor overflow.
             REC_LOGIC => self.put(a64::arith(wide, false, true, a64::ZR, a64::ZR, REC_A, up)),
+            // The two numbers compared again (R273): the record is written only
+            // where both are numbers, and of numbers the host's comparison is
+            // UCOMIS's and COMIS's within a block.
+            REC_FLOAT => {
+                self.put(a64::fmov_to_fp(wide, V0, REC_A));
+                self.put(a64::fmov_to_fp(wide, V1, REC_B));
+                self.put(a64::fcmp(wide, V0, V1));
+            }
             _ => {
                 // The first operand: as it is, or had back from the result.
                 let a = match kind {
