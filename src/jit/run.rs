@@ -4461,6 +4461,9 @@ mod tests {
             for seed in [1u64, 40, 2026] {
                 for (i, &rip) in programs.iter().enumerate() {
                     assert!(translate(&m, rip, false).is_some(), "at {:#x}", rip - CODE);
+                    // Memory as it began: a shift is of what the last one left
+                    // otherwise, and soon of nothing.
+                    m.write_bytes(DATA, &data).unwrap();
                     both(&mut jit, &mut m, rip, &|c| {
                         c.reg[RSI] = DATA;
                         for r in 0..32 {
