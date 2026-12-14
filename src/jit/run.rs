@@ -4297,6 +4297,93 @@ mod tests {
     }
 
     #[test]
+    fn a_reader_of_the_flags_that_faults_in_a_block_has_them() {
+        // R276. A writer of the flags and, in the same block, an instruction
+        // that reads them with an operand in memory that may not be had: at
+        // the fault the flags are the writer's, as the interpreter alone has
+        // them; and with the page opened, as a handler would, the instruction
+        // run again makes what the interpreter alone makes.
+        const SHUT: u64 = DATA + 0x10_0000;
+        const VALUE: u64 = 0x8000_0001_8000_0003;
+        let writers: &[&[u8]] = &[
+            &[0x39, 0xc8],             // cmp eax, ecx
+            &[0x48, 0x39, 0xc1],       // cmp rcx, rax
+            &[0x01, 0xc8],             // add eax, ecx
+            &[0x48, 0x83, 0xc0, 0xff], // add rax, -1
+            &[0x85, 0xc0],             // test eax, eax
+            &[0x29, 0xc8],             // sub eax, ecx
+        ];
+        let readers: &[(&str, &[u8], bool)] = &[
+            ("adc [rdi], edx", &[0x11, 0x17], true), ("sbb [rdi], edx", &[0x19, 0x17], true), ("adc [rdi], 5", &[0x83, 0x17, 5], true), ("sbb [rdi], 5", &[0x83, 0x1f, 5], true),
+            ("adc qword [rdi], rdx", &[0x48, 0x11, 0x17], true), ("inc dword [rdi]", &[0xff, 0x07], true), ("dec qword [rdi]", &[0x48, 0xff, 0x0f], true),
+            ("setb [rdi]", &[0x0f, 0x92, 0x07], true), ("setae [rdi]", &[0x0f, 0x93, 0x07], true), ("setl [rdi]", &[0x0f, 0x9c, 0x07], true), ("sete [rdi]", &[0x0f, 0x94, 0x07], true),
+            ("adc edx, [rdi]", &[0x13, 0x17], false), ("sbb rdx, [rdi]", &[0x48, 0x1b, 0x17], false),
+            ("cmovb edx, [rdi]", &[0x0f, 0x42, 0x17], false), ("cmovae edx, [rdi]", &[0x0f, 0x43, 0x17], false), ("cmovl rdx, [rdi]", &[0x48, 0x0f, 0x4c, 0x17], false), ("cmove edx, [rdi]", &[0x0f, 0x44, 0x17], false),
+        ];
+        let mut ran = 0;
+        for writer in writers {
+            for &(name, reader, writes) in readers {
+              for writes_after in [false, true] {
+                // The writer, the reader, and what reads the flags after it:
+                // setb bl; seto r8b; sete r9b; sets r10b. Or first what writes
+                // them all, so that past the reader nothing reads the writer's:
+                // add esi, esi.
+                let mut code = writer.to_vec();
+                code.extend(reader);
+                if writes_after {
+                    code.extend([0x01, 0xf6]);
+                }
+                code.extend([0x0f, 0x92, 0xc3, 0x41, 0x0f, 0x90, 0xc0, 0x41, 0x0f, 0x94, 0xc1, 0x41, 0x0f, 0x98, 0xc2, 0x0f, 0x05]);
+                for (rax, rcx) in [(1u64, 2u64), (2, 1), (5, 5), (0, 0), (0x7fff_ffff, 1), (u64::MAX, 1)] {
+                    let begin = |m: &mut Mem| {
+                        m.map(SHUT, 4096, R | W).unwrap();
+                        m.write_bytes(SHUT, &VALUE.to_le_bytes()).unwrap();
+                        m.protect(SHUT, 4096, if writes { R } else { 0 }).unwrap();
+                        let mut c = Cpu::new(CODE, DATA + 4096);
+                        (c.reg[RAX], c.reg[crate::cpu::RCX], c.reg[crate::cpu::RDI], c.reg[RDX]) = (rax, rcx, SHUT, 0x11);
+                        c.rflags = 0x202;
+                        c
+                    };
+                    // The interpreter alone: to the fault, and on with the page open.
+                    let mut m = guest(&code, &[0x33; 64]);
+                    let mut alone = begin(&mut m);
+                    let stop = loop {
+                        match cpu::step(&mut alone, &mut m) {
+                            Ok(_) => {}
+                            Err(stop) => break stop,
+                        }
+                    };
+                    let at_fault = (alone.rip, alone.rflags & 0x8d5, alone.reg);
+                    assert_eq!(alone.rip, CODE + writer.len() as u64, "{name}");
+                    m.protect(SHUT, 4096, R | W).unwrap();
+                    while cpu::step(&mut alone, &mut m).unwrap() != Step::Syscall {}
+                    let mut made = [0u8; 8];
+                    m.read_bytes(SHUT, &mut made).unwrap();
+                    // By blocks.
+                    let mut m = guest(&code, &[0x33; 64]);
+                    let mut c = begin(&mut m);
+                    let mut jit = Jit::new(false, 1).unwrap();
+                    let Event::Stop(stopped) = jit.run(&mut c, &mut m) else { panic!("{name}: it went on") };
+                    assert_eq!(stopped, stop, "{name}");
+                    cpu::settle(&mut c);
+                    assert_eq!((c.rip, c.rflags & 0x8d5, c.reg), at_fault, "{writer:02x?}; {name} of {rax:#x} and {rcx:#x}: at the fault");
+                    ran += jit.stats.faults;
+                    m.protect(SHUT, 4096, R | W).unwrap();
+                    let Event::Syscall = jit.run(&mut c, &mut m) else { panic!("{name}: it did not go on") };
+                    cpu::settle(&mut c);
+                    let mut there = [0u8; 8];
+                    m.read_bytes(SHUT, &mut there).unwrap();
+                    assert_eq!((c.rip, c.rflags & 0x8d5, c.reg, there), (alone.rip, alone.rflags & 0x8d5, alone.reg, made), "{writer:02x?}; {name} of {rax:#x} and {rcx:#x}: after it");
+                }
+              }
+            }
+        }
+        // Most of them met their fault in a block (a reader that the host's
+        // flags do not answer is the interpreter's from the start).
+        assert!(ran > 600, "{ran}");
+    }
+
+    #[test]
     fn conversions_roundings_sums_of_neighbours_packs_and_halves() {
         // R272. CVTPS2PD and CVTPD2PS; the roundings in every way the host has;
         // ADDSUB and HADD of doubles and singles; the four packs; MOVDDUP,

@@ -1384,7 +1384,11 @@ impl Scan<'_, '_> {
                         return false;
                     }
                     self.asked = true;
-                    return true;
+                    // (R276.) With an operand in memory it may fault, and is then
+                    // the interpreter's to make again, after a handler it may be:
+                    // the carry it reads is to be in the record. (The host's flags
+                    // answer it in the block all the same.)
+                    return !matches!(ins.rm, Rm::Mem { .. });
                 }
                 Flags::Kept => {
                     // A shift by CL or a rotation leaves the host's flags no longer
@@ -1421,6 +1425,10 @@ impl Scan<'_, '_> {
                             return false;
                         }
                         self.asked = true;
+                        // (R276: as the readers of the carry.)
+                        if matches!(ins.rm, Rm::Mem { .. }) {
+                            return false;
+                        }
                         at = next;
                     }
                     0x70..=0x7f | 0x180..=0x18f => {
