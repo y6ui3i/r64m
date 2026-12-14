@@ -6336,13 +6336,9 @@ mod tests {
         assert!(begun(&[0xc5, 0xf8, 0x51, 0xca]));
         // (Those of 256 bits are translated since R256, and the comparisons
         // since R269, but for a scalar one that says 256.)
-        let not: [&[u8]; 4] = [
-            &[0xc5, 0xef, 0x58, 0xcb],
-            &[0xc5, 0xe9, 0x51, 0xca],
-            // (CVTPS2PD is translated since R272; CVTDQ2PS is not.)
-            &[0x0f, 0x5b, 0xca],
-            &[0x66, 0x0f, 0x5b, 0xca],
-        ];
+        // (CVTPS2PD is translated since R272, CVTDQ2PS and CVTPS2DQ since R282;
+        // CVTPD2DQ and CVTDQ2PD are not.)
+        let not: [&[u8]; 4] = [&[0xc5, 0xef, 0x58, 0xcb], &[0xc5, 0xe9, 0x51, 0xca], &[0xf2, 0x0f, 0xe6, 0xca], &[0xf3, 0x0f, 0xe6, 0xca]];
         for code in not {
             assert!(!begun(code), "{code:02x?}");
         }
