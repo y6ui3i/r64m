@@ -318,4 +318,5 @@ number passes the file's last, a new file is begun.
 - R286: every block refused at an instruction is made again, not the first alone (2026-12-15)
 - R287: the extractions of an element (PEXTRB, PEXTRW, PEXTRD, PEXTRQ, EXTRACTPS) in a block (2026-12-15)
 - R288: what a Haswell is still behind an Ivy Bridge by, in the digests and in crypto (2026-12-15)
+- R289: an instruction of 256 bits reads and writes the kept upper half's register itself (2026-12-15)
 - R290: an upper half is made nothing once in a block, not at every instruction behind VEX (2026-12-15)

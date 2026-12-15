@@ -82,14 +82,16 @@ pub struct Cpu {
     /// at by every block as it begins and between the interpreter's instructions
     /// (ADR 0019, point 2).
     pub kick: u32,
+    /// The upper 128 bits of each YMM register, two words each, low then high (the
+    /// lower 128 are the XMM register). Last in the layout: generated code knows
+    /// nothing of them. (Since R241 it does; and since R289 they are at a multiple
+    /// of 16 from the record's beginning, which one load or store of 128 bits at
+    /// a constant reaches: `the_upper_halves_are_at_a_multiple_of_sixteen`.)
+    pub ymm: [u64; 32],
     /// A table of blocks as large as the thread's own with every place empty, which
     /// is its table while a signal waits (R224): every lookup then goes out to r64m.
     /// Written before generated code is gone into; zero where there is no table.
     pub no_table: u64,
-    /// The upper 128 bits of each YMM register, two words each, low then high (the
-    /// lower 128 are the XMM register). Last in the layout: generated code knows
-    /// nothing of them.
-    pub ymm: [u64; 32],
     /// Which parts of the state have been touched since they were last made new, as
     /// the CPU keeps it and XSAVE says it (XSTATE_BV): bit 0 the x87, bit 1 the XMM
     /// registers and MXCSR, bit 2 the upper halves. What sets and clears each is as

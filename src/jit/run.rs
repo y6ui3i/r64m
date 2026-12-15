@@ -6865,6 +6865,43 @@ mod tests {
     }
 
     #[test]
+    fn the_upper_halves_are_at_a_multiple_of_sixteen() {
+        // R289: one load or store at a constant from the CPU's pointer reaches
+        // every one of them.
+        let at = std::mem::offset_of!(Cpu, ymm);
+        assert!(at % 16 == 0 && (at + 16 * 15) / 16 < 4096, "{at}");
+    }
+
+    #[test]
+    fn moves_of_256_bits_without_the_checks() {
+        // R289. Without `--strict-memory` a store of 256 bits is one store of a
+        // pair, the upper half from the register it is kept in (the other tests
+        // have the checks, and two stores).
+        //   vmovdqu ymm1, [rsi]; vpaddd ymm2, ymm1, ymm1; vmovdqu [rsi+32], ymm2;
+        //   vmovdqa ymm3, ymm2; vpxor ymm4, ymm3, ymm1; vmovdqu [rsi+64], ymm4;
+        //   vmovdqu [rsi+96], ymm1; syscall
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let code = [
+            0xc5, 0xfe, 0x6f, 0x0e, 0xc5, 0xf5, 0xfe, 0xd1, 0xc5, 0xfe, 0x7f, 0x56, 0x20, 0xc5, 0xfd, 0x6f, 0xda,
+            0xc5, 0xe5, 0xef, 0xe1, 0xc5, 0xfe, 0x7f, 0x66, 0x40, 0xc5, 0xfe, 0x7f, 0x4e, 0x60, 0x0f, 0x05,
+        ];
+        let data: Vec<u8> = (0..128u8).map(|i| 0x5b ^ i.wrapping_mul(37)).collect();
+        let (_, m) = with_loose(|| checked(&code, &data, &|c| c.reg[RSI] = DATA));
+        let mut got = [0u8; 128];
+        m.read_bytes(DATA, &mut got).unwrap();
+        let mut want = [0u8; 128];
+        want[..32].copy_from_slice(&data[..32]);
+        want[96..].copy_from_slice(&data[..32]);
+        for i in 0..8 {
+            let x = u32::from_le_bytes(data[4 * i..4 * i + 4].try_into().unwrap());
+            want[32 + 4 * i..36 + 4 * i].copy_from_slice(&x.wrapping_mul(2).to_le_bytes());
+            want[64 + 4 * i..68 + 4 * i].copy_from_slice(&(x.wrapping_mul(2) ^ x).to_le_bytes());
+        }
+        assert_eq!(got, want);
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
+    #[test]
     fn upper_halves_kept_through_a_block() {
         // R264. Long runs of instructions in one block, each reading or writing
         // upper halves, drawn in turn from every kind there is (the element-wise
@@ -6951,12 +6988,13 @@ mod tests {
         }
         assert!(longest >= 30);
         // Said outright: the second of two that reads the upper halves the first
-        // read loads neither (a move each, where a load is three of the host's
-        // instructions), and one that reads what the first wrote loads none either.
+        // read loads neither (nothing, where a load is one of the host's
+        // instructions: R289; before it a move each and three), and one that reads
+        // what the first wrote loads none either.
         let words = |parts: &[&[u8]]| translate(&guest(&[&parts.concat()[..], &[0x0f, 0x05]].concat(), &[]), CODE, false).unwrap().words.len();
         let p = vex3(1, 1, true, 0xfe, 1, 2, Ok(3));
         let (same, wrote, other) = (vex3(1, 1, true, 0xef, 4, 2, Ok(3)), vex3(1, 1, true, 0xef, 4, 1, Ok(1)), vex3(1, 1, true, 0xef, 4, 5, Ok(6)));
-        assert_eq!(words(&[&p, &same]) + 2 * (3 - 1), words(&[&p, &other]));
+        assert_eq!(words(&[&p, &same]) + 2, words(&[&p, &other]));
         assert_eq!(words(&[&p, &wrote]), words(&[&p, &same]));
         crate::cpu::HASWELL_HERE.with(|h| h.set(false));
     }
@@ -6970,10 +7008,10 @@ mod tests {
         let program = |parts: &[&[u8]]| [&parts.concat()[..], &[0x0f, 0x05]].concat();
         let words = |parts: &[&[u8]]| translate(&guest(&program(parts), &[]), CODE, false).unwrap().words.len();
         // One after VZEROUPPER has the mark's four instructions again; one after
-        // another has not. (And it loads its two sources' upper halves again, three
-        // instructions each, where one after another moves them from where they
-        // are kept, one each: R264.)
-        assert_eq!(words(&[&x, &z, &x]), words(&[&x, &x, &z]) + 4 + 2 * (3 - 1));
+        // another has not. (And it loads its two sources' upper halves again, one
+        // instruction each, where one after another reads them where they are
+        // kept: R264, R289.)
+        assert_eq!(words(&[&x, &z, &x]), words(&[&x, &x, &z]) + 4 + 2);
         assert_eq!(words(&[&x, &x]) - words(&[&x]), words(&[&x, &x, &x]) - words(&[&x, &x]));
         // And what the CPU is left with is the interpreter's either way.
         for (parts, in_use) in [(&[&x[..], &x][..], 6), (&[&x, &z], 2), (&[&x, &z, &x], 6), (&[&x, &x, &z, &x, &x], 6), (&[&z, &x, &z], 2)] {
