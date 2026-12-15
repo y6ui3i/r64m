@@ -321,3 +321,4 @@ number passes the file's last, a new file is begun.
 - R289: an instruction of 256 bits reads and writes the kept upper half's register itself (2026-12-15)
 - R290: an upper half is made nothing once in a block, not at every instruction behind VEX (2026-12-15)
 - R291: a piece of generated code keeps its own end when two threads make theirs at once (2026-12-16)
+- R292: what the ordered accesses of vectors cost, and what could stand for them (2026-12-16)
