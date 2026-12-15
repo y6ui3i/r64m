@@ -848,6 +848,19 @@ pub fn umov_b(rd: u8, rn: u8, i: u32) -> u32 {
     0x0e00_3c00 | (i << 1 | 1) << 16 | r(rn) << 5 | r(rd)
 }
 
+/// (R287.) The same of a half (16 bits), of a single (32) and of a double (64).
+pub fn umov_h(rd: u8, rn: u8, i: u32) -> u32 {
+    0x0e00_3c00 | (i << 2 | 2) << 16 | r(rn) << 5 | r(rd)
+}
+
+pub fn umov_s(rd: u8, rn: u8, i: u32) -> u32 {
+    0x0e00_3c00 | (i << 3 | 4) << 16 | r(rn) << 5 | r(rd)
+}
+
+pub fn umov_d(rd: u8, rn: u8, i: u32) -> u32 {
+    0x4e00_3c00 | (i << 4 | 8) << 16 | r(rn) << 5 | r(rd)
+}
+
 /// Sixteen bytes from byte `from` of `rn` followed by `rm`: a move of the whole
 /// register by bytes, with what comes in from the other.
 /// Arm's AES: a round's key, rows and bytes for encryption (E) and decryption (D),
@@ -1214,6 +1227,13 @@ mod tests {
             (ret_to(26), 0xd65f0340, "ret x26"),
             (umov_b(3, 16, 0), 0x0e013e03, "umov w3, v16.b[0]"),
             (umov_b(16, 16, 8), 0x0e113e10, "umov w16, v16.b[8]"),
+            // (R287; Apple clang, 2026-12-15.)
+            (umov_h(3, 16, 5), 0x0e163e03, "umov w3, v16.h[5]"),
+            (umov_h(25, 1, 0), 0x0e023c39, "umov w25, v1.h[0]"),
+            (umov_s(3, 16, 2), 0x0e143e03, "mov w3, v16.s[2]"),
+            (umov_s(25, 1, 0), 0x0e043c39, "mov w25, v1.s[0]"),
+            (umov_d(3, 16, 1), 0x4e183e03, "mov x3, v16.d[1]"),
+            (umov_d(25, 1, 0), 0x4e083c39, "mov x25, v1.d[0]"),
             (arith(false, false, false, 3, 3, 16, 8), 0x0b102063, "add w3, w3, w16, lsl #8"),
             (vec3(V3::Umin, Lane::B, 1, 1, 2), 0x6e226c21, "umin v1.16b, v1.16b, v2.16b"),
             // R123, R125, R129: each beside what clang makes of its name.
@@ -1364,7 +1384,7 @@ mod tests {
         for (ours, theirs, name) in cases {
             assert_eq!(ours, theirs, "{name}: {ours:08x}, the assembler {theirs:08x}");
         }
-        assert_eq!(cases.len(), 395);
+        assert_eq!(cases.len(), 401);
     }
 
     #[test]

@@ -70,7 +70,9 @@ fn host_aes() -> bool {
 fn is_three(op: u16) -> bool {
     // (And PABSB, PABSW, PABSD, and those of `one_of_the_hosts`: R129.)
     // (And ROUNDPS, ROUNDPD, ROUNDSS and ROUNDSD, and PACKUSDW: R272.)
-    matches!(op, 0x200 | 0x30f | 0x322 | 0x21c..=0x21e | 0x30c | 0x30d | 0x308..=0x30b | 0x22b) || op >= 0x200 && one_of_the_hosts(op).is_some() || matches!(op, 0x2dc..=0x2df | 0x344) && host_aes()
+    // (And the extractions of an element, PEXTRB, PEXTRW, PEXTRD and PEXTRQ, and
+    // EXTRACTPS: R287.)
+    matches!(op, 0x200 | 0x30f | 0x322 | 0x21c..=0x21e | 0x30c | 0x30d | 0x308..=0x30b | 0x22b | 0x314..=0x317) || op >= 0x200 && one_of_the_hosts(op).is_some() || matches!(op, 0x2dc..=0x2df | 0x344) && host_aes()
 }
 
 /// A block as translated: its code, and for the instruction at each place in it where
@@ -442,6 +444,8 @@ fn is_vex(op: u16) -> bool {
         || matches!(op, 0x113 | 0x117 | 0x17c | 0x1d0)
         // The conversions between 32-bit integers and singles (R282).
         || op == 0x15b
+        // PEXTRW to a register (R287).
+        || op == 0x1c5
 }
 
 /// BLENDVPS, BLENDVPD and PBLENDVB (R249): the legacy three, which choose by XMM0.
@@ -592,6 +596,8 @@ fn is_sse(op: u16) -> bool {
         0x110 | 0x111 | 0x116 | 0x128 | 0x129 | 0x12a | 0x12c | 0x12e | 0x12f | 0x151 | 0x154..=0x15a | 0x15c..=0x15f
             | 0x16e | 0x16f | 0x17e | 0x17f | 0x1d6 | 0x1db | 0x1df | 0x1eb | 0x1ef
             | 0x112 | 0x1d7
+            // PEXTRW to a register (R287).
+            | 0x1c5
             // MOVMSKPS and MOVMSKPD (R269).
             | 0x150
             // The stores that go round the cache (R127): MOVNTPS, MOVNTPD, MOVNTDQ.
@@ -685,6 +691,8 @@ fn sse_with(op: u16, pre: u8) -> bool {
         0x15a => pre < 4,
         // (And between 32-bit integers and singles, with none, 66h and F3h: R282.)
         0x15b => pre < 3,
+        // (R287.) PEXTRW of an XMM register has 66h (without, of an MMX one).
+        0x1c5 => pre == 1,
         0x151 | 0x158 | 0x159 | 0x15c..=0x15f => true,
         // SHUFPS has no prefix; the packed integers have 66h (without it they are the
         // MMX registers', and PSHUFD is another shuffle with F3h and with F2h).
@@ -874,7 +882,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
         if !general && b == 0xc4 && last & 0x80 != 0 {
             // (And an FMA's, where it says doubles: R248.)
             // (And VPMASKMOV's, where it says quads: R280.)
-            if !(matches!(op, 0x12a | 0x12c | 0x16e | 0x300 | 0x301 | 0x28c | 0x28e) || op == 0x17e && last & 3 == 1 || is_fma(op) || is_fma_packed(op)) {
+            if !(matches!(op, 0x12a | 0x12c | 0x16e | 0x300 | 0x301 | 0x28c | 0x28e | 0x316) || op == 0x17e && last & 3 == 1 || is_fma(op) || is_fma_packed(op)) {
                 return None;
             }
             rex |= 8;
@@ -949,6 +957,8 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
         // register: R249.)
         // (And the two permutes of 256 bits, by which elements or halves: R256.)
         0x170..=0x173 | 0x1c2 | 0x1c6 | 0x30f | 0x322 | 0x344 | 0x34a..=0x34c | 0x305 | 0x306 => (true, 1),
+        // (And the extractions, by which element: R287.)
+        0x314..=0x317 | 0x1c5 => (true, 1),
         // (And the halves of 256 bits, by which half: R257.)
         0x318 | 0x319 | 0x338 | 0x339 | 0x346 => (true, 1),
         // (And VPERMQ and VPERMPD, by which elements: R268.)
@@ -1074,6 +1084,10 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             // (R282).
             0x308..=0x30b => (0..16).contains(&ins.imm),
             0x1d7 | 0x150 => matches!(ins.rm, Rm::Reg(_)),
+            // (R287.) The extractions: not into RSP, whose register is not the
+            // guest's number in every block; PEXTRW's older form is of registers.
+            0x314..=0x317 => !matches!(ins.rm, Rm::Reg(RSP)),
+            0x1c5 => matches!(ins.rm, Rm::Reg(_)) && ins.reg != RSP,
             // STMXCSR is field 3 of its group, to memory (R249).
             0x1ae => matches!(ins.rm, Rm::Mem { .. }) && ins.reg & 7 == 3,
             // The eight comparisons of SSE; the 24 more behind VEX are the
@@ -1115,6 +1129,8 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
                 0x113 | 0x117 | 0x308 | 0x309 => false,
                 // (R282.) The conversions between integers and singles have one.
                 0x15b => false,
+                // (R287.) So the extractions.
+                0x314..=0x317 | 0x1c5 => false,
                 _ => true,
             };
             let pre_ok = if op >= 0x200 { pre == 1 } else { sse_with(op, pre) };
@@ -3680,6 +3696,35 @@ impl Emit<'_> {
                     self.fmem_at(size, false, reg, a);
                     }
                 }
+            }
+            // (R287.) The extractions: the element the byte names, of 8, 16, 32
+            // or 64 bits, to a general register (the rest of it clear) or to
+            // memory. EXTRACTPS is PEXTRD by another name.
+            0x314..=0x317 => {
+                written = None;
+                let (size, i) = match ins.op {
+                    0x314 => (Size::B, ins.imm as u32 & 15),
+                    0x315 => (Size::H, ins.imm as u32 & 7),
+                    0x316 if wide => (Size::X, ins.imm as u32 & 1),
+                    _ => (Size::W, ins.imm as u32 & 3),
+                };
+                let to = if let Rm::Reg(d) = ins.rm { d } else { T2 };
+                self.put(match size {
+                    Size::B => a64::umov_b(to, reg, i),
+                    Size::H => a64::umov_h(to, reg, i),
+                    Size::W => a64::umov_s(to, reg, i),
+                    Size::X => a64::umov_d(to, reg, i),
+                });
+                if let Rm::Mem { base, index, disp } = ins.rm {
+                    let at = self.place(base, index, disp, size as u32);
+                    self.mem_at(size, Op::Store, T2, at);
+                }
+            }
+            // PEXTRW to a general register, from an XMM register.
+            0x1c5 => {
+                written = None;
+                let Rm::Reg(s) = ins.rm else { unreachable!() };
+                self.put(a64::umov_h(reg, s, ins.imm as u32 & 7));
             }
             // MOVQ between XMM registers or from memory (F3h): the upper half zero.
             0x17e => match ins.rm {

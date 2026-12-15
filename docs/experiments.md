@@ -316,3 +316,4 @@ number passes the file's last, a new file is begun.
 - R284: a rotation whose flags may be read says its carry and overflow beside the record (2026-12-15)
 - R285: where a Haswell's sorts of singles and of integers spend their time (2026-12-15)
 - R286: every block refused at an instruction is made again, not the first alone (2026-12-15)
+- R287: the extractions of an element (PEXTRB, PEXTRW, PEXTRD, PEXTRQ, EXTRACTPS) in a block (2026-12-15)
