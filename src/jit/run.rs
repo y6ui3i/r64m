@@ -193,6 +193,8 @@ pub struct Jit {
     /// alignment (R271): translated again, their accesses are plain ones between
     /// barriers.
     refused: translate::Refused,
+    /// How many blocks had been made when each of them was first refused (R286).
+    refused_when: HashMap<u64, usize>,
     blocks: Vec<Block>,
     /// What is known of each address arrived at.
     places: HashMap<u64, Place, BuildHasherDefault<OfAddress>>,
@@ -338,6 +340,7 @@ impl Jit {
         Ok(Jit {
             spare: Default::default(),
             refused: Default::default(),
+            refused_when: HashMap::new(),
             code: Code::new(CODE_BYTES)?,
             blocks: Vec::new(),
             places: HashMap::default(),
@@ -742,10 +745,22 @@ impl Jit {
             // its size: the interpreter makes it this once, and the block is made
             // again with the instruction's accesses plain ones (R271).
             let word = unsafe { (pc as *const u32).read() };
-            if c.fault_unaligned && a64::ordered_size(word).is_some_and(|size| c.fault_addr % size != 0) && self.refused.insert(c.rip) {
-                self.stats.refused += 1;
+            // (R286.) And so is every other block that holds the instruction and
+            // was made before it was known to be refused: such a block is refused
+            // at it later, and kept as it is would be refused, by a signal, every
+            // time it runs. A block made since (what was made did not go by the
+            // set) is kept: dropped, it would be made the same again for ever.
+            if c.fault_unaligned && a64::ordered_size(word).is_some_and(|size| c.fault_addr % size != 0) {
                 let (first, found) = (block.first, self.blocks.partition_point(|b| b.code as u64 <= pc) - 1);
-                self.drop_block(first, found);
+                let known = self.refused_when.get(&c.rip).copied();
+                if known.is_none() {
+                    self.refused.insert(c.rip);
+                    self.refused_when.insert(c.rip, self.blocks.len());
+                    self.stats.refused += 1;
+                }
+                if known.is_none_or(|made| found < made) {
+                    self.drop_block(first, found);
+                }
             }
             return Ok(false);
         }
@@ -1134,6 +1149,9 @@ impl Jit {
             let _ = m.mark_code(block.pages.0, block.pages.1, false);
         }
         self.blocks.clear();
+        // (The blocks are counted from nothing again: every one made from here
+        // on is made knowing what was refused.)
+        self.refused_when.values_mut().for_each(|made| *made = 0);
         self.pads.clear();
         self.places.clear();
         self.known.clear();
@@ -8483,6 +8501,42 @@ mod tests {
             c.reg[RSI] = DATA;
         });
         assert_eq!((c.xmm[2], c.xmm[3], c.xmm[6], c.xmm[7], c.xmm[8], c.xmm[9]), (3, 2, 9, 0, 5, 0));
+    }
+
+    #[test]
+    fn every_block_refused_at_an_instruction_is_made_again() {
+        // (R286.) mov ecx, 5; again: movups [rsi], xmm1; add rax, 1; sub ecx, 1;
+        // jne again; syscall. Run once with the store at a multiple of 16: two
+        // blocks hold it, the one from the top and the one from `again`, and
+        // neither is refused. Then from the top with the store across a line of
+        // 16 bytes: the first block is refused at it and made again; the block
+        // from `again` is refused at it once, in the second turn, and made again
+        // too. Before, it was kept and refused in every turn after the first.
+        let code = [0xb9, 0x05, 0x00, 0x00, 0x00, 0x0f, 0x11, 0x0e, 0x48, 0x83, 0xc0, 0x01, 0x83, 0xe9, 0x01, 0x75, 0xf4, 0x0f, 0x05];
+        let data = [0u8; 256];
+        let run = |ordered: bool| {
+            let mut m = guest(&code, &data);
+            let mut jit = Jit::new(false, 1).unwrap();
+            jit.ordered = ordered;
+            let mut c = Cpu::new(CODE, DATA + 2048);
+            fill_xmm(&mut c);
+            c.reg[RSI] = DATA + 32;
+            let Event::Syscall = jit.run(&mut c, &mut m) else { panic!("it stopped") };
+            let before = (jit.stats.faults, jit.stats.refused);
+            (c.rip, c.reg[RSI]) = (CODE, DATA + 9);
+            let Event::Syscall = jit.run(&mut c, &mut m) else { panic!("it stopped") };
+            // And a third time: nothing is refused any more.
+            c.rip = CODE;
+            let Event::Syscall = jit.run(&mut c, &mut m) else { panic!("it stopped") };
+            let mut mem = vec![0u8; 256];
+            m.read_bytes(DATA, &mut mem).unwrap();
+            (c.reg[RAX], c.steps, mem, before, (jit.stats.faults, jit.stats.refused))
+        };
+        let (plain, ordered) = (run(false), run(true));
+        assert_eq!((plain.0, plain.1, &plain.2), (ordered.0, ordered.1, &ordered.2));
+        assert_eq!((plain.3, plain.4), ((0, 0), (0, 0)));
+        // Two faults, of one instruction: one for each block that held it.
+        assert_eq!((ordered.3, ordered.4), ((0, 0), (2, 1)));
     }
 
     #[test]
