@@ -1657,6 +1657,9 @@ struct Emit<'a> {
     /// CPU's record is as true as ever: these are only read.
     kept: [Option<u8>; 16],
     keep_next: u8,
+    /// The YMM registers (bit i for register i) whose upper halves this block has
+    /// made nothing in the CPU's record and not written since (R290).
+    nothing: u16,
     /// Loads and stores of the guest's memory are ordered as x86 orders them: the
     /// process has more than one thread.
     ordered: bool,
@@ -2552,6 +2555,7 @@ impl Emit<'_> {
             self.put(a64::stp_q(V0, V0, T0, 32 * i));
         }
         self.kept = [None; 16];
+        self.nothing = 0xffff;
         self.mark_upper(false);
     }
 
@@ -2830,6 +2834,9 @@ impl Emit<'_> {
         if let (true, Some(k)) = (load, self.kept[i as usize]) {
             self.put(a64::vlogic(VLogic::Orr, rt, k, k));
             return;
+        }
+        if !load {
+            self.nothing &= !(1 << i);
         }
         self.upper_at(T2, i);
         self.put(a64::fp_mem_imm(FpSize::Q, load, rt, T2, 0, true));
@@ -4230,10 +4237,15 @@ impl Emit<'_> {
         }
         // Behind VEX the upper half of the register written is zero after (R123):
         // it is in the CPU's own record, which blocks do not otherwise look at.
+        // (R290: once a register in a block, until an instruction of 256 bits
+        // writes it; nothing else writes the record before the block is left.)
         if let (true, Some(d)) = (ins.vex, written) {
-            let upper = offset_of!(Cpu, ymm) as u32 + 16 * d as u32;
-            self.put(a64::mem_imm(Size::X, Op::Store, a64::ZR, CPU, upper));
-            self.put(a64::mem_imm(Size::X, Op::Store, a64::ZR, CPU, upper + 8));
+            if self.nothing >> d & 1 == 0 {
+                let upper = offset_of!(Cpu, ymm) as u32 + 16 * d as u32;
+                self.put(a64::mem_imm(Size::X, Op::Store, a64::ZR, CPU, upper));
+                self.put(a64::mem_imm(Size::X, Op::Store, a64::ZR, CPU, upper + 8));
+                self.nothing |= 1 << d;
+            }
             self.kept[d as usize] = None;
         }
         self.vex = false;
@@ -4688,7 +4700,7 @@ fn emptied<T>(v: &mut Vec<T>) -> Vec<T> {
 /// than one thread: every load and store of the guest's memory keeps x86's order
 /// between threads.
 pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &Refused, spare: &mut Spare) -> Option<Built> {
-    let mut e = Emit { w: emptied(&mut spare.words), marked: false, kept: [None; 16], keep_next: 0, ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), now: (0, 0), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, strict: strict(), plain: false, refused: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new), idle: Vec::new(), leaves: None };
+    let mut e = Emit { w: emptied(&mut spare.words), marked: false, kept: [None; 16], keep_next: 0, nothing: 0, ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), now: (0, 0), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, strict: strict(), plain: false, refused: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new), idle: Vec::new(), leaves: None };
     let mut starts = emptied(&mut spare.starts);
     let mut taken: Vec<Taken> = Vec::new();
     let mut sse = false;

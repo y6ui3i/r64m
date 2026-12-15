@@ -6827,6 +6827,44 @@ mod tests {
     }
 
     #[test]
+    fn an_upper_half_is_made_nothing_once_in_a_block() {
+        // R290. vpaddd xmm1, xmm2, xmm3 (A, behind VEX, of 128 bits: the upper
+        // half of YMM1 is nothing after), vpaddd ymm1, ymm2, ymm3 (Y), vpaddd
+        // xmm4, xmm2, xmm3 (B), vzeroupper (Z).
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        use crate::jit::translate::translate;
+        let (a, y, b, z) = ([0xc5u8, 0xe9, 0xfe, 0xcb], [0xc5u8, 0xed, 0xfe, 0xcb], [0xc5u8, 0xe9, 0xfe, 0xe3], [0xc5u8, 0xf8, 0x77]);
+        let program = |parts: &[&[u8]]| [&parts.concat()[..], &[0x0f, 0x05]].concat();
+        let words = |parts: &[&[u8]]| translate(&guest(&program(parts), &[]), CODE, false).unwrap().words.len();
+        // The second to the same register has not the two stores (each register
+        // has its own); after one of 256 bits wrote the register it has them again; after
+        // VZEROUPPER none has.
+        assert_eq!(words(&[&a, &b, &a, &b]) - words(&[&a, &b]), 2);
+        assert_eq!(words(&[&a, &b, &b]) - words(&[&a, &b]), 1);
+        assert_eq!(words(&[&a, &a, &a]) - words(&[&a, &a]), 1);
+        assert_eq!(words(&[&a, &y, &a]), words(&[&a, &y]) + 3);
+        assert_eq!(words(&[&z, &a, &b]) + 4, words(&[&a, &b, &z]));
+        // And the CPU is left as the interpreter leaves it (`checked` holds each
+        // block to it): the upper half written is nothing, the others as they were.
+        for parts in [&[&a[..], &a][..], &[&a, &y, &a], &[&y, &a, &a, &y], &[&y, &a, &y, &a, &b], &[&y, &z, &a, &y, &a], &[&a, &b, &y, &z, &y, &a]] {
+            let (c, _) = checked(&program(parts), &[], &|c| {
+                for i in 0..32 {
+                    c.xmm[i] = telling(i as u64);
+                    c.ymm[i] = telling(i as u64 + 100);
+                }
+            });
+            let last = *parts.last().unwrap();
+            let want = if last == &y[..] { None } else { Some([0, 0]) };
+            if let Some(want) = want {
+                assert_eq!([c.ymm[2], c.ymm[3]], want, "{parts:02x?}");
+            } else {
+                assert_ne!([c.ymm[2], c.ymm[3]], [0, 0], "{parts:02x?}");
+            }
+        }
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
+    #[test]
     fn upper_halves_kept_through_a_block() {
         // R264. Long runs of instructions in one block, each reading or writing
         // upper halves, drawn in turn from every kind there is (the element-wise
