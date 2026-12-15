@@ -572,6 +572,10 @@ pub const REC_KEEP: u64 = 0x30;
 /// `REC_CARRY_SET` is. The other flags are the record's still.
 pub const REC_CARRY_GIVEN: u64 = 1 << 24;
 pub const REC_CARRY_SET: u64 = 1 << 25;
+/// And the same of the overflow (R284): given since by a rotation, which changes the
+/// carry and the overflow and leaves the rest, and set if `REC_OVERFLOW_SET` is.
+pub const REC_OVERFLOW_GIVEN: u64 = 1 << 26;
+pub const REC_OVERFLOW_SET: u64 = 1 << 27;
 /// UCOMIS and COMIS: the two operands' bits, singles (width 32) or doubles.
 pub const REC_FLOAT: u64 = 0x0a;
 
@@ -713,6 +717,11 @@ pub fn settle(c: &mut Cpu) {
         0 | REC_CARRY_SET => f,
         REC_CARRY_GIVEN => f & !CF,
         _ => f | CF,
+    };
+    let f = match kind & (REC_OVERFLOW_GIVEN | REC_OVERFLOW_SET) {
+        0 | REC_OVERFLOW_SET => f,
+        REC_OVERFLOW_GIVEN => f & !OF,
+        _ => f | OF,
     };
     c.rflags = c.rflags & !ARITH | f;
     c.flag_rec[0] = 0;
