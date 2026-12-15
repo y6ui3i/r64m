@@ -1660,6 +1660,9 @@ struct Emit<'a> {
     /// The YMM registers (bit i for register i) whose upper halves this block has
     /// made nothing in the CPU's record and not written since (R290).
     nothing: u16,
+    /// The kept registers this instruction reads or writes (bit i for v20 + i):
+    /// none of them is taken for another upper half before the next instruction.
+    held: u16,
     /// Loads and stores of the guest's memory are ordered as x86 orders them: the
     /// process has more than one thread.
     ordered: bool,
@@ -2572,8 +2575,9 @@ impl Emit<'_> {
                 let (to, from) = if load { (reg, other) } else { (other, reg) };
                 if to != from {
                     self.put(a64::vlogic(VLogic::Orr, to, from, from));
-                    self.upper(true, V1, from);
-                    self.upper(false, V1, to);
+                    let (from_upper, to_upper) = (self.upper_in(from), self.upper_out(to));
+                    self.put(a64::vlogic(VLogic::Orr, to_upper, from_upper, from_upper));
+                    self.upper_put(to);
                 }
             }
             Rm::Mem { base, index, disp } => {
@@ -2599,23 +2603,26 @@ impl Emit<'_> {
                 match (load, one) {
                     // Into the host's own first: a load that faults has changed
                     // nothing.
+                    // (R289: the upper half into the register it is kept in,
+                    // which nothing reads after a fault.)
                     (true, _) => {
-                        self.pair(a, V0, V1);
+                        let upper = self.upper_out(reg);
+                        self.pair(a, V0, upper);
                         self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
-                        self.upper(false, V1, reg);
+                        self.upper_put(reg);
                     }
                     (false, true) => {
-                        self.upper(true, V1, reg);
+                        let upper = self.upper_in(reg);
                         self.put(a64::arith(true, false, false, T0, BASE, a, 0));
-                        self.put(a64::stp_q(reg, V1, T0, 0));
+                        self.put(a64::stp_q(reg, upper, T0, 0));
                     }
                     // Two stores, the lower first (a fault is at the address the
                     // instruction's own would be at).
                     (false, false) => {
-                        self.upper(true, V1, reg);
+                        let upper = self.upper_in(reg);
                         self.fmem(FpSize::Q, false, reg, a);
                         self.put(a64::arith_imm(true, false, false, T0, a, 16, false));
-                        self.fmem(FpSize::Q, false, V1, T0);
+                        self.fmem(FpSize::Q, false, upper, T0);
                     }
                 }
             }
@@ -2835,13 +2842,54 @@ impl Emit<'_> {
             self.put(a64::vlogic(VLogic::Orr, rt, k, k));
             return;
         }
+        self.upper_mem(load, rt, i);
+        let k = self.keep(i);
+        self.put(a64::vlogic(VLogic::Orr, k, rt, rt));
+    }
+
+    /// The upper half of YMM register `i` in the CPU's record, loaded into the
+    /// host's `rt` or stored from it: at a constant from the CPU's pointer where
+    /// the constant reaches (R289).
+    fn upper_mem(&mut self, load: bool, rt: u8, i: u8) {
+        // (R290: what is stored is no longer known to be nothing.)
         if !load {
             self.nothing &= !(1 << i);
         }
-        self.upper_at(T2, i);
-        self.put(a64::fp_mem_imm(FpSize::Q, load, rt, T2, 0, true));
+        let off = offset_of!(Cpu, ymm) as i32 + 16 * i as i32;
+        if a64::reaches_scaled(4, off as i64) {
+            self.put(a64::fp_mem_imm(FpSize::Q, load, rt, CPU, off, true));
+        } else {
+            self.upper_at(T2, i);
+            self.put(a64::fp_mem_imm(FpSize::Q, load, rt, T2, 0, true));
+        }
+    }
+
+    /// The register of the host's that the upper half of YMM register `i` is in,
+    /// to be read and not written (R289): the one it is kept in, loaded from the
+    /// CPU's record if it was not kept.
+    fn upper_in(&mut self, i: u8) -> u8 {
+        if let Some(k) = self.kept[i as usize] {
+            self.held |= 1 << (k - KEPT);
+            return k;
+        }
         let k = self.keep(i);
-        self.put(a64::vlogic(VLogic::Orr, k, rt, rt));
+        self.upper_mem(true, k, i);
+        k
+    }
+
+    /// The register of the host's that the upper half of YMM register `i` is to
+    /// be made in (R289): the one it is kept in, or one it now is; what it holds
+    /// is the upper half only once `upper_put` has stored it, and the sources'
+    /// registers are asked for before this one (it is not loaded).
+    fn upper_out(&mut self, i: u8) -> u8 {
+        self.keep(i)
+    }
+
+    /// The upper half of YMM register `i`, made in the register `upper_out` gave,
+    /// stored to the CPU's record.
+    fn upper_put(&mut self, i: u8) {
+        let k = self.kept[i as usize].unwrap();
+        self.upper_mem(false, k, i);
     }
 
     /// A register of the host's for the upper half of YMM register `i` to be kept
@@ -2849,9 +2897,14 @@ impl Emit<'_> {
     /// kept there loses.
     fn keep(&mut self, i: u8) -> u8 {
         if let Some(k) = self.kept[i as usize] {
+            self.held |= 1 << (k - KEPT);
             return k;
         }
+        while self.held >> self.keep_next & 1 == 1 {
+            self.keep_next = (self.keep_next + 1) % KEPT_MANY;
+        }
         let k = KEPT + self.keep_next;
+        self.held |= 1 << self.keep_next;
         self.keep_next = (self.keep_next + 1) % KEPT_MANY;
         for had in self.kept.iter_mut().filter(|had| **had == Some(k)) {
             *had = None;
@@ -3150,13 +3203,20 @@ impl Emit<'_> {
     /// anything is written; the shifts write the register vvvv names.
     fn ymm_lane(&mut self, ins: &Ins) {
         let d = if matches!(ins.op, 0x171..=0x173) { ins.v } else { ins.reg };
-        let b = self.ymm_operand(ins.rm);
-        // (PSHUFB and PALIGNR have a first source.)
-        if matches!(ins.op, 0x200 | 0x30f) {
-            self.upper(true, V0, ins.v);
-        }
-        self.lane(ins, V0, V0, V2, VX);
-        self.upper(false, V0, d);
+        let (b, b_upper) = match ins.rm {
+            Rm::Reg(s) => (s, self.upper_in(s)),
+            Rm::Mem { base, index, disp } => {
+                let a = self.address(base, index, disp);
+                self.pair(a, V1, V2);
+                (V1, V2)
+            }
+        };
+        // (PSHUFB and PALIGNR have a first source; the others do not read it.
+        // R289: the upper halves where they are kept.)
+        let a_upper = if matches!(ins.op, 0x200 | 0x30f) { self.upper_in(ins.v) } else { b_upper };
+        let d_upper = self.upper_out(d);
+        self.lane(ins, d_upper, a_upper, b_upper, VX);
+        self.upper_put(d);
         self.lane(ins, d, ins.v, b, V0);
         self.mark_upper(true);
     }
@@ -3517,22 +3577,21 @@ impl Emit<'_> {
             }
             // Element by element: the host's instruction on the lower halves, and
             // again on the upper.
+            // (R289: the upper halves where they are kept.)
             op => {
-                let b = match ins.rm {
-                    Rm::Reg(s) => {
-                        upper(self, true, V2, s);
-                        s
-                    }
+                let (b, b_upper) = match ins.rm {
+                    Rm::Reg(s) => (s, self.upper_in(s)),
                     Rm::Mem { base, index, disp } => {
                         let a = self.address(base, index, disp);
                         self.pair(a, V1, V2);
-                        V1
+                        (V1, V2)
                     }
                 };
-                upper(self, true, V0, v);
+                let v_upper = self.upper_in(v);
+                let d_upper = self.upper_out(reg);
                 self.put(lanewise(op, ins.pre, reg, v, b));
-                self.put(lanewise(op, ins.pre, V0, V0, V2));
-                upper(self, false, V0, reg);
+                self.put(lanewise(op, ins.pre, d_upper, v_upper, b_upper));
+                self.upper_put(reg);
             }
         }
         self.mark_upper(true);
@@ -3547,6 +3606,7 @@ impl Emit<'_> {
         // The first source: the register written, or behind VEX one of its own.
         let v = ins.v;
         self.vex = ins.vex;
+        self.held = 0;
         // The register an instruction behind VEX writes, whose upper half it makes
         // zero; none for a store to memory.
         if ins.long {
@@ -4700,7 +4760,7 @@ fn emptied<T>(v: &mut Vec<T>) -> Vec<T> {
 /// than one thread: every load and store of the guest's memory keeps x86's order
 /// between threads.
 pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &Refused, spare: &mut Spare) -> Option<Built> {
-    let mut e = Emit { w: emptied(&mut spare.words), marked: false, kept: [None; 16], keep_next: 0, nothing: 0, ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), now: (0, 0), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, strict: strict(), plain: false, refused: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new), idle: Vec::new(), leaves: None };
+    let mut e = Emit { w: emptied(&mut spare.words), marked: false, kept: [None; 16], keep_next: 0, nothing: 0, held: 0, ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), now: (0, 0), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, strict: strict(), plain: false, refused: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new), idle: Vec::new(), leaves: None };
     let mut starts = emptied(&mut spare.starts);
     let mut taken: Vec<Taken> = Vec::new();
     let mut sse = false;
