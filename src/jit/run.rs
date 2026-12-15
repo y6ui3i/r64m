@@ -3398,6 +3398,103 @@ mod tests {
     }
 
     #[test]
+    fn extractions_of_an_element() {
+        // (R287.) PEXTRB, PEXTRW, PEXTRD, PEXTRQ and EXTRACTPS, behind 66h and
+        // behind VEX: from XMM1 and XMM9, to RAX, RBX and R10 and to memory at
+        // two distances; every element named, and bytes larger than there are
+        // elements. And PEXTRW's older form, to a register.
+        let mut list: Vec<(Vec<u8>, usize)> = Vec::new();
+        for by in [0u8, 1, 2, 3, 5, 7, 8, 15, 0x5a, 0xff] {
+            for x in [1u8, 9] {
+                for to in [Ok(0u8), Ok(3), Ok(10), Err(0u8), Err(0x3b)] {
+                    let (b, modrm, at) = match to {
+                        Ok(r) => (r >> 3, 0xc0 | (x & 7) << 3 | r & 7, None),
+                        Err(at) => (0, 0x46 | (x & 7) << 3, Some(at)),
+                    };
+                    for op in [0x14u8, 0x15, 0x16, 0x17] {
+                        for w in [false, true] {
+                            if w && op != 0x16 {
+                                continue;
+                            }
+                            let rex = 0x40 | (w as u8) << 3 | (x >> 3) << 2 | b;
+                            let mut legacy = vec![0x66];
+                            if rex != 0x40 {
+                                legacy.push(rex);
+                            }
+                            legacy.extend([0x0f, 0x3a, op, modrm]);
+                            legacy.extend(at);
+                            legacy.push(by);
+                            list.push((legacy, 1));
+                            let mut behind = vex3(3, 1, false, op, x, 0, to);
+                            behind[2] |= (w as u8) << 7;
+                            behind.push(by);
+                            list.push((behind, 1));
+                        }
+                    }
+                    if let Ok(r) = to {
+                        // pextrw r, x, by: the register is in the field.
+                        let rex = 0x40 | (r >> 3) << 2 | x >> 3;
+                        let mut legacy = vec![0x66];
+                        if rex != 0x40 {
+                            legacy.push(rex);
+                        }
+                        legacy.extend([0x0f, 0xc5, 0xc0 | (r & 7) << 3 | x & 7, by]);
+                        list.push((legacy, 1));
+                        let mut behind = vex3(1, 1, false, 0xc5, r, 0, Ok(x));
+                        behind.push(by);
+                        list.push((behind, 1));
+                    }
+                }
+            }
+        }
+        let data: Vec<u8> = (0..256u64).map(|i| (telling(i / 8 + 900) >> (8 * (i % 8))) as u8).collect();
+        let n = sse(&list, 2, &|_| data.clone(), &|case, c| {
+            c.reg[RSI] = DATA + 64;
+            (c.reg[RAX], c.reg[RBX], c.reg[10]) = (u64::MAX, 0x1111_2222_3333_4444, 0xaaaa_bbbb_cccc_dddd);
+            for i in 0..32 {
+                c.xmm[i] = telling(i as u64 + 31 * case as u64 + 3);
+                c.ymm[i] = telling(i as u64 + 200);
+            }
+        });
+        assert_eq!(n as usize, list.len() * 2);
+        // To memory no byte more than the element is written (`sse` holds memory
+        // to the interpreter only where the interpreter wrote): the bytes on
+        // both sides of it stay as they were.
+        for (op, w, bytes) in [(0x14u8, false, 1usize), (0x15, false, 2), (0x16, false, 4), (0x17, false, 4), (0x16, true, 8)] {
+            let mut code = vec![0x66];
+            if w {
+                code.push(0x48);
+            }
+            code.extend([0x0f, 0x3a, op, 0x4e, 0x08, 0x00, 0x0f, 0x05]);
+            let (_, m) = checked(&code, &[0x55; 64], &|c| {
+                c.reg[RSI] = DATA + 16;
+                (c.xmm[2], c.xmm[3]) = (0x8877_6655_4433_2211, 0xffee_ddcc_bbaa_0099);
+            });
+            let mut got = [0u8; 24];
+            m.read_bytes(DATA + 16, &mut got).unwrap();
+            let mut want = [0x55u8; 24];
+            want[8..8 + bytes].copy_from_slice(&0x8877_6655_4433_2211u64.to_le_bytes()[..bytes]);
+            assert_eq!(got, want, "opcode {op:#x}, {bytes} bytes");
+        }
+        // Not translated: into RSP; of 256 bits; W where it says nothing of quads;
+        // without 66h; PEXTRW's older form from memory or into RSP, or without
+        // 66h (of an MMX register); behind VEX with a first source named.
+        for not in [
+            &[0x66u8, 0x0f, 0x3a, 0x16, 0xcc, 0x01, 0x0f, 0x05][..],
+            &[0xc4, 0xe3, 0x7d, 0x16, 0xc8, 0x01, 0x0f, 0x05],
+            &[0xc4, 0xe3, 0xf9, 0x14, 0xc8, 0x01, 0x0f, 0x05],
+            &[0x0f, 0x3a, 0x16, 0xc8, 0x01, 0x0f, 0x05],
+            &[0x66, 0x0f, 0xc5, 0x06, 0x01, 0x0f, 0x05],
+            &[0x66, 0x0f, 0xc5, 0xe1, 0x01, 0x0f, 0x05],
+            &[0x0f, 0xc5, 0xc1, 0x01, 0x0f, 0x05],
+            &[0xc4, 0xe3, 0x71, 0x16, 0xc8, 0x01, 0x0f, 0x05],
+            &[0xc5, 0xf1, 0xc5, 0xc1, 0x01, 0x0f, 0x05],
+        ] {
+            assert!(translate(&guest(not, &[]), CODE, false).is_none(), "{not:02x?}");
+        }
+    }
+
+    #[test]
     fn masked_moves() {
         // R280. VMASKMOVPS and VMASKMOVPD from memory and to it (an Ivy Bridge's
         // too), VPMASKMOVD and VPMASKMOVQ (a Haswell's): of 128 and of 256 bits,
