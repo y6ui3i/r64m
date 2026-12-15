@@ -3457,8 +3457,28 @@ mod tests {
             }
         });
         assert_eq!(n as usize, list.len() * 2);
+        // To memory no byte more than the element is written (`sse` holds memory
+        // to the interpreter only where the interpreter wrote): the bytes on
+        // both sides of it stay as they were.
+        for (op, w, bytes) in [(0x14u8, false, 1usize), (0x15, false, 2), (0x16, false, 4), (0x17, false, 4), (0x16, true, 8)] {
+            let mut code = vec![0x66];
+            if w {
+                code.push(0x48);
+            }
+            code.extend([0x0f, 0x3a, op, 0x4e, 0x08, 0x00, 0x0f, 0x05]);
+            let (_, m) = checked(&code, &[0x55; 64], &|c| {
+                c.reg[RSI] = DATA + 16;
+                (c.xmm[2], c.xmm[3]) = (0x8877_6655_4433_2211, 0xffee_ddcc_bbaa_0099);
+            });
+            let mut got = [0u8; 24];
+            m.read_bytes(DATA + 16, &mut got).unwrap();
+            let mut want = [0x55u8; 24];
+            want[8..8 + bytes].copy_from_slice(&0x8877_6655_4433_2211u64.to_le_bytes()[..bytes]);
+            assert_eq!(got, want, "opcode {op:#x}, {bytes} bytes");
+        }
         // Not translated: into RSP; of 256 bits; W where it says nothing of quads;
-        // without 66h; PEXTRW's older form from memory or into RSP.
+        // without 66h; PEXTRW's older form from memory or into RSP, or without
+        // 66h (of an MMX register); behind VEX with a first source named.
         for not in [
             &[0x66u8, 0x0f, 0x3a, 0x16, 0xcc, 0x01, 0x0f, 0x05][..],
             &[0xc4, 0xe3, 0x7d, 0x16, 0xc8, 0x01, 0x0f, 0x05],
@@ -3466,6 +3486,9 @@ mod tests {
             &[0x0f, 0x3a, 0x16, 0xc8, 0x01, 0x0f, 0x05],
             &[0x66, 0x0f, 0xc5, 0x06, 0x01, 0x0f, 0x05],
             &[0x66, 0x0f, 0xc5, 0xe1, 0x01, 0x0f, 0x05],
+            &[0x0f, 0xc5, 0xc1, 0x01, 0x0f, 0x05],
+            &[0xc4, 0xe3, 0x71, 0x16, 0xc8, 0x01, 0x0f, 0x05],
+            &[0xc5, 0xf1, 0xc5, 0xc1, 0x01, 0x0f, 0x05],
         ] {
             assert!(translate(&guest(not, &[]), CODE, false).is_none(), "{not:02x?}");
         }
