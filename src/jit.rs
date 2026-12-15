@@ -279,9 +279,13 @@ impl Code {
             return Err(io::Error::last_os_error());
         }
         let start = p as usize;
-        // The end first, so that a place with its start set is whole.
+        // The end first, so that a place with its start set is whole; and only into a
+        // place that has none, for another thread may have taken it since its start
+        // was looked at, and its end is not to be written over (R291).
         for (place, piece) in PIECES.iter().enumerate() {
-            if piece[0].load(Ordering::Acquire) == 0 && piece[1].swap(start + bytes, Ordering::AcqRel) == 0 {
+            if piece[0].load(Ordering::Acquire) == 0
+                && piece[1].compare_exchange(0, start + bytes, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+            {
                 piece[0].store(start, Ordering::Release);
                 return Ok(Code { base: p as *mut u32, room: bytes / 4, used: 0, end: bytes / 4, place });
             }
@@ -583,6 +587,34 @@ mod tests {
         let way_in = enter as *const () as usize;
         assert!(begin > way_in && end < way_in + 400);
         assert!(runs_blocks(begin) && runs_blocks(end - 4) && !runs_blocks(end) && !runs_blocks(way_in));
+    }
+
+    #[test]
+    fn pieces_made_at_once_are_each_known_whole() {
+        // R291. Threads let go together each make a piece; every one is generated
+        // code from its first instruction to its last while it is there. (One that
+        // came second to a place once left its own end in the first's.)
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 2000;
+        let together = std::sync::Barrier::new(THREADS);
+        let unknown = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    for _ in 0..ROUNDS {
+                        together.wait();
+                        let code = Code::new(1 << 16).unwrap();
+                        together.wait();
+                        let first = code.base as usize;
+                        if !is_generated(first) || !is_generated(first + (1 << 16) - 4) {
+                            unknown.fetch_add(1, Ordering::Relaxed);
+                        }
+                        together.wait();
+                    }
+                });
+            }
+        });
+        assert_eq!(unknown.load(Ordering::Relaxed), 0, "of {} pieces", THREADS * ROUNDS);
     }
 
     #[test]
