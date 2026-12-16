@@ -15,13 +15,19 @@
  * a processor shows by itself is seen with the same file.)
  * With ACROSS (R271) x and y each lie across a line of 16 bytes, at no multiple
  * of 8: an arm64 host refuses its ordered loads and stores there, and what r64m
- * makes of them in their stead is held to the same. */
+ * makes of them in their stead is held to the same.
+ * With STRINGS (R293) one of a thread's two stores is made by STOSQ, which r64m's
+ * interpreter runs between two blocks, the second in one round and the first in
+ * the next. */
 #define _GNU_SOURCE
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
 
-enum { ROUNDS = 5000, THREADS = 4, TESTS = 8 };
+#ifndef ROUNDS
+#define ROUNDS 5000
+#endif
+enum { THREADS = 4, TESTS = 8 };
 #ifdef ACROSS
 static struct { char before[12]; volatile long v; char apart[108]; } __attribute__((packed, aligned(128))) X, Y;
 static struct { volatile long v; char apart[120]; } __attribute__((aligned(128))) now, ended, got[THREADS][2];
@@ -42,10 +48,19 @@ static inline void swap_in(volatile long *p) { *p = 1; }
 static inline void locked(void) {}
 #endif
 
-static inline void body(int id) {
+#if defined(STRINGS) && defined(__x86_64__)
+static inline void put(volatile long *p, long v, int by_string) {
+    if (by_string) __asm__ volatile("stosq" : "+D"(p) : "a"(v) : "memory");
+    else *p = v;
+}
+#else
+static inline void put(volatile long *p, long v, int by_string) { (void)by_string; *p = v; }
+#endif
+
+static inline void body(int id, int odd) {
     long a = 0, b = 0;
     switch (test * 4 + id) {
-    case 0: x = 1; y = 1; break;
+    case 0: put(&x, 1, !odd); put(&y, 1, odd); break;
     case 1: a = y; b = x; break;
     case 4: x = 1; fence(); a = y; break;
     case 5: y = 1; fence(); a = x; break;
@@ -53,12 +68,12 @@ static inline void body(int id) {
     case 9: swap_in(&y); a = x; break;
     case 12: x = 1; locked(); a = y; break;
     case 13: y = 1; locked(); a = x; break;
-    case 16: a = x; y = 1; break;
-    case 17: a = y; x = 1; break;
-    case 20: x = 1; y = 2; break;
-    case 21: y = 1; x = 2; break;
-    case 24: x = 2; y = 1; break;
-    case 25: a = y; x = 1; break;
+    case 16: a = x; put(&y, 1, odd); break;
+    case 17: a = y; put(&x, 1, odd); break;
+    case 20: put(&x, 1, !odd); put(&y, 2, odd); break;
+    case 21: put(&y, 1, !odd); put(&x, 2, odd); break;
+    case 24: put(&x, 2, !odd); put(&y, 1, odd); break;
+    case 25: a = y; put(&x, 1, odd); break;
     case 28: x = 1; break;
     case 29: y = 1; break;
     case 30: a = x; b = y; break;
@@ -79,7 +94,7 @@ static void *worker(void *arg) {
         wait_for(&now.v, k);
         /* A few turns of nothing, different each round and for each thread. */
         for (volatile long idle = (k * 7 + id * 13) % 24; idle > 0; idle--) ;
-        body(id);
+        body(id, k & 1);
         __sync_fetch_and_add(&ended.v, 1);
     }
     return 0;

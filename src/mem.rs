@@ -84,7 +84,9 @@ pub struct Region {
 /// answers 0: the handler of faults sends the thread on at the routine's second
 /// ending (`refused_store`). Some of the bytes may have been written by then.
 ///
-/// By the widest stores that fit: eight bytes at a time, then four, two, one. A
+/// By the widest stores that fit: thirty-two bytes at a time, then eight, four, two,
+/// one. (Of a pair of vector registers each eight bytes at a multiple of eight are
+/// one store as well: R293.) A
 /// store of two, four or eight bytes is one store, as it is on x86, where another
 /// thread reads the old value or the new and never some bytes of each. (R064: it
 /// was a byte at a time. Go's runtime read a pointer that another thread was
@@ -94,12 +96,18 @@ pub struct Region {
 #[unsafe(naked)]
 unsafe extern "C" fn store_or_not(to: *mut u8, from: *const u8, len: usize) -> u64 {
     core::arch::naked_asm!(
-        "2: cmp x2, #8",
+        "2: cmp x2, #32",
+        "b.lo 3f",
+        "ldp q0, q1, [x1], #32",
+        "stp q0, q1, [x0], #32",
+        "sub x2, x2, #32",
+        "b 2b",
+        "3: cmp x2, #8",
         "b.lo 4f",
         "ldr x3, [x1], #8",
         "str x3, [x0], #8",
         "sub x2, x2, #8",
-        "b 2b",
+        "b 3b",
         "4: tbz x2, #2, 5f",
         "ldr w3, [x1], #4",
         "str w3, [x0], #4",
@@ -116,8 +124,8 @@ unsafe extern "C" fn store_or_not(to: *mut u8, from: *const u8, len: usize) -> u
     )
 }
 
-/// How long `store_or_not` is up to its second ending: seventeen instructions.
-const STORE_OR_NOT: usize = 17 * 4;
+/// How long `store_or_not` is up to its second ending: twenty-three instructions.
+const STORE_OR_NOT: usize = 23 * 4;
 
 /// Adds nothing to the byte at `at`, as one act (`ldaddb wzr, w3, [x0]`), and
 /// answers 1; or 0 if the host refuses the store, as `store_or_not` does.
@@ -703,7 +711,13 @@ impl Mem {
             self.note(addr, from.len());
         }
         if self.shared.is_some() {
-            return self.store_shared(addr, from);
+            // A block's store before this one is a releasing one, which does not hold
+            // back a plain store after it: the barrier does (R293). (A load needs
+            // none: x86 lets it pass a store, and a block's loads hold it back.)
+            self.ordered();
+            self.store_shared(addr, from)?;
+            self.ordered();
+            return Ok(());
         }
         // The list allowed it, and the host is at least as open as the list; but a
         // page may have nothing there (R151), as `copy_out` says.
@@ -719,20 +733,27 @@ impl Mem {
     /// code, and then the host refuses the store (a thread of a JVM writes methods
     /// into pages another is running from, all the time: R047). So the store is one
     /// that can be refused: then the list is looked at again, and the answer is the
-    /// list's, which the caller meets as it meets any store beside code.
+    /// list's, which the caller meets as it meets any store beside code. The barriers
+    /// before and after are the caller's.
     #[cold]
     fn store_shared(&mut self, addr: u64, from: &[u8]) -> Result<(), Fault> {
+        self.copy_shared(addr, from.as_ptr(), from.len())
+    }
+
+    /// `store_shared` from an address of the host's, which may be in the guest's
+    /// memory too. (If it is the reading that the host refuses, the fault said is
+    /// not the place's: `copy_up`'s caller goes by whether there was one.)
+    fn copy_shared(&mut self, addr: u64, from: *const u8, len: usize) -> Result<(), Fault> {
         for _ in 0..3 {
-            if unsafe { store_or_not(self.host(addr), from.as_ptr(), from.len()) } != 0 {
-                self.ordered();
+            if unsafe { store_or_not(self.host(addr), from, len) } != 0 {
                 return Ok(());
             }
-            let refused = self.refused(addr, from.len(), Access::Write);
+            let refused = self.refused(addr, len, Access::Write);
             if refused.bus {
                 return Err(refused);
             }
             self.renew();
-            self.check(addr, from.len() as u64, Access::Write)?;
+            self.check(addr, len as u64, Access::Write)?;
         }
         Err(Fault::at(addr, Access::Write))
     }
@@ -931,11 +952,30 @@ impl Mem {
         let len = n.checked_mul(bytes).unwrap_or(u64::MAX);
         self.check(addr, len, Access::Write)?;
         if self.shared.is_some() {
-            // An element at a time, each a store that can be refused.
-            let element = v.to_le_bytes();
-            for i in 0..n {
-                self.store_shared(addr + i * bytes, &element[..bytes as usize])?;
+            // From a run of the value, by stores that can be refused, with a barrier
+            // before the first and after the last: x86 promises no order among the
+            // stores of one string instruction (R293; until then it was an element at
+            // a time with a barrier after each). Refused part of the way, the caller
+            // writes it all again an element at a time.
+            let eight = match bytes {
+                1 => v as u8 as u64 * 0x0101_0101_0101_0101,
+                2 => v as u16 as u64 * 0x0001_0001_0001_0001,
+                4 => v as u32 as u64 * 0x0000_0001_0000_0001,
+                _ => v,
+            };
+            let run = [eight.to_le_bytes(); 512 / 8 + 1];
+            let run = run.as_flattened();
+            self.ordered();
+            let head = (addr.wrapping_neg() % 8).min(len);
+            self.store_shared(addr, &run[..head as usize])?;
+            let mut done = head;
+            while done < len {
+                let now = (len - done).min(512);
+                let from = (done % bytes) as usize;
+                self.store_shared(addr + done, &run[from..from + now as usize])?;
+                done += now;
             }
+            self.ordered();
             return Ok(());
         }
         let at = self.host(addr);
@@ -962,8 +1002,22 @@ impl Mem {
             return Some(Err(f));
         }
         if self.shared.is_some() {
-            let held = unsafe { std::slice::from_raw_parts(self.host(from), len as usize) }.to_vec();
-            return Some(self.store_shared(to, &held));
+            // Straight from the one to the other where they lie apart (R293); else by
+            // way of a copy, since what is refused part of the way is begun again by
+            // the caller, and would have written over what it copies from. What lies
+            // before the target's next multiple of 8 goes first, so that a pointer
+            // there is one store.
+            let held;
+            let mut at: *const u8 = self.host(from);
+            if to < from && from - to < len {
+                held = unsafe { std::slice::from_raw_parts(at, len as usize) }.to_vec();
+                at = held.as_ptr();
+            }
+            self.ordered();
+            let head = (to.wrapping_neg() % 8).min(len);
+            let copied = self.copy_shared(to, at, head as usize).and_then(|()| self.copy_shared(to + head, unsafe { at.add(head as usize) }, (len - head) as usize));
+            self.ordered();
+            return Some(copied);
         }
         unsafe { ptr::copy(self.host(from), self.host(to), len as usize) };
         Some(Ok(()))
@@ -1545,6 +1599,58 @@ mod tests {
         // A count that no memory could hold is a fault, not a wrapped length.
         assert_eq!(m.fill(A, 0, 8, u64::MAX), Err(fault(top, Access::Write)));
         m.fill(A, 1, 8, 0).unwrap();
+    }
+
+    /// Memory that a second thread has (R293): whole fills and copies of every length
+    /// about the sizes they are made by, from and to every place within eight bytes,
+    /// write what one element after another would and nothing beside it.
+    #[test]
+    fn fills_and_copies_of_shared_memory_are_whole_and_no_more() {
+        let mut m = mem();
+        m.map(A, 4 * PAGE, RW).unwrap();
+        let _second = m.view();
+        assert!(m.is_shared());
+        let source: Vec<u8> = (0..2 * PAGE).map(|i| (i % 251) as u8 + 1).collect();
+        m.write_bytes(A, &source).unwrap();
+        let (to, room) = (A + 2 * PAGE, 1200usize);
+        let clear = vec![0u8; room];
+        let mut got = vec![0u8; room];
+        for at in 0..8usize {
+            for len in (0..80).chain([511, 512, 513, 519, 520, 521, 1024, 1031]) {
+                for off in [0, 1, 4, 7] {
+                    m.write_bytes(to, &clear).unwrap();
+                    assert_eq!(m.copy_up(to + at as u64, A + off as u64, len as u64), Some(Ok(())));
+                    m.read_bytes(to, &mut got).unwrap();
+                    let mut want = clear.clone();
+                    want[at..at + len].copy_from_slice(&source[off..off + len]);
+                    assert!(got == want, "a copy of {len} from {off} to {at}");
+                }
+                for bytes in [1usize, 2, 4, 8] {
+                    let value = 0x8877_6655_4433_2211u64;
+                    let n = len / bytes;
+                    m.write_bytes(to, &clear).unwrap();
+                    m.fill(to + at as u64, value, bytes as u64, n as u64).unwrap();
+                    m.read_bytes(to, &mut got).unwrap();
+                    let mut want = clear.clone();
+                    for i in 0..n * bytes {
+                        want[at + i] = value.to_le_bytes()[i % bytes];
+                    }
+                    assert!(got == want, "{n} of {bytes} bytes at {at}");
+                }
+            }
+        }
+        // Downward over itself, by less than is written at a time.
+        assert_eq!(m.copy_up(A + 3, A + 8, 100), Some(Ok(())));
+        let mut got = [0u8; 100];
+        m.read_bytes(A + 3, &mut got).unwrap();
+        assert_eq!(got, source[8..108]);
+        assert!(m.copy_up(A + 9, A + 8, 100).is_none());
+        // Not all there: nothing written.
+        let top = A + 4 * PAGE;
+        m.write_bytes(top - 8, &[7; 8]).unwrap();
+        assert_eq!(m.fill(top - 8, 0, 8, 2), Err(fault(top, Access::Write)));
+        assert_eq!(m.copy_up(top - 8, A, 16), Some(Err(fault(top, Access::Write))));
+        assert_eq!(m.read_u64(top - 8), Ok(0x0707_0707_0707_0707));
     }
 
     #[test]

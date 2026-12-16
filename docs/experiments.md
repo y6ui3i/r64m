@@ -322,3 +322,4 @@ number passes the file's last, a new file is begun.
 - R290: an upper half is made nothing once in a block, not at every instruction behind VEX (2026-12-15)
 - R291: a piece of generated code keeps its own end when two threads make theirs at once (2026-12-16)
 - R292: what the ordered accesses of vectors cost, and what could stand for them (2026-12-16)
+- R293: `rep movs` and `rep stos` where there are threads, and the order before them (2026-12-16)
