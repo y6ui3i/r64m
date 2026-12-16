@@ -324,3 +324,4 @@ number passes the file's last, a new file is begun.
 - R292: what the ordered accesses of vectors cost, and what could stand for them (2026-12-16)
 - R293: `rep movs` and `rep stos` where there are threads, and the order before them (2026-12-16)
 - R294: what the check of each scalar result costs, and what could stand for it (2026-12-16)
+- R295: one check for a chain of scalar operations (2026-12-16)
