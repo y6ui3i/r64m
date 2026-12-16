@@ -1661,9 +1661,8 @@ struct Chain {
     /// The load it begins with and the operations after it, with where each is.
     ops: Vec<(u64, Ins)>,
     /// The instructions of general registers that stand between, which are
-    /// translated after the check: where each is, and how many of the operations
-    /// come after it.
-    put_off: Vec<(u64, usize)>,
+    /// translated after the check: where each is.
+    put_off: Vec<u64>,
     /// Where the instruction after the chain is.
     end: u64,
 }
@@ -2526,7 +2525,7 @@ impl Emit<'_> {
         // known to be within the chain (an operation must come after it).
         let (mut written, mut between) = (0u16, Vec::new());
         let mut ops: Vec<(u64, Ins)> = Vec::new();
-        let mut put_off: Vec<(u64, usize)> = Vec::new();
+        let mut put_off: Vec<u64> = Vec::new();
         let (mut next, mut end) = (at.wrapping_add(first.len as u64), at);
         while ops.len() + put_off.len() + between.len() + 1 < room {
             let Some(ins) = read_at(next) else { break };
@@ -2544,7 +2543,7 @@ impl Emit<'_> {
                     if !of_it || ins.op == 0x151 && ins.rm != Rm::Reg(x) || reads & written != 0 {
                         break;
                     }
-                    put_off.extend(between.drain(..).map(|at| (at, ops.len())));
+                    put_off.append(&mut between);
                     ops.push((next, ins));
                     end = after;
                 }
@@ -2558,10 +2557,6 @@ impl Emit<'_> {
         }
         if ops.len() < 2 || self.ordered && (refused.contains(&at) || ops.iter().any(|(at, _)| refused.contains(at))) {
             return None;
-        }
-        // (From how many operations came before each to how many come after.)
-        for (_, n) in &mut put_off {
-            *n = ops.len() - *n;
         }
         Some(Chain { ops, put_off, end })
     }
@@ -4900,7 +4895,7 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
     let mut paired = false;
     // What a chain put off until after its check (R295), the next of it last, and
     // where the block goes on when that is done.
-    let mut put_off: Vec<(u64, usize)> = Vec::new();
+    let mut put_off: Vec<u64> = Vec::new();
     let mut resume = None;
     // The look is one instruction: the count's top bit, which the way in sets from
     // the thread's word and the host's handler sets in a thread it interrupts here.
@@ -4913,10 +4908,8 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
         e.count(counter);
     }
     loop {
-        // (How many instructions that come after this one are translated already.)
-        let mut ahead = 0;
-        if let Some((off, n)) = put_off.pop() {
-            (at, ahead) = (off, n);
+        if let Some(off) = put_off.pop() {
+            at = off;
         } else if let Some(end) = resume.take() {
             at = end;
         }
@@ -4972,7 +4965,9 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
         // The record of the flags is not written by an instruction after which they
         // are dead. (A shift by CL may leave them: if they are dead after it, its own
         // record is not needed either.)
-        let room = MOST - starts.len() + ahead;
+        // (For what a chain put off it is fewer than it was, by the chain's own that
+        // come after it: less is then known to be dead, never more.)
+        let room = MOST - starts.len();
         let sets = matches!(flags_of(&ins), Flags::All | Flags::Carry) || ins.op == 0xd3 && field >= 4;
         e.host = true;
         e.skip = !e.exact && sets && e.dead(next, host_flags_of(&ins), room);

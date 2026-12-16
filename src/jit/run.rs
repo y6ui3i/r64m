@@ -8524,6 +8524,7 @@ mod tests {
             (vec![load(1, 0), scalar_of_memory(0xf3, 0x58, 1, 8), scalar_of_memory(0xf3, 0x58, 1, 16)], 2, "of the other precision"),
             (vec![vec![0xf2, 0x0f, 0x10, 0xca], mul(1, 8), add(1, 16)], 2, "a register's load, which keeps the upper half"),
             (vec![vec![0x0f, 0x10, 0x0e], mul(1, 8), add(1, 16)], 2, "a load of all 128 bits"),
+            (vec![vec![0x0f, 0x10, 0x0e], vec![0x0f, 0x58, 0x4e, 0x10], vec![0x0f, 0x59, 0x4e, 0x20]], 2, "the packed"),
             (vec![load(1, 0), mul(1, 8), lea_stack(), add(1, 16)], 1, "an address of the stack's"),
             (vec![vload(0), v(0x59, 1, 1, Err(8)), v(0x58, 1, 1, Ok(2)), v(0x5c, 1, 1, Err(16))], 1, "behind VEX"),
             (vec![vload(0), v(0x59, 1, 1, Err(8)), v(0x58, 1, 2, Ok(1)), v(0x5c, 1, 1, Err(16))], 3, "the first source another"),
