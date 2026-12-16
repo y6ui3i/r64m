@@ -325,3 +325,4 @@ number passes the file's last, a new file is begun.
 - R293: `rep movs` and `rep stos` where there are threads, and the order before them (2026-12-16)
 - R294: what the check of each scalar result costs, and what could stand for it (2026-12-16)
 - R295: one check for a chain of scalar operations (2026-12-16)
+- R296: where the scalar operations still checked one by one stand (2026-12-17)
