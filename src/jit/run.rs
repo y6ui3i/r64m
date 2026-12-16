@@ -8436,6 +8436,260 @@ mod tests {
         }
     }
 
+    /// `op xmm<reg>, [rsi + disp]` (a legacy scalar instruction of `pre`).
+    fn scalar_of_memory(pre: u8, op: u8, reg: u8, disp: u8) -> Vec<u8> {
+        vec![pre, 0x0f, op, 0x46 | reg << 3, disp]
+    }
+
+    /// How many checks for what is not a number a block has.
+    fn checks_in(code: &[u8], ordered: bool) -> usize {
+        let b = translate(&guest(code, &[]), CODE, ordered).unwrap();
+        b.words.iter().filter(|&&w| w & 0xff00_001f == a64::b_cond(a64::Cond::Vs, 0)).count()
+    }
+
+    #[test]
+    fn a_chain_of_scalar_operations_is_the_interpreters_whatever_the_operands() {
+        // (R295.) movsd xmm1, [rsi]; op xmm1, [rsi + 8]; op xmm1, xmm2;
+        // op xmm1, [rsi + 16], of every three operations, of doubles and of
+        // singles; and with a root of itself in each place. What is not a number is
+        // made in each place and by each operand.
+        let d = |x: f64| x.to_bits();
+        let f = |x: f32| x.to_bits() as u64 | 0xabcd_ef01 << 32;
+        let doubles = [d(1.5), d(0.0), d(-3.0), d(f64::INFINITY), d(f64::NEG_INFINITY), 0x7ff8_0000_0000_0001, 0xfff0_0000_0000_0002];
+        let singles = [f(1.5), f(0.0), f(-3.0), f(f32::INFINITY), f(f32::NEG_INFINITY), 0x7fc0_0001 | 5 << 32, 0xff80_0002 | 5 << 32];
+        for (pre, values) in [(0xf2u8, doubles), (0xf3, singles)] {
+            let mut list = Vec::new();
+            for a in [0x58u8, 0x59, 0x5c, 0x5e, 0x51] {
+                for b in [0x58u8, 0x59, 0x5c, 0x5e, 0x51] {
+                    for c in [0x58u8, 0x59, 0x5c, 0x5e, 0x51] {
+                        let of = |op: u8, else_: Vec<u8>| if op == 0x51 { vec![pre, 0x0f, 0x51, 0xc9] } else { else_ };
+                        let code = [
+                            scalar_of_memory(pre, 0x10, 1, 0),
+                            of(a, scalar_of_memory(pre, a, 1, 8)),
+                            of(b, vec![pre, 0x0f, b, 0xca]),
+                            of(c, scalar_of_memory(pre, c, 1, 16)),
+                        ]
+                        .concat();
+                        assert_eq!(checks_in(&code, false), 1, "{code:02x?}");
+                        list.push((code, 4));
+                    }
+                }
+            }
+            let n = values.len();
+            let value = |case: usize, i: u32| values[case / n.pow(i) % n];
+            let checked = sse(&list, n.pow(4), &|case| [value(case, 0), value(case, 1), value(case, 2)].iter().flat_map(|v| v.to_le_bytes()).collect(), &|case, c| {
+                fill_xmm(c);
+                c.xmm[4] = value(case, 3);
+                c.reg[RSI] = DATA;
+            });
+            assert!(checked > 0);
+        }
+    }
+
+    #[test]
+    fn what_is_a_chain_and_what_ends_one() {
+        // (R295.) Each program, how many checks it has, and that it does what the
+        // interpreter does, from numbers and from what is not one, ordered and not.
+        let load = |reg: u8, disp: u8| scalar_of_memory(0xf2, 0x10, reg, disp);
+        let mul = |reg: u8, disp: u8| scalar_of_memory(0xf2, 0x59, reg, disp);
+        let add = |reg: u8, disp: u8| scalar_of_memory(0xf2, 0x58, reg, disp);
+        let store = || scalar_of_memory(0xf2, 0x11, 1, 0x40);
+        let by_rdi = || vec![0xf2, 0x0f, 0x59, 0x4f, 0x08]; // mulsd xmm1, [rdi + 8]
+        let by_index = || vec![0xf2, 0x0f, 0x59, 0x0c, 0x3e]; // mulsd xmm1, [rsi + rdi]
+        let add_rdi = || vec![0x48, 0x83, 0xc7, 0x08]; // add rdi, 8
+        let sub_rbx = || vec![0x48, 0x29, 0xd3]; // sub rbx, rdx
+        let add_rbx = || vec![0x48, 0x03, 0xda]; // add rbx, rdx
+        let lea_rdx = || vec![0x48, 0x8d, 0x54, 0x1f, 0x05]; // lea rdx, [rdi + rbx + 5]
+        let lea_stack = || vec![0x48, 0x8d, 0x54, 0x24, 0x08]; // lea rdx, [rsp + 8]
+        let v = |op: u8, reg: u8, first: u8, rm: Result<u8, u8>| vex3(1, 3, false, op, reg, first, rm);
+        // (VMOVSD from memory has no first source.)
+        let vload = |disp: u8| v(0x10, 1, 0, Err(disp));
+        let programs: Vec<(Vec<Vec<u8>>, usize, &str)> = vec![
+            (vec![load(1, 0), mul(1, 8), add(1, 16), store()], 1, "the plain one"),
+            (vec![load(1, 0), mul(1, 8), store()], 1, "one operation is as it was"),
+            (vec![mul(1, 8), add(1, 16)], 2, "no load before"),
+            (vec![load(1, 0), add_rdi(), mul(1, 8), sub_rbx(), lea_rdx(), add(1, 16), store(), add_rbx()], 1, "additions between"),
+            (vec![load(1, 0), mul(1, 8), add_rdi(), add(1, 16), add_rdi(), by_rdi(), store()], 2, "an address made of what was put off"),
+            (vec![load(1, 0), mul(1, 8), add_rdi(), add(1, 16), add_rdi(), by_index(), store()], 2, "and an index"),
+            (vec![load(1, 0), add_rdi(), by_rdi(), add(1, 16)], 2, "put off before the first operation"),
+            (vec![load(1, 0), mul(1, 8), by_rdi(), add_rdi(), add(1, 16)], 1, "written after it was read"),
+            (vec![load(1, 0), mul(1, 8), load(2, 0), add(1, 16), mul(1, 24)], 3, "another register's load"),
+            (vec![load(1, 0), mul(1, 8), mul(2, 8), add(1, 16)], 3, "another register's operation"),
+            (vec![load(1, 0), mul(1, 8), add(1, 16), load(1, 24), mul(1, 8), add(1, 0)], 2, "two, one after the other"),
+            (vec![load(1, 0), mul(1, 8), store(), add(1, 16), mul(1, 24)], 3, "a store between"),
+            (vec![load(1, 0), mul(1, 8), scalar_of_memory(0xf2, 0x5d, 1, 16), add(1, 24)], 3, "MINSD, which forgets"),
+            (vec![load(1, 0), mul(1, 8), vec![0xf2, 0x0f, 0x51, 0xca], add(1, 24)], 3, "another's root"),
+            (vec![load(1, 0), mul(1, 8), scalar_of_memory(0xf2, 0x51, 1, 16), add(1, 24)], 3, "memory's root"),
+            (vec![load(1, 0), mul(1, 8), vec![0xf2, 0x0f, 0x51, 0xc9], vec![0xf2, 0x0f, 0x59, 0xc9]], 1, "its own root and its square"),
+            (vec![load(1, 0), scalar_of_memory(0xf3, 0x58, 1, 8), scalar_of_memory(0xf3, 0x58, 1, 16)], 2, "of the other precision"),
+            (vec![vec![0xf2, 0x0f, 0x10, 0xca], mul(1, 8), add(1, 16)], 2, "a register's load, which keeps the upper half"),
+            (vec![vec![0x0f, 0x10, 0x0e], mul(1, 8), add(1, 16)], 2, "a load of all 128 bits"),
+            (vec![vec![0x0f, 0x10, 0x0e], vec![0x0f, 0x58, 0x4e, 0x10], vec![0x0f, 0x59, 0x4e, 0x20]], 2, "the packed"),
+            (vec![load(1, 0), mul(1, 8), lea_stack(), add(1, 16)], 1, "an address of the stack's"),
+            (vec![vload(0), v(0x59, 1, 1, Err(8)), v(0x58, 1, 1, Ok(2)), v(0x5c, 1, 1, Err(16))], 1, "behind VEX"),
+            (vec![vload(0), v(0x59, 1, 1, Err(8)), v(0x58, 1, 2, Ok(1)), v(0x5c, 1, 1, Err(16))], 3, "the first source another"),
+            (vec![vload(0), v(0x59, 1, 1, Err(8)), v(0x58, 2, 1, Err(8)), v(0x5c, 1, 1, Err(16))], 3, "into another"),
+            (vec![load(1, 0), v(0x59, 1, 1, Err(8)), v(0x58, 1, 1, Err(8))], 2, "VEX after one that is not"),
+            (vec![vload(0), mul(1, 8), add(1, 16)], 2, "and the other way about"),
+            (vec![load(1, 0), mul(1, 8), vec![0x48, 0x83, 0xd7, 0x00], add(1, 16)], 2, "ADC, which reads the flags"),
+            (vec![load(1, 0), mul(1, 8), vec![0x48, 0x03, 0x3e], add(1, 16)], 2, "an addition from memory"),
+            (vec![load(1, 0), mul(1, 8), vec![0x66, 0x83, 0xc7, 0x01], add(1, 16)], 2, "an addition of 16 bits"),
+        ];
+        let nan = 0x7ff8_0000_0000_0007u64;
+        for (parts, checks, what) in &programs {
+            let n = parts.len();
+            // With the flags read at the end, so that what is put off has to leave
+            // them: adc ecx, 0; setz al.
+            let code = [parts.concat(), vec![0x83, 0xd1, 0x00, 0x0f, 0x05]].concat();
+            let b = translate(&guest(&code, &[]), CODE, false).unwrap();
+            assert!(b.starts.len() >= n, "{what}: {} in the block", b.starts.len());
+            for ordered in [false, true] {
+                assert_eq!(checks_in(&parts.concat(), ordered), *checks, "{what}, ordered {ordered}");
+            }
+            for bad in 0..6usize {
+                let data: Vec<u8> = (0..16).flat_map(|i| if i + 1 == bad { nan } else { (i as f64 + 1.5).to_bits() }.to_le_bytes()).collect();
+                for (check, ordered) in [(true, false), (false, false), (false, true)] {
+                    let mut m = guest(&code, &data);
+                    let mut jit = Jit::new(check, 1).unwrap();
+                    jit.ordered = ordered;
+                    for flags in [0u64, 0x8d5] {
+                        both(&mut jit, &mut m, CODE, &|c| {
+                            fill_xmm(c);
+                            c.ymm[2] = 77;
+                            c.ymm[3] = 78;
+                            (c.xmm[4], c.xmm[5]) = (if bad == 5 { nan } else { 2.5f64.to_bits() }, 9);
+                            (c.reg[RSI], c.reg[crate::cpu::RDI], c.reg[RBX], c.reg[RDX]) = (DATA, if what.contains("index") { 8 } else { DATA + 8 }, 40, 3);
+                            c.rflags |= flags;
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_chain_with_the_flags_read_after_it_and_at_a_blocks_end() {
+        // (R295.) k NOPs; cmp rbx, rdx; movsd xmm1, [rsi]; mulsd xmm1, [rsi + 8];
+        // [add rdi, 8;] addsd xmm1, [rsi + 16]; jcc over; mov ecx, 5; over: sbb
+        // rdi, 0; syscall. The jump asks the comparison, or the addition that was
+        // put off; and the block's 64 instructions end at every place in it.
+        for between in [false, true] {
+            for cc in 0..16u8 {
+                for k in if cc < 2 { 48..66 } else { 0..1 } {
+                    let mut code = vec![0x90; k];
+                    code.extend([0x48, 0x39, 0xd3]);
+                    code.extend(scalar_of_memory(0xf2, 0x10, 1, 0));
+                    code.extend(scalar_of_memory(0xf2, 0x59, 1, 8));
+                    if between {
+                        code.extend([0x48, 0x83, 0xc7, 0x08]);
+                    }
+                    code.extend(scalar_of_memory(0xf2, 0x58, 1, 16));
+                    code.extend([0x70 | cc, 5, 0xb9, 5, 0, 0, 0, 0x48, 0x83, 0xdf, 0x00, 0x0f, 0x05]);
+                    for nan in [false, true] {
+                        let data: Vec<u8> = [1.5f64, if nan { f64::NAN } else { 2.0 }, 3.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+                        for (rbx, rdx, rdi) in [(1, 2, 5), (2, 1, u64::MAX - 7), (3, 3, i64::MAX as u64), (1 << 63, 1, u64::MAX)] {
+                            for check in [true, false] {
+                                let mut m = guest(&code, &data);
+                                let mut jit = Jit::new(check, 1).unwrap();
+                                both(&mut jit, &mut m, CODE, &|c| {
+                                    (c.reg[RSI], c.reg[crate::cpu::RDI], c.reg[RBX], c.reg[RDX]) = (DATA, rdi, rbx, rdx);
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_fault_in_a_chain_is_at_its_own_load_with_all_before_it_done() {
+        // (R295.) add edx, 1; movsd xmm1, [rsi]; mulsd xmm1, [rdi]; add rdx, 8;
+        // addsd xmm1, [rbx]; sub rdx, 1; divsd xmm1, [rsp + 8]; syscall, with each
+        // of the four in turn where nothing is mapped, and outside the memory.
+        let code = [
+            0x83u8, 0xc2, 0x01, 0xf2, 0x0f, 0x10, 0x0e, 0xf2, 0x0f, 0x59, 0x0f, 0x48, 0x83, 0xc2, 0x08, 0xf2, 0x0f, 0x58, 0x0b, 0x48, 0x83, 0xea, 0x01, 0xf2, 0x0f, 0x5e, 0x4c, 0x24,
+            0x08, 0x0f, 0x05,
+        ];
+        assert_eq!(checks_in(&code, false), 1);
+        let data: Vec<u8> = [1.5f64, 2.5, 3.5, 0.0, 4.5].iter().flat_map(|v| v.to_le_bytes()).collect();
+        for (which, reg) in [RSI, crate::cpu::RDI, RBX, crate::cpu::RSP].into_iter().enumerate() {
+            for bad in [0x90_0000u64, 1 << 60] {
+                for ordered in [false, true] {
+                    let mut m = guest(&code, &data);
+                    let begin = || {
+                        let mut c = Cpu::new(CODE, DATA + 24);
+                        fill_xmm(&mut c);
+                        (c.reg[RSI], c.reg[crate::cpu::RDI], c.reg[RBX], c.reg[RDX]) = (DATA, DATA + 8, DATA + 16, 100);
+                        c.reg[reg] = bad;
+                        c
+                    };
+                    let mut alone = begin();
+                    let want = loop {
+                        match cpu::step(&mut alone, &mut m) {
+                            Ok(_) => {}
+                            Err(stop) => break stop,
+                        }
+                    };
+                    let mut jit = Jit::new(false, 1).unwrap();
+                    jit.ordered = ordered;
+                    let mut c = begin();
+                    let Event::Stop(stop) = jit.run(&mut c, &mut m) else { panic!("it went on") };
+                    assert_eq!(stop, want, "load {which} at {bad:#x}");
+                    assert_eq!(c.rip, CODE + [3, 7, 15, 23][which]);
+                    // (Flags that are written over later in the block are not kept
+                    // for a fault, chain or none.)
+                    c.rflags = alone.rflags;
+                    if let Some(what) = differs(&alone, &c, &[], &m) {
+                        panic!("load {which} at {bad:#x}, ordered {ordered}: {what}");
+                    }
+                    // (With RSP outside the memory no block is begun at all.)
+                    assert!(jit.stats.entered >= 1 || (which, bad) == (3, 1 << 60));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_chain_the_host_refuses_for_its_alignment_is_one_no_more() {
+        // (R295.) mov ecx, 5; again: movsd xmm1, [rsi]; mulsd xmm1, [rdi]; addsd
+        // xmm1, [rbx]; addsd xmm2, xmm1; sub ecx, 1; jne again; syscall, ordered,
+        // with each load in turn across a line of 16 bytes. The refusal is said of
+        // the chain's first; the next is of the load itself; and then there are no
+        // more.
+        let code = [
+            0xb9, 5, 0, 0, 0, 0xf2, 0x0f, 0x10, 0x0e, 0xf2, 0x0f, 0x59, 0x0f, 0xf2, 0x0f, 0x58, 0x0b, 0xf2, 0x0f, 0x58, 0xd1, 0x83, 0xe9, 0x01, 0x75, 0xeb, 0x0f, 0x05,
+        ];
+        let mut data = vec![0u8; 256];
+        for (i, v) in [(0usize, 1.5f64), (16, 2.5), (32, 3.5), (64 + 13, 4.5)] {
+            data[i..i + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        for (which, reg) in [RSI, crate::cpu::RDI, RBX].into_iter().enumerate() {
+            let mut m = guest(&code, &data);
+            let mut jit = Jit::new(false, 1).unwrap();
+            jit.ordered = true;
+            let mut refused = Vec::new();
+            for _ in 0..4 {
+                both(&mut jit, &mut m, CODE, &|c| {
+                    (c.reg[RSI], c.reg[crate::cpu::RDI], c.reg[RBX]) = (DATA, DATA + 16, DATA + 32);
+                    c.reg[reg] = DATA + 64 + 13;
+                    c.xmm[4] = 1.0f64.to_bits();
+                });
+                refused.push(jit.stats.faults);
+            }
+            let most = if which == 0 { 1 } else { 2 };
+            assert_eq!(jit.stats.refused, most, "load {which}");
+            assert!(refused[1] == refused[3], "load {which} is refused again and again: {refused:?}");
+            // Named itself, the others of the chain are checked one by one too.
+            let one: translate::Refused = [CODE + [5, 9, 13][which]].into_iter().collect();
+            let count = |refused: &translate::Refused, ordered: bool| {
+                let b = translate::translate_with(&m, CODE, false, ordered, refused, &mut Default::default()).unwrap();
+                b.words.iter().filter(|&&w| w & 0xff00_001f == a64::b_cond(a64::Cond::Vs, 0)).count()
+            };
+            assert_eq!((count(&Default::default(), true), count(&one, true), count(&one, false)), (2, 3, 2));
+        }
+    }
+
     #[test]
     fn comparisons_of_floats_under_every_condition() {
         // ucomisd, comisd, ucomiss, comiss of xmm1 with xmm2 and with [rsi]; and
