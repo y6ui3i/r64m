@@ -742,7 +742,7 @@ impl Mem {
 
     /// `store_shared` from an address of the host's, which may be in the guest's
     /// memory too. (If it is the reading that the host refuses, the fault said is
-    /// not the place's: `copy_up`'s caller goes by whether there was one.)
+    /// not the place's: `copy_up` goes by whether there was one.)
     fn copy_shared(&mut self, addr: u64, from: *const u8, len: usize) -> Result<(), Fault> {
         for _ in 0..3 {
             if unsafe { store_or_not(self.host(addr), from, len) } != 0 {
@@ -993,8 +993,10 @@ impl Mem {
     /// Copies `len` bytes from `from` to `to` as a copy from the lowest address up
     /// does, which is what a forward `rep movs` does: all of it or none. `None` when
     /// the two overlap so that such a copy would read what it has itself written; the
-    /// caller then goes an element at a time.
-    pub fn copy_up(&mut self, to: u64, from: u64, len: u64) -> Option<Result<(), Fault>> {
+    /// caller then goes an element at a time. Says how many bytes were copied: with
+    /// other threads' hands on the memory the host may refuse a page that the list
+    /// allows, and then it is those before, a multiple of 8 (R293).
+    pub fn copy_up(&mut self, to: u64, from: u64, len: u64) -> Option<Result<u64, Fault>> {
         if to > from && to - from < len {
             return None;
         }
@@ -1002,25 +1004,31 @@ impl Mem {
             return Some(Err(f));
         }
         if self.shared.is_some() {
-            // Straight from the one to the other where they lie apart (R293); else by
-            // way of a copy, since what is refused part of the way is begun again by
-            // the caller, and would have written over what it copies from. What lies
-            // before the target's next multiple of 8 goes first, so that a pointer
-            // there is one store.
-            let held;
-            let mut at: *const u8 = self.host(from);
-            if to < from && from - to < len {
-                held = unsafe { std::slice::from_raw_parts(at, len as usize) }.to_vec();
-                at = held.as_ptr();
+            // A piece at a time, straight from the one to the other, none so long that
+            // it would write over what it reads: a piece refused part of the way can
+            // then be begun again (R293). What lies before the target's next multiple
+            // of 8 goes first, so that a pointer there is one store.
+            let apart = if to < from { (from - to) & !7 } else { u64::MAX };
+            if apart == 0 && len != 0 {
+                return None;
             }
             self.ordered();
-            let head = (to.wrapping_neg() % 8).min(len);
-            let copied = self.copy_shared(to, at, head as usize).and_then(|()| self.copy_shared(to + head, unsafe { at.add(head as usize) }, (len - head) as usize));
+            let mut done = 0;
+            while done < len {
+                let now = (len - done).min(apart).min(1 << 16);
+                let (at, source) = (to + done, self.host(from + done) as *const u8);
+                let head = (at.wrapping_neg() % 8).min(now);
+                let rest = unsafe { source.add(head as usize) };
+                if self.copy_shared(at, source, head as usize).and_then(|()| self.copy_shared(at + head, rest, (now - head) as usize)).is_err() {
+                    break;
+                }
+                done += now;
+            }
             self.ordered();
-            return Some(copied);
+            return Some(Ok(done));
         }
         unsafe { ptr::copy(self.host(from), self.host(to), len as usize) };
-        Some(Ok(()))
+        Some(Ok(len))
     }
 
     /// The list allows it; and the host has the bytes, but where a file's mapping
@@ -1619,7 +1627,7 @@ mod tests {
             for len in (0..80).chain([511, 512, 513, 519, 520, 521, 1024, 1031]) {
                 for off in [0, 1, 4, 7] {
                     m.write_bytes(to, &clear).unwrap();
-                    assert_eq!(m.copy_up(to + at as u64, A + off as u64, len as u64), Some(Ok(())));
+                    assert_eq!(m.copy_up(to + at as u64, A + off as u64, len as u64), Some(Ok(len as u64)));
                     m.read_bytes(to, &mut got).unwrap();
                     let mut want = clear.clone();
                     want[at..at + len].copy_from_slice(&source[off..off + len]);
@@ -1639,11 +1647,13 @@ mod tests {
                 }
             }
         }
-        // Downward over itself, by less than is written at a time.
-        assert_eq!(m.copy_up(A + 3, A + 8, 100), Some(Ok(())));
+        // Downward over itself, by less than is written at a time; by less than eight
+        // it is not made.
+        assert_eq!(m.copy_up(A + 3, A + 16, 100), Some(Ok(100)));
         let mut got = [0u8; 100];
         m.read_bytes(A + 3, &mut got).unwrap();
-        assert_eq!(got, source[8..108]);
+        assert_eq!(got, source[16..116]);
+        assert!(m.copy_up(A + 3, A + 10, 100).is_none());
         assert!(m.copy_up(A + 9, A + 8, 100).is_none());
         // Not all there: nothing written.
         let top = A + 4 * PAGE;
@@ -1653,18 +1663,40 @@ mod tests {
         assert_eq!(m.read_u64(top - 8), Ok(0x0707_0707_0707_0707));
     }
 
+    /// A store of every size that the host refuses, another thread having marked the
+    /// page since this one's list was copied, is a fault (`store_or_not`'s second
+    /// ending is reached from each of its stores).
+    #[test]
+    fn a_store_of_any_size_refused_by_the_host_is_a_fault() {
+        crate::jit::handle_faults().unwrap();
+        let mut m = mem();
+        let hp = m.host_page();
+        let sizes = [1usize, 2, 4, 8, 32];
+        m.map(A, sizes.len() as u64 * hp, RW).unwrap();
+        let mut other = m.view();
+        for (i, size) in sizes.into_iter().enumerate() {
+            let at = A + i as u64 * hp;
+            m.write_bytes(at, &[1; 32][..size]).unwrap();
+            other.mark_code(at, at + 1, true).unwrap();
+            // (macOS refuses such a store by SIGBUS, Linux by SIGSEGV.)
+            let refused = m.write_bytes(at, &[2; 32][..size]);
+            assert!(matches!(refused, Err(f) if f.addr == at && f.access == Access::Write), "{size}: {refused:?}");
+            assert_eq!(m.read_u8(at), Ok(1));
+        }
+    }
+
     #[test]
     fn a_copy_up_is_a_forward_copy_or_is_not_made() {
         let mut m = mem();
         m.map(A, 2 * PAGE, RW).unwrap();
         m.write_bytes(A, b"abcdefgh").unwrap();
         // Apart, and downward over itself: as a copy from the lowest byte up gives.
-        assert!(matches!(m.copy_up(A + 100, A, 8), Some(Ok(()))));
+        assert!(matches!(m.copy_up(A + 100, A, 8), Some(Ok(8))));
         assert_eq!(m.read::<8>(A + 100), Ok(*b"abcdefgh"));
-        assert!(matches!(m.copy_up(A + 98, A + 100, 8), Some(Ok(()))));
+        assert!(matches!(m.copy_up(A + 98, A + 100, 8), Some(Ok(8))));
         assert_eq!(m.read::<10>(A + 98), Ok(*b"abcdefghgh"));
         // Touching is not overlapping.
-        assert!(matches!(m.copy_up(A + 8, A, 8), Some(Ok(()))));
+        assert!(matches!(m.copy_up(A + 8, A, 8), Some(Ok(8))));
         assert_eq!(m.read::<16>(A), Ok(*b"abcdefghabcdefgh"));
         // Upward over itself, such a copy would read what it wrote: not made.
         assert!(m.copy_up(A + 1, A, 8).is_none());

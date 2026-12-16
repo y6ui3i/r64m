@@ -1268,17 +1268,22 @@ impl Run<'_> {
             let (si, di) = (self.c.reg[RSI], self.c.reg[RDI]);
             let done = match op & 0xfe {
                 0xa4 => self.m.copy_up(di, si.wrapping_add(self.seg_base()), len),
-                0xaa => Some(self.m.fill(di, self.c.reg[RAX], bytes, n)),
+                0xaa => Some(self.m.fill(di, self.c.reg[RAX], bytes, n).map(|()| len)),
                 _ => None,
             };
-            if let Some(Ok(())) = done {
+            if let Some(Ok(done)) = done {
                 if op & 0xfe == 0xa4 {
-                    self.c.reg[RSI] = si.wrapping_add(len);
+                    self.c.reg[RSI] = si.wrapping_add(done);
                 }
-                self.c.reg[RDI] = di.wrapping_add(len);
-                self.c.reg[RCX] = 0;
-                self.c.steps += n - 1;
-                return Ok(self.ip);
+                self.c.reg[RDI] = di.wrapping_add(done);
+                self.c.reg[RCX] = (len - done) / bytes;
+                if done == len {
+                    self.c.steps += n - 1;
+                    return Ok(self.ip);
+                }
+                // Stopped part of the way, after whole elements (R293): the next one
+                // is done by itself, and finds what stopped it.
+                self.c.steps += done / bytes;
             }
         }
         let began = self.c.rflags;
@@ -2112,6 +2117,49 @@ mod tests {
         let mut page = vec![0u8; 4096];
         m.read_bytes(DATA, &mut page).unwrap();
         (c, page)
+    }
+
+    /// A `rep movs` downward over itself that the host stops part of the way, another
+    /// thread having marked a page as holding code (R293): what is before the page is
+    /// copied, what is after it, which the copy reads, is as it was, and the registers
+    /// and the count stand at the first element not done; as element by element.
+    #[test]
+    fn a_whole_move_stopped_part_of_the_way_stands_where_it_stopped() {
+        crate::jit::handle_faults().unwrap();
+        for (code, bytes) in [(&[0xf3u8, 0xa4][..], 1u64), (&[0xf3, 0x48, 0xa5], 8)] {
+            for down in [104u64, 40] {
+                let mut ends = Vec::new();
+                for whole in [false, true] {
+                    let mut m = Mem::reserve().unwrap();
+                    let hp = m.host_page();
+                    m.map(CODE, 4096, READ | W).unwrap();
+                    m.write_bytes(CODE, code).unwrap();
+                    m.protect(CODE, 4096, READ | X).unwrap();
+                    m.map(DATA, 4 * hp, READ | W).unwrap();
+                    let was: Vec<u8> = (0..4 * hp).map(|i| (i % 251) as u8).collect();
+                    m.write_bytes(DATA, &was).unwrap();
+                    let mut other = m.view();
+                    other.mark_code(DATA + hp, DATA + hp + 1, true).unwrap();
+                    let mut c = Cpu::new(CODE, DATA);
+                    c.rep_whole = whole;
+                    (c.reg[RDI], c.reg[RSI], c.reg[RCX]) = (DATA, DATA + down, 2 * hp / bytes);
+                    let stop = loop {
+                        match step(&mut c, &mut m) {
+                            Ok(_) => assert_eq!(c.rip, CODE),
+                            Err(stop) => break stop,
+                        }
+                    };
+                    assert!(matches!(stop, Stop::Fault(f) if f.addr == DATA + hp), "{stop:?}");
+                    assert_eq!((c.reg[RDI], c.reg[RSI], c.reg[RCX]), (DATA + hp, DATA + hp + down, hp / bytes));
+                    let mut now = vec![0; 4 * hp as usize];
+                    m.read_bytes(DATA, &mut now).unwrap();
+                    let hp = hp as usize;
+                    assert!(now[..hp] == was[down as usize..hp + down as usize] && now[hp..] == was[hp..]);
+                    ends.push((c.steps, c.rflags));
+                }
+                assert_eq!(ends[0], ends[1]);
+            }
+        }
     }
 
     /// The same program with every repetition a step and with a `rep` in one step:
