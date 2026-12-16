@@ -284,6 +284,20 @@ fn jumps_within(w: u32, here: usize, start: usize, end: usize) -> bool {
     distance != 0 && to >= start as i64 && to <= end as i64
 }
 
+/// The general register an instruction writes, if it is an ADD or a SUB of
+/// registers and constants alone or a LEA, of 32 or 64 bits: what may stand
+/// between a chain's operations (R295).
+fn adds_to(op: u16, ins: &Ins) -> Option<u8> {
+    match (op, ins.rm) {
+        _ if ins.size < 32 => None,
+        (0x01 | 0x29, Rm::Reg(d)) => Some(d),
+        (0x03 | 0x2b, Rm::Reg(_)) => Some(ins.reg),
+        (0x81 | 0x83, Rm::Reg(d)) if matches!(ins.reg & 7, 0 | 5) => Some(d),
+        (0x8d, _) => Some(ins.reg),
+        _ => None,
+    }
+}
+
 /// Whether an instruction proves RSP by its own access (R208): PUSH and CALL store
 /// at RSP less 8 before they move it there, POP and RET load at RSP before they add
 /// 8 (the memory's last page is never mapped), LEAVE loads at RBP. Where the access
@@ -1641,6 +1655,19 @@ fn condition(cc: u8, flags: HostFlags) -> Option<Jump> {
     })
 }
 
+/// A chain of scalar operations on one register, with one check for them all
+/// (R295; `Emit::chain` says what is one).
+struct Chain {
+    /// The load it begins with and the operations after it, with where each is.
+    ops: Vec<(u64, Ins)>,
+    /// The instructions of general registers that stand between, which are
+    /// translated after the check: where each is, and how many of the operations
+    /// come after it.
+    put_off: Vec<(u64, usize)>,
+    /// Where the instruction after the chain is.
+    end: u64,
+}
+
 struct Emit<'a> {
     w: Vec<u32>,
     /// The instruction being translated is behind VEX: its operand in memory may be
@@ -2471,6 +2498,98 @@ impl Emit<'_> {
     fn bail_if_unordered(&mut self, at: u64, n: usize) {
         self.bails.push((self.w.len(), at, n));
         self.put(a64::b_cond(Cond::Vs, 0));
+    }
+
+    /// The chain that begins with `first`, the instruction at `at`, if one does, of
+    /// `room` instructions at the most (R295): MOVSD or MOVSS from memory, then two
+    /// or more sums, differences, products, quotients and roots of that precision
+    /// of the register it loaded. What is not a number stays so through all of them
+    /// (a root is taken only of the register itself: another's would forget what
+    /// was in this one), so that one look at the last result finds it in any. And
+    /// the load writes the register whole, so that the chain can be begun again
+    /// from it with nothing put back, by the interpreter: what is not a number, and
+    /// a fault at any of its loads, are said to be at its first instruction.
+    ///
+    /// Additions to general registers may stand between. They are done after the
+    /// check, where nothing is begun again any more, and so no later address of the
+    /// chain may be made of what one of them writes: the chain ends before it.
+    fn chain(&self, first: &Ins, at: u64, room: usize, refused: &Refused) -> Option<Chain> {
+        if first.op != 0x110 || first.pre < 2 || first.long || !matches!(first.rm, Rm::Mem { .. }) {
+            return None;
+        }
+        let x = first.reg;
+        let read_at = |at: u64| {
+            let (code, have) = self.m.code_at(at);
+            read(unsafe { std::slice::from_raw_parts(code, have) }, at)
+        };
+        // The registers written by what is put off; what has been read and is not yet
+        // known to be within the chain (an operation must come after it).
+        let (mut written, mut between) = (0u16, Vec::new());
+        let mut ops: Vec<(u64, Ins)> = Vec::new();
+        let mut put_off: Vec<(u64, usize)> = Vec::new();
+        let (mut next, mut end) = (at.wrapping_add(first.len as u64), at);
+        while ops.len() + put_off.len() + between.len() + 1 < room {
+            let Some(ins) = read_at(next) else { break };
+            let after = next.wrapping_add(ins.len as u64);
+            if stack_use(&ins) != Stack::No {
+                break;
+            }
+            match ins.op {
+                0x151 | 0x158 | 0x159 | 0x15c | 0x15e => {
+                    let of_it = ins.pre == first.pre && ins.vex == first.vex && !ins.long && ins.reg == x && ins.v == x;
+                    let reads = match ins.rm {
+                        Rm::Reg(_) => 0,
+                        Rm::Mem { base, index, .. } => base.map_or(0, |r| 1u16 << r) | index.map_or(0, |(r, _)| 1 << r),
+                    };
+                    if !of_it || ins.op == 0x151 && ins.rm != Rm::Reg(x) || reads & written != 0 {
+                        break;
+                    }
+                    put_off.extend(between.drain(..).map(|at| (at, ops.len())));
+                    ops.push((next, ins));
+                    end = after;
+                }
+                op => {
+                    let Some(to) = adds_to(op, &ins) else { break };
+                    written |= 1 << to;
+                    between.push(next);
+                }
+            }
+            next = after;
+        }
+        if ops.len() < 2 || self.ordered && (refused.contains(&at) || ops.iter().any(|(at, _)| refused.contains(at))) {
+            return None;
+        }
+        // (From how many operations came before each to how many come after.)
+        for (_, n) in &mut put_off {
+            *n = ops.len() - *n;
+        }
+        Some(Chain { ops, put_off, end })
+    }
+
+    /// A chain's load, its operations and the one check, all of them the
+    /// instruction at `at`, the block's `n`th, to whoever asks. The host's
+    /// operations write the low element and make the rest of the register zero,
+    /// which is what the load left there.
+    fn chained(&mut self, first: &Ins, ops: &[(u64, Ins)], at: u64, n: usize) {
+        let (x, double) = (first.reg, first.pre == 3);
+        self.seg = first.seg;
+        self.begin(at, n);
+        self.sse(first, at, n);
+        for (_, ins) in ops {
+            self.seg = ins.seg;
+            self.begin(at, n);
+            let b = self.fsrc(ins.rm, if double { FpSize::D } else { FpSize::S });
+            self.put(match ins.op {
+                0x151 => a64::fsqrt(double, x, b),
+                0x158 => a64::fp_arith(double, Fp::Add, x, x, b),
+                0x159 => a64::fp_arith(double, Fp::Mul, x, x, b),
+                0x15c => a64::fp_arith(double, Fp::Sub, x, x, b),
+                _ => a64::fp_arith(double, Fp::Div, x, x, b),
+            });
+        }
+        self.put(a64::fcmp(double, x, x));
+        self.bail_if_unordered(at, n);
+        self.flags = None;
     }
 
     /// The vector register that holds an SSE instruction's source operand: the
@@ -4779,6 +4898,10 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
     // The instruction about to be translated is the second of a pair of PUSHes or
     // POPs, or the RET after a POP, and the first did its store or load (R215).
     let mut paired = false;
+    // What a chain put off until after its check (R295), the next of it last, and
+    // where the block goes on when that is done.
+    let mut put_off: Vec<(u64, usize)> = Vec::new();
+    let mut resume = None;
     // The look is one instruction: the count's top bit, which the way in sets from
     // the thread's word and the host's handler sets in a thread it interrupts here.
     e.bails.push((0, rip, 0));
@@ -4790,6 +4913,13 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
         e.count(counter);
     }
     loop {
+        // (How many instructions that come after this one are translated already.)
+        let mut ahead = 0;
+        if let Some((off, n)) = put_off.pop() {
+            (at, ahead) = (off, n);
+        } else if let Some(end) = resume.take() {
+            at = end;
+        }
         let (code, have) = m.code_at(at);
         let bytes = unsafe { std::slice::from_raw_parts(code, have) };
         let ins = if starts.len() < MOST { read(bytes, at) } else { None };
@@ -4806,6 +4936,20 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
             e.leave(at, starts.len());
             break;
         };
+        // A chain (R295): its first instruction has all its code, and the others
+        // none, so that a fault is at the first. What it put off comes next.
+        if let Some(chain) = e.chain(&ins, at, MOST - starts.len(), refused) {
+            let n = starts.len();
+            starts.push((e.w.len() as u32, at));
+            e.refused = false;
+            e.chained(&ins, &chain.ops, at, n);
+            starts.extend(chain.ops.iter().map(|&(at, _)| (e.w.len() as u32, at)));
+            sse = true;
+            put_off = chain.put_off;
+            put_off.reverse();
+            resume = Some(chain.end);
+            continue;
+        }
         let before = e.w.len();
         let due_before = e.due;
         e.seg = if ins.op == 0x8d { 0 } else { ins.seg };
@@ -4828,7 +4972,7 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
         // The record of the flags is not written by an instruction after which they
         // are dead. (A shift by CL may leave them: if they are dead after it, its own
         // record is not needed either.)
-        let room = MOST - starts.len();
+        let room = MOST - starts.len() + ahead;
         let sets = matches!(flags_of(&ins), Flags::All | Flags::Carry) || ins.op == 0xd3 && field >= 4;
         e.host = true;
         e.skip = !e.exact && sets && e.dead(next, host_flags_of(&ins), room);
