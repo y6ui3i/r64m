@@ -8850,6 +8850,78 @@ mod tests {
     ];
 
     #[test]
+    fn every_order_of_four_elements_and_every_blend() {
+        // (R300.) PSHUFD, SHUFPS, SHUFPD, VPERMILPS, VPERMQ, BLENDPS, BLENDPD and
+        // VPBLENDD by every byte, at both widths, the register written being none,
+        // one or both of those read, and with the operand in memory.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let mut code = Vec::new();
+        let mut programs = Vec::new();
+        for byte in 0..=255u8 {
+            let mut add = |form: Vec<u8>| {
+                programs.push(CODE + code.len() as u64);
+                code.extend(form);
+                code.extend([byte, 0x0f, 0x05]);
+            };
+            // pshufd, shufps and shufpd xmm1, xmm2, and of XMM1 itself.
+            for rm in [0xca, 0xc9] {
+                add(vec![0x66, 0x0f, 0x70, rm]);
+                add(vec![0x0f, 0xc6, rm]);
+                add(vec![0x66, 0x0f, 0xc6, rm]);
+            }
+            for long in [false, true] {
+                for (reg, v, rm) in [(1, 2, Ok(3)), (1, 1, Ok(3)), (1, 2, Ok(1)), (1, 2, Ok(2)), (1, 1, Ok(1)), (1, 2, Err(8))] {
+                    for (map, pre, op) in [(1, 0, 0xc6), (1, 1, 0xc6), (3, 1, 0x0c), (3, 1, 0x0d), (3, 1, 0x02)] {
+                        add(vex3(map, pre, long, op, reg, v, rm));
+                    }
+                }
+                for (reg, rm) in [(1, Ok(3)), (1, Ok(1)), (1, Err(8))] {
+                    add(vex3(1, 1, long, 0x70, reg, 0, rm));
+                    add(vex3(3, 1, long, 0x04, reg, 0, rm));
+                    if long {
+                        for op in [0x00, 0x01] {
+                            let mut form = vex3(3, 1, true, op, reg, 0, rm);
+                            form[2] |= 0x80;
+                            add(form);
+                        }
+                    }
+                }
+            }
+        }
+        let data: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(37) ^ 0x5a).collect();
+        let mut m = guest(&code, &data);
+        let mut jit = Jit::new(false, 1).unwrap();
+        for &rip in &programs {
+            both(&mut jit, &mut m, rip, &|c| {
+                for i in 0..32 {
+                    c.xmm[i] = telling(100 + i as u64);
+                    c.ymm[i] = telling(777 + i as u64);
+                }
+                c.reg[RSI] = DATA;
+            });
+        }
+        assert!(jit.stats.entered as usize >= programs.len());
+        // How long they are: an order of one register's elements is one of the
+        // host's instructions, or two, or three for a few; those it has are one.
+        let words = |code: &[u8]| translate(&guest(&[code, &[0x0f, 0x05]].concat(), &[]), CODE, false).unwrap().body as usize;
+        let none = words(&[0x0f, 0x28, 0xca]) - 1; // (movaps xmm1, xmm2)
+        let mut many = [0; 8];
+        for byte in 0..=255u8 {
+            many[words(&[0x66, 0x0f, 0x70, 0xca, byte]) - none] += 1;
+        }
+        assert_eq!(many, [0, 17, 194, 44, 1, 0, 0, 0], "pshufd by its instructions");
+        for byte in [0x00, 0x44, 0x4e, 0x50, 0x88, 0xa0, 0xb1, 0xdd, 0xe4, 0xee, 0xf5, 0xfa, 0xff, 0x39, 0x93] {
+            assert_eq!(words(&[0x66, 0x0f, 0x70, 0xca, byte]) - none, 1, "{byte:#x}");
+        }
+        for byte in 0..16u8 {
+            // blendps xmm1, xmm2: one put in of one or of two, or two put in.
+            let puts = [0, 1, 1, 1, 1, 2, 2, 2, 1, 2, 2, 2, 1, 2, 2, 1][byte as usize];
+            assert_eq!(words(&[0x66, 0x0f, 0x3a, 0x0c, 0xca, byte]) - none, puts, "{byte:#x}");
+        }
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
+    #[test]
     fn what_a_comparison_has_looked_at_is_looked_at_once() {
         // (R300.) A comparison of a kind that asks for numbers, with YMM1 (or its
         // lower half) first, second or both; one of these; and another such, or an

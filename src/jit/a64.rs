@@ -837,6 +837,11 @@ pub fn dup_from(lane: Lane, rd: u8, rn: u8) -> u32 {
     0x4e00_0c00 | 1 << (16 + lane as u32) | r(rn) << 5 | r(rd)
 }
 
+/// The two elements of 32 bits in each half changed round (REV64).
+pub fn rev64_s(rd: u8, rn: u8) -> u32 {
+    0x4ea0_0800 | r(rn) << 5 | r(rd)
+}
+
 pub fn dup_s(rd: u8, rn: u8, j: u32) -> u32 {
     0x4e00_0400 | (j << 3 | 4) << 16 | r(rn) << 5 | r(rd)
 }
@@ -1330,6 +1335,7 @@ mod tests {
             // R300.
             (bit(3, 17, 19), 0x6eb31e23, "bit v3.16b, v17.16b, v19.16b"),
             (bif(20, 1, 19), 0x6ef31c34, "bif v20.16b, v1.16b, v19.16b"),
+            (rev64_s(17, 3), 0x4ea00871, "rev64 v17.4s, v3.4s"),
             (tbnz(16, 12, 4), 0x37600090, "tbnz w16, #12, #16"),
             (mrs_fpsr(16), 0xd53b4430, "mrs x16, fpsr"),
             (msr_nzcv(16), 0xd51b4210, "msr nzcv, x16"),
@@ -1410,7 +1416,7 @@ mod tests {
         for (ours, theirs, name) in cases {
             assert_eq!(ours, theirs, "{name}: {ours:08x}, the assembler {theirs:08x}");
         }
-        assert_eq!(cases.len(), 406);
+        assert_eq!(cases.len(), 407);
     }
 
     #[test]

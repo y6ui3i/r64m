@@ -288,6 +288,79 @@ pub fn may_write_vector(w: u32) -> u16 {
     }
 }
 
+/// The host's instructions that put elements of 32 bits of two registers in another
+/// order: which elements they give, 0 to 3 the first register's and 4 to 7 the
+/// second's.
+type Order = ([u8; 4], fn(u8, u8, u8) -> u32);
+const ORDERS: [Order; 16] = [
+    ([0, 4, 1, 5], |d, a, b| a64::vec3(V3::Zip1, Lane::S, d, a, b)),
+    ([2, 6, 3, 7], |d, a, b| a64::vec3(V3::Zip2, Lane::S, d, a, b)),
+    ([0, 2, 4, 6], |d, a, b| a64::vec3(V3::Uzp1, Lane::S, d, a, b)),
+    ([1, 3, 5, 7], |d, a, b| a64::vec3(V3::Uzp2, Lane::S, d, a, b)),
+    ([0, 4, 2, 6], |d, a, b| a64::vec3(V3::Trn1, Lane::S, d, a, b)),
+    ([1, 5, 3, 7], |d, a, b| a64::vec3(V3::Trn2, Lane::S, d, a, b)),
+    ([0, 1, 4, 5], |d, a, b| a64::vec3(V3::Zip1, Lane::D, d, a, b)),
+    ([2, 3, 6, 7], |d, a, b| a64::vec3(V3::Zip2, Lane::D, d, a, b)),
+    ([1, 2, 3, 4], |d, a, b| a64::ext(d, a, b, 4)),
+    ([2, 3, 4, 5], |d, a, b| a64::ext(d, a, b, 8)),
+    ([3, 4, 5, 6], |d, a, b| a64::ext(d, a, b, 12)),
+    ([1, 0, 3, 2], |d, a, _| a64::rev64_s(d, a)),
+    ([0, 0, 0, 0], |d, a, _| a64::dup_s(d, a, 0)),
+    ([1, 1, 1, 1], |d, a, _| a64::dup_s(d, a, 1)),
+    ([2, 2, 2, 2], |d, a, _| a64::dup_s(d, a, 2)),
+    ([3, 3, 3, 3], |d, a, _| a64::dup_s(d, a, 3)),
+];
+
+/// `Emit::shuffle`'s instructions (R300): one of `ORDERS` if one does it, else two,
+/// the second of what the first made in `t`; else whichever of them gives the most
+/// of the elements where they are to be, and the others put in one by one.
+fn shuffle_words(d: u8, a: u8, b: u8, by: u32, t: u8) -> Vec<u32> {
+    let pick = |i: u32| by >> (2 * i) & 3;
+    // The elements by number: `a`'s 0 to 3, and `b`'s 4 to 7 if it is another.
+    let second = if a == b { 0 } else { 4 };
+    let want = [0, 1, 2, 3].map(|i| pick(i) as u8 + if i < 2 { 0 } else { second });
+    let (of_a, of_b) = ((a, [0, 1, 2, 3]), (b, [0, 1, 2, 3].map(|x| x + second)));
+    if want == of_a.1 {
+        return if d == a { vec![] } else { vec![a64::vlogic(VLogic::Orr, d, a, a)] };
+    }
+    let made = |order: &Order, x: &[u8; 4], y: &[u8; 4]| order.0.map(|i| if i < 4 { x[i as usize] } else { y[i as usize - 4] });
+    let sources = if a == b { &[of_a][..] } else { &[of_a, of_b][..] };
+    let firsts = || ORDERS.iter().flat_map(|o| sources.iter().flat_map(move |x| sources.iter().map(move |y| (o, x, y))));
+    if let Some((o, x, y)) = firsts().find(|(o, x, y)| made(o, &x.1, &y.1) == want) {
+        return vec![o.1(d, x.0, y.0)];
+    }
+    // The elements that are not as they are to be, and one put in.
+    let wrong = |have: &[u8; 4]| (0..4u32).filter(|&i| have[i as usize] != want[i as usize]).collect::<Vec<_>>();
+    let put = |to: u8, i: u32| a64::ins_s(to, i, if i < 2 { a } else { b }, pick(i));
+    if d == a
+        && let [i] = wrong(&of_a.1)[..]
+    {
+        return vec![put(d, i)];
+    }
+    for (o, x, y) in firsts() {
+        let first = (t, made(o, &x.1, &y.1));
+        for o2 in &ORDERS {
+            for other in [first].iter().chain(sources) {
+                for (x2, y2) in [(&first, other), (other, &first)] {
+                    if made(o2, &x2.1, &y2.1) == want {
+                        return vec![o.1(t, x.0, y.0), o2.1(d, x2.0, y2.0)];
+                    }
+                }
+            }
+        }
+    }
+    // What is nearest to it, and the others put in.
+    let to = if d == a || d == b { t } else { d };
+    let (o, x, y) = firsts().min_by_key(|(o, x, y)| wrong(&made(o, &x.1, &y.1)).len()).unwrap();
+    let left = wrong(&made(o, &x.1, &y.1));
+    let mut words = vec![o.1(to, x.0, y.0)];
+    words.extend(left.into_iter().map(|i| put(to, i)));
+    if to != d {
+        words.push(a64::vlogic(VLogic::Orr, d, to, to));
+    }
+    words
+}
+
 /// A check of what a scalar operation made, whose jump goes to `Emit::mend` (R298):
 /// where the jump is, the precision, the first operand and the second.
 struct Mend {
@@ -2910,27 +2983,19 @@ impl Emit<'_> {
                 self.ints_and_singles(ins.pre, reg, b, V0, VX);
                 self.upper(false, V2, reg);
             }
-            // VSHUFPD and VSHUFPS (R282): R204's on each half, the upper into VX
-            // and then the lower into V0. Of doubles each element has a bit of
+            // VSHUFPD and VSHUFPS (R282): R204's on each half. Of doubles each element has a bit of
             // the byte of its own; of singles both halves are by the same byte.
             0x1c6 => {
                 let by = ins.imm as u32;
-                let hv = self.upper_in(v);
+                let (hv, high) = (self.upper_in(v), self.upper_out(reg));
                 if ins.pre == 1 {
-                    self.put(a64::ins_d(VX, 0, hv, by >> 2 & 1));
-                    self.put(a64::ins_d(VX, 1, hb, by >> 3 & 1));
-                    self.put(a64::ins_d(V0, 0, v, by & 1));
-                    self.put(a64::ins_d(V0, 1, b, by >> 1 & 1));
+                    self.two_doubles(high, (hv, by >> 2 & 1), (hb, by >> 3 & 1));
+                    self.two_doubles(reg, (v, by & 1), (b, by >> 1 & 1));
                 } else {
-                    for i in 0..4 {
-                        self.put(a64::ins_s(VX, i, if i < 2 { hv } else { hb }, by >> (2 * i) & 3));
-                    }
-                    for i in 0..4 {
-                        self.put(a64::ins_s(V0, i, if i < 2 { v } else { b }, by >> (2 * i) & 3));
-                    }
+                    self.shuffle(high, hv, hb, by, VX);
+                    self.shuffle(reg, v, b, by, VX);
                 }
-                self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
-                self.upper(false, VX, reg);
+                self.upper_put(reg);
             }
             op => {
                 let unsigned = matches!(op, 0x167 | 0x22b);
@@ -3403,21 +3468,7 @@ impl Emit<'_> {
                     self.put(a64::vlogic(VLogic::Orr, d, to, to));
                 }
             }
-            0x170 => {
-                let pick = |i: u32| by >> (2 * i) & 3;
-                if (1..4).all(|i| pick(i) == pick(0)) {
-                    self.put(a64::dup_s(d, b, pick(0)));
-                } else {
-                    // Into another register if the operand is the one written.
-                    let to = if b == d { t } else { d };
-                    for i in 0..4 {
-                        self.put(a64::ins_s(to, i, b, pick(i)));
-                    }
-                    if to != d {
-                        self.put(a64::vlogic(VLogic::Orr, d, to, to));
-                    }
-                }
-            }
+            0x170 => self.shuffle(d, b, b, by, t),
             // The shifts of every element by a constant. By the element's width or
             // more, x86 gives nothing (or, with the sign, the sign everywhere); the
             // host's instruction has no such count.
@@ -3584,17 +3635,18 @@ impl Emit<'_> {
         let (b, hb) = self.ymm_operand_in(ins.rm);
         if ins.op >= 0x300 {
             // VPERMQ and VPERMPD: two bits of the byte for each element of 64
-            // bits, the lowest first. The lower half is made in VX and the upper
-            // in V0, neither of which the source is in.
-            let byte = ins.imm as u8;
-            for (to, bits) in [(VX, byte), (V0, byte >> 4)] {
-                for i in 0..2 {
-                    let from = bits >> (2 * i) & 3;
-                    self.put(a64::ins_d(to, i as u32, if from < 2 { b } else { hb }, from as u32 & 1));
-                }
-            }
+            // bits, the lowest first. The lower half is made in VX, for the source
+            // may be the register written.
+            let byte = ins.imm as u32;
+            let from = |i: u32| {
+                let one = byte >> (2 * i) & 3;
+                (if one < 2 { b } else { hb }, one & 1)
+            };
+            self.two_doubles(VX, from(0), from(1));
+            let high = self.upper_out(reg);
+            self.two_doubles(high, from(2), from(3));
             self.put(a64::vlogic(VLogic::Orr, reg, VX, VX));
-            self.upper(false, V0, reg);
+            self.upper_put(reg);
         } else {
             // VPERMD and VPERMPS: the source's halves side by side in V1 and V2
             // are the table of a TBL of two registers, by the numbers of bytes.
@@ -3754,18 +3806,51 @@ impl Emit<'_> {
         }
     }
 
-    /// BLENDPS and VPBLENDD (`double` false) or BLENDPD by a byte's bits, into `d`
-    /// (R269): each element `b`'s where its bit is set, else `a`'s. `d` is neither.
+    /// BLENDPS and VPBLENDD (`double` false) or BLENDPD by a byte's bits, into `d`,
+    /// which may be either (R269): each element `b`'s where its bit is set, else
+    /// `a`'s. One of the two whole, if it is not there already, and the other's put
+    /// in, whichever way is the shorter (R300).
     fn blend_into(&mut self, double: bool, d: u8, a: u8, b: u8, bits: u8) {
         let many = if double { 2 } else { 4 };
-        let bits = bits & ((1 << many) - 1);
-        // From whichever gives the more, with the other's put in.
-        let (base, other, put) = if bits.count_ones() * 2 > many { (b, a, !bits) } else { (a, b, bits) };
-        self.put(a64::vlogic(VLogic::Orr, d, base, base));
-        for i in 0..many {
-            if put >> i & 1 != 0 {
-                self.put(if double { a64::ins_d(d, i, other, i) } else { a64::ins_s(d, i, other, i) });
+        let all = (1 << many) - 1;
+        let bits = if a == b { 0 } else { bits & all };
+        // Two singles side by side are put in at once.
+        let one = |put: u8, i: u32| double || put >> i & 1 != put >> (i ^ 1) & 1;
+        let words = |put: u8| (0..many).filter(|&i| put >> i & 1 != 0 && (one(put, i) || i & 1 == 0)).count();
+        let ways = [(a, b, bits), (b, a, !bits & all)].into_iter().filter(|&(base, other, put)| d == base || d != other || put == 0);
+        let (base, other, put) = ways.min_by_key(|&(base, _, put)| words(put) + (d != base) as usize).unwrap();
+        if d != base {
+            self.put(a64::vlogic(VLogic::Orr, d, base, base));
+        }
+        for i in (0..many).filter(|&i| put >> i & 1 != 0) {
+            match (double, one(put, i)) {
+                (true, _) => self.put(a64::ins_d(d, i, other, i)),
+                (_, true) => self.put(a64::ins_s(d, i, other, i)),
+                _ if i & 1 == 0 => self.put(a64::ins_d(d, i / 2, other, i / 2)),
+                _ => {}
             }
+        }
+    }
+
+    /// Two elements of 64 bits into `d`: the one of the register and the number
+    /// that `low` says, and above it `high`'s (R300). `d` may be either register.
+    fn two_doubles(&mut self, d: u8, low: (u8, u32), high: (u8, u32)) {
+        let ((x, i), (y, j)) = (low, high);
+        match (i, j) {
+            (0, 0) => self.put(a64::vec3(V3::Zip1, Lane::D, d, x, y)),
+            (1, 1) => self.put(a64::vec3(V3::Zip2, Lane::D, d, x, y)),
+            (1, _) => self.put(a64::ext(d, x, y, 8)),
+            // Each where it is.
+            _ => self.blend_into(true, d, x, y, 2),
+        }
+    }
+
+    /// Four elements of 32 bits into `d`, each by two bits of `by`: the lower two
+    /// `a`'s, the upper two `b`'s (SHUFPS; of one register twice, PSHUFD). `d` may
+    /// be either, `t` is neither and is worked in.
+    fn shuffle(&mut self, d: u8, a: u8, b: u8, by: u32, t: u8) {
+        for word in shuffle_words(d, a, b, by, t) {
+            self.put(word);
         }
     }
 
@@ -3790,10 +3875,10 @@ impl Emit<'_> {
             self.upper_put(reg);
         } else {
             let byte = ins.imm as u8;
-            self.blend_into(double, VX, hv, hb, byte >> if double { 2 } else { 4 });
-            self.blend_into(double, V2, v, b, byte);
-            self.put(a64::vlogic(VLogic::Orr, reg, V2, V2));
-            self.upper(false, VX, reg);
+            let high = self.upper_out(reg);
+            self.blend_into(double, high, hv, hb, byte >> if double { 2 } else { 4 });
+            self.blend_into(double, reg, v, b, byte);
+            self.upper_put(reg);
         }
         self.mark_upper(true);
     }
@@ -4264,8 +4349,7 @@ impl Emit<'_> {
             // The blends by a byte (R269).
             0x30c | 0x30d | 0x302 => {
                 let b = self.fsrc(ins.rm, FpSize::Q);
-                self.blend_into(ins.op == 0x30d, V0, v, b, ins.imm as u8);
-                self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+                self.blend_into(ins.op == 0x30d, reg, v, b, ins.imm as u8);
             }
             // MOVMSKPS and MOVMSKPD (R269): the sign of each element, as four bits
             // or two of a general register.
@@ -4529,23 +4613,11 @@ impl Emit<'_> {
             0x1c6 if pre == 1 => {
                 let b = self.fsrc(ins.rm, FpSize::Q);
                 let by = ins.imm as u32;
-                self.put(a64::ins_d(V0, 0, v, by & 1));
-                self.put(a64::ins_d(V0, 1, b, by >> 1 & 1));
-                self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+                self.two_doubles(reg, (v, by & 1), (b, by >> 1 & 1));
             }
             0x1c6 => {
                 let b = self.fsrc(ins.rm, FpSize::Q);
-                let pick = |i: u32| ins.imm as u32 >> (2 * i) & 3;
-                match ins.imm as u8 {
-                    0xdd => self.put(a64::vec3(V3::Uzp2, Lane::S, reg, v, b)),
-                    0x88 => self.put(a64::vec3(V3::Uzp1, Lane::S, reg, v, b)),
-                    _ => {
-                        for i in 0..4 {
-                            self.put(a64::ins_s(V0, i, if i < 2 { v } else { b }, pick(i)));
-                        }
-                        self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
-                    }
-                }
+                self.shuffle(reg, v, b, ins.imm as u32, V2);
             }
             // The shifts of every element by a constant. By the element's width or
             // more, x86 gives nothing (or, with the sign, the sign everywhere); the
