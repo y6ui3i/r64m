@@ -6923,7 +6923,7 @@ mod tests {
         };
         let mut code = Vec::new();
         let mut programs = Vec::new();
-        for program in 0..80 {
+        for program in 0..240 {
             programs.push((CODE + code.len() as u64, 0));
             // Some of few registers (every load a kept one), some of all sixteen.
             let many = if program % 2 == 0 { 16 } else { 5 };
@@ -6931,7 +6931,25 @@ mod tests {
             for _ in 0..length {
                 let (a, b, c) = (draw(many) as u8, draw(many) as u8, draw(many) as u8);
                 let at = draw(12) as u8 * 8;
-                let one: Vec<u8> = match draw(23) {
+                let one: Vec<u8> = match draw(40) {
+                    // (R299.) The lookups, by a few registers; and the others that
+                    // read upper halves where they are kept.
+                    23..=27 => vex3(2, 1, true, if draw(2) == 0 { 0x36 } else { 0x16 }, a, b & 3, if draw(2) == 0 { Ok(c) } else { Err(at) }),
+                    28 => [vex3(3, 1, true, 0x05, a, 0, Ok(b)), vec![draw(16) as u8]].concat(),
+                    29 => [vex3(1, draw(2) as u8, true, 0xc6, a, b, Ok(c)), vec![draw(256) as u8]].concat(),
+                    30 => vex3(1, 1, true, [0x63, 0x67, 0x6b][draw(3) as usize], a, b, if draw(2) == 0 { Ok(c) } else { Err(at) }),
+                    31 => {
+                        let (pre, op) = [(3, 0x12), (2, 0x12), (2, 0x16)][draw(3) as usize];
+                        vex3(1, pre, true, op, a, 0, Ok(b))
+                    }
+                    32 => vex3(1, 1, true, [0xd2, 0xe2, 0xf3][draw(3) as usize], a, b, Ok(c)),
+                    33 => vex3(2, 1, true, if draw(2) == 0 { 0x2c } else { 0x2d }, a, b, Err(at)),
+                    34 => vex3(2, 1, true, if draw(2) == 0 { 0x2e } else { 0x2f }, a, b, Err(at)),
+                    35 => [vex3(3, 1, true, 0x4c, a, b, Ok(c)), vec![draw(16) as u8 * 16]].concat(),
+                    36 => vex3(1, 1, true, if draw(2) == 0 { 0x5d } else { 0x5f }, a, b, if draw(2) == 0 { Ok(c) } else { Err(at) }),
+                    37 => [vex3(3, 1, true, if draw(2) == 0 { 0x0c } else { 0x0d }, a, b, Ok(c)), vec![draw(256) as u8]].concat(),
+                    38 => [vex3(3, 1, true, 0x06, a, b, if draw(2) == 0 { Ok(c) } else { Err(at) }), vec![draw(256) as u8]].concat(),
+                    39 => [vexg(3, 1, true, 0x00, a, 0, Ok(b))].concat().into_iter().enumerate().map(|(i, x)| if i == 2 { x | 4 } else { x }).chain([draw(256) as u8]).collect(),
                     0 => vex3(1, 1, true, 0xfe, a, b, Ok(c)),
                     1 => vex3(1, 1, true, 0xef, a, b, Ok(c)),
                     2 => vex3(1, 1, true, 0xef, a, b, Err(at)),
@@ -8764,6 +8782,124 @@ mod tests {
         assert_eq!((c.xmm[2], c.mxcsr & 0x3f), (0x7ff8_0000_0000_0007, 0));
     }
 
+    /// Instructions that write YMM1 or a part of it, in every way there is, and some
+    /// that write none of it (R297, R299).
+    const WRITERS: &[(&[u8], &str)] = &[
+        (&[0xc5, 0xfd, 0x28, 0xce], "vmovapd ymm1, ymm6"),
+        (&[0xc5, 0xf9, 0x28, 0xce], "vmovapd xmm1, xmm6"),
+        (&[0x66, 0x0f, 0x28, 0xce], "movapd xmm1, xmm6"),
+        (&[0xf2, 0x0f, 0x10, 0x0e], "movsd xmm1, qword ptr [rsi]"),
+        (&[0x66, 0x0f, 0x12, 0x0e], "movlpd xmm1, qword ptr [rsi]"),
+        (&[0x66, 0x0f, 0x16, 0x0e], "movhpd xmm1, qword ptr [rsi]"),
+        (&[0x0f, 0x12, 0xce], "movhlps xmm1, xmm6"),
+        (&[0x0f, 0x16, 0xce], "movlhps xmm1, xmm6"),
+        (&[0xf2, 0x0f, 0x10, 0xce], "movsd xmm1, xmm6"),
+        (&[0xc4, 0xe3, 0x75, 0x18, 0xce, 0x01], "vinsertf128 ymm1, ymm1, xmm6, 1"),
+        (&[0xc4, 0xe3, 0x75, 0x18, 0xce, 0x00], "vinsertf128 ymm1, ymm1, xmm6, 0"),
+        (&[0xc4, 0xe3, 0x75, 0x18, 0x0e, 0x01], "vinsertf128 ymm1, ymm1, xmmword ptr [rsi], 1"),
+        (&[0xc4, 0xe2, 0x7d, 0x19, 0x0e], "vbroadcastsd ymm1, qword ptr [rsi]"),
+        (&[0xc4, 0xe2, 0x7d, 0x1a, 0x0e], "vbroadcastf128 ymm1, xmmword ptr [rsi]"),
+        (&[0xc5, 0xfd, 0x10, 0x0e], "vmovupd ymm1, ymmword ptr [rsi]"),
+        (&[0xc5, 0xf9, 0x10, 0x0e], "vmovupd xmm1, xmmword ptr [rsi]"),
+        (&[0xc4, 0xe3, 0x4d, 0x06, 0xce, 0x01], "vperm2f128 ymm1, ymm6, ymm6, 1"),
+        (&[0xc4, 0xe3, 0x75, 0x06, 0xce, 0x20], "vperm2f128 ymm1, ymm1, ymm6, 0x20"),
+        (&[0xc4, 0xe3, 0x75, 0x06, 0xce, 0x30], "vperm2f128 ymm1, ymm1, ymm6, 0x30"),
+        (&[0xc5, 0xcd, 0x14, 0xce], "vunpcklpd ymm1, ymm6, ymm6"),
+        (&[0xc5, 0xcd, 0x15, 0xce], "vunpckhpd ymm1, ymm6, ymm6"),
+        (&[0xc5, 0xcd, 0x56, 0xce], "vorpd ymm1, ymm6, ymm6"),
+        (&[0xc5, 0xcd, 0x54, 0xce], "vandpd ymm1, ymm6, ymm6"),
+        (&[0xc5, 0xcd, 0xeb, 0xce], "vpor ymm1, ymm6, ymm6"),
+        (&[0x66, 0x0f, 0xeb, 0xce], "por xmm1, xmm6"),
+        (&[0xc4, 0xe3, 0x75, 0x0d, 0xce, 0x08], "vblendpd ymm1, ymm1, ymm6, 8"),
+        (&[0xc4, 0xe3, 0x75, 0x0d, 0xce, 0x01], "vblendpd ymm1, ymm1, ymm6, 1"),
+        (&[0xc4, 0xe3, 0x75, 0x4b, 0xce, 0x60], "vblendvpd ymm1, ymm1, ymm6, ymm6"),
+        (&[0xc4, 0xe3, 0xfd, 0x00, 0xce, 0x4e], "vpermq ymm1, ymm6, 0x4e"),
+        (&[0xc4, 0xe3, 0x7d, 0x05, 0xce, 0x05], "vpermilpd ymm1, ymm6, 5"),
+        (&[0xc5, 0xcd, 0xc6, 0xce, 0x05], "vshufpd ymm1, ymm6, ymm6, 5"),
+        (&[0xc5, 0xff, 0x12, 0xce], "vmovddup ymm1, ymm6"),
+        (&[0xc4, 0xe2, 0x4d, 0x2d, 0x0e], "vmaskmovpd ymm1, ymm6, ymmword ptr [rsi]"),
+        (&[0xc5, 0xfc, 0x5a, 0xce], "vcvtps2pd ymm1, xmm6"),
+        (&[0xc5, 0xf5, 0x73, 0xfe, 0x00], "vpslldq ymm1, ymm6, 0"),
+        (&[0x66, 0x48, 0x0f, 0x6e, 0xc8], "movq xmm1, rax"),
+        (&[0x66, 0x48, 0x0f, 0x3a, 0x22, 0xc8, 0x01], "pinsrq xmm1, rax, 1"),
+        (&[0xc5, 0x9d, 0xef, 0xce], "vpxor ymm1, ymm6, ymm12"),
+        (&[0xc5, 0xcd, 0x5f, 0xce], "vmaxpd ymm1, ymm6, ymm6"),
+        (&[0x66, 0x0f, 0x5f, 0xce], "maxpd xmm1, xmm6"),
+        (&[0xc4, 0xc1, 0x4d, 0x5c, 0xcc], "vsubpd ymm1, ymm6, ymm12"),
+        (&[0x66, 0x0f, 0x59, 0xcc], "mulpd xmm1, xmm4"),
+        (&[0xc5, 0xcb, 0x59, 0xcc], "vmulsd xmm1, xmm6, xmm4"),
+        (&[0xc4, 0xe3, 0xf1, 0x22, 0xc8, 0x00], "vpinsrq xmm1, xmm1, rax, 0"),
+        (&[0xc4, 0xe3, 0x4d, 0x0f, 0xce, 0x08], "vpalignr ymm1, ymm6, ymm6, 8"),
+        (&[0xc4, 0xe3, 0x7d, 0x19, 0xf1, 0x01], "vextractf128 xmm1, ymm6, 1"),
+        (&[0x66, 0x0f, 0x6d, 0xce], "punpckhqdq xmm1, xmm6"),
+        (&[0x66, 0x0f, 0xc6, 0xce, 0x01], "shufpd xmm1, xmm6, 1"),
+        (&[0x66, 0x0f, 0x70, 0xce, 0x4e], "pshufd xmm1, xmm6, 0x4e"),
+        (&[0xc5, 0x9d, 0xd4, 0xce], "vpaddq ymm1, ymm6, ymm12"),
+        (&[0xc5, 0xcd, 0x76, 0xce], "vpcmpeqd ymm1, ymm6, ymm6"),
+        (&[0xc5, 0xf5, 0x57, 0xc9], "vxorpd ymm1, ymm1, ymm1"),
+        (&[0xc5, 0xf8, 0x77], "vzeroupper"),
+        (&[0x90], "nop"),
+        (&[0x48, 0x83, 0xc0, 0x01], "add rax, 1"),
+        (&[0x66, 0x0f, 0x28, 0xf9], "movapd xmm7, xmm1"),
+        (&[0x66, 0x0f, 0x11, 0x4e, 0x40], "movupd xmmword ptr [rsi + 64], xmm1"),
+        (&[0xc5, 0xfd, 0x11, 0x4e, 0x40], "vmovupd ymmword ptr [rsi + 64], ymm1"),
+        (&[0xf2, 0x0f, 0x11, 0x4e, 0x40], "movsd qword ptr [rsi + 64], xmm1"),
+        (&[0xc5, 0xfd, 0x28, 0xf9], "vmovapd ymm7, ymm1"),
+        (&[0x0f, 0x18, 0x0e], "prefetcht0 byte ptr [rsi]"),
+        (&[0x66, 0x0f, 0x2e, 0xcc], "ucomisd xmm1, xmm4"),
+    ];
+
+    #[test]
+    fn a_table_is_looked_up_by_the_numbers_as_they_are() {
+        // (R299.) vpermd ymm7, ymm1, ymm8; one of these; vpermd ymm5, ymm1, ymm9;
+        // vpermps ymm3, ymm1, [rsi]; and the same with the last two into YMM1
+        // itself. The numbers of bytes made for the first serve the others only if
+        // YMM1 is what it was.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let lookup = |op: u8, reg: u8, table: Result<u8, u8>| vex3(2, 1, true, op, reg, 1, table);
+        let mut code = Vec::new();
+        let mut programs = Vec::new();
+        for &(x, _) in WRITERS {
+            for (first, second) in [(5, 3), (1, 1), (5, 1)] {
+                programs.push(CODE + code.len() as u64);
+                code.extend([&lookup(0x36, 7, Ok(8)), x, &lookup(0x36, first, Ok(9)), &lookup(0x16, second, Err(0)), &lookup(0x36, 2, Ok(8)), &[0x0f, 0x05]].concat());
+            }
+        }
+        let data: Vec<u8> = (0..128u8).map(|i| i.wrapping_mul(37) ^ 0x5a).collect();
+        let mut m = guest(&code, &data);
+        for check in [true, false] {
+            let mut jit = Jit::new(check, 1).unwrap();
+            for seed in 1..6u64 {
+                for &rip in &programs {
+                    m.write_bytes(DATA, &data).unwrap();
+                    both(&mut jit, &mut m, rip, &|c| {
+                        for i in 0..32 {
+                            c.xmm[i] = telling(seed * 100 + i as u64);
+                            c.ymm[i] = telling(seed * 777 + i as u64);
+                        }
+                        c.reg[RSI] = DATA;
+                        c.reg[crate::cpu::RAX] = 0x0000_0003_0000_0006;
+                    });
+                }
+            }
+            assert!(jit.stats.entered as usize >= programs.len());
+        }
+        // How long a second lookup is, after what writes YMM1 and what does not.
+        let words = |x: &str| {
+            let x = WRITERS.iter().find(|w| w.1 == x).unwrap().0;
+            let of = |code: &[&[u8]]| translate(&guest(&code.concat(), &[]), CODE, false).unwrap().body as usize;
+            let begun: [&[u8]; 2] = [&lookup(0x36, 7, Ok(8)), x];
+            of(&[begun[0], begun[1], &lookup(0x36, 5, Ok(9)), &[0x0f, 0x05]]) - of(&[begun[0], begun[1], &[0x0f, 0x05]])
+        };
+        for x in ["nop", "add rax, 1", "vmovapd ymm7, ymm1", "vmovupd ymmword ptr [rsi + 64], ymm1", "movapd xmm7, xmm1"] {
+            assert!(words(x) <= 7, "{x}: {}", words(x));
+        }
+        for x in ["vmovapd ymm1, ymm6", "pinsrq xmm1, rax, 1", "vinsertf128 ymm1, ymm1, xmm6, 1", "vzeroupper", "movsd xmm1, qword ptr [rsi]"] {
+            assert!(words(x) >= 16, "{x}: {}", words(x));
+        }
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
     #[test]
     fn what_is_known_to_be_a_number_is_one_still() {
         // (R297.) An operation that leaves numbers alone in YMM1 (or in its lower
@@ -8771,70 +8907,7 @@ mod tests {
         // check of the addend is left out where YMM1 is known to hold numbers: if
         // it is not so, nothing times infinity beside it says an invalid operation
         // that x86 does not say (in an element where the addend is not a number).
-        let between: &[(&[u8], &str)] = &[
-            (&[0xc5, 0xfd, 0x28, 0xce][..], "vmovapd ymm1, ymm6"),
-            (&[0xc5, 0xf9, 0x28, 0xce][..], "vmovapd xmm1, xmm6"),
-            (&[0x66, 0x0f, 0x28, 0xce][..], "movapd xmm1, xmm6"),
-            (&[0xf2, 0x0f, 0x10, 0x0e][..], "movsd xmm1, qword ptr [rsi]"),
-            (&[0x66, 0x0f, 0x12, 0x0e][..], "movlpd xmm1, qword ptr [rsi]"),
-            (&[0x66, 0x0f, 0x16, 0x0e][..], "movhpd xmm1, qword ptr [rsi]"),
-            (&[0x0f, 0x12, 0xce][..], "movhlps xmm1, xmm6"),
-            (&[0x0f, 0x16, 0xce][..], "movlhps xmm1, xmm6"),
-            (&[0xf2, 0x0f, 0x10, 0xce][..], "movsd xmm1, xmm6"),
-            (&[0xc4, 0xe3, 0x75, 0x18, 0xce, 0x01][..], "vinsertf128 ymm1, ymm1, xmm6, 1"),
-            (&[0xc4, 0xe3, 0x75, 0x18, 0xce, 0x00][..], "vinsertf128 ymm1, ymm1, xmm6, 0"),
-            (&[0xc4, 0xe3, 0x75, 0x18, 0x0e, 0x01][..], "vinsertf128 ymm1, ymm1, xmmword ptr [rsi], 1"),
-            (&[0xc4, 0xe2, 0x7d, 0x19, 0x0e][..], "vbroadcastsd ymm1, qword ptr [rsi]"),
-            (&[0xc4, 0xe2, 0x7d, 0x1a, 0x0e][..], "vbroadcastf128 ymm1, xmmword ptr [rsi]"),
-            (&[0xc5, 0xfd, 0x10, 0x0e][..], "vmovupd ymm1, ymmword ptr [rsi]"),
-            (&[0xc5, 0xf9, 0x10, 0x0e][..], "vmovupd xmm1, xmmword ptr [rsi]"),
-            (&[0xc4, 0xe3, 0x4d, 0x06, 0xce, 0x01][..], "vperm2f128 ymm1, ymm6, ymm6, 1"),
-            (&[0xc4, 0xe3, 0x75, 0x06, 0xce, 0x20][..], "vperm2f128 ymm1, ymm1, ymm6, 0x20"),
-            (&[0xc4, 0xe3, 0x75, 0x06, 0xce, 0x30][..], "vperm2f128 ymm1, ymm1, ymm6, 0x30"),
-            (&[0xc5, 0xcd, 0x14, 0xce][..], "vunpcklpd ymm1, ymm6, ymm6"),
-            (&[0xc5, 0xcd, 0x15, 0xce][..], "vunpckhpd ymm1, ymm6, ymm6"),
-            (&[0xc5, 0xcd, 0x56, 0xce][..], "vorpd ymm1, ymm6, ymm6"),
-            (&[0xc5, 0xcd, 0x54, 0xce][..], "vandpd ymm1, ymm6, ymm6"),
-            (&[0xc5, 0xcd, 0xeb, 0xce][..], "vpor ymm1, ymm6, ymm6"),
-            (&[0x66, 0x0f, 0xeb, 0xce][..], "por xmm1, xmm6"),
-            (&[0xc4, 0xe3, 0x75, 0x0d, 0xce, 0x08][..], "vblendpd ymm1, ymm1, ymm6, 8"),
-            (&[0xc4, 0xe3, 0x75, 0x0d, 0xce, 0x01][..], "vblendpd ymm1, ymm1, ymm6, 1"),
-            (&[0xc4, 0xe3, 0x75, 0x4b, 0xce, 0x60][..], "vblendvpd ymm1, ymm1, ymm6, ymm6"),
-            (&[0xc4, 0xe3, 0xfd, 0x00, 0xce, 0x4e][..], "vpermq ymm1, ymm6, 0x4e"),
-            (&[0xc4, 0xe3, 0x7d, 0x05, 0xce, 0x05][..], "vpermilpd ymm1, ymm6, 5"),
-            (&[0xc5, 0xcd, 0xc6, 0xce, 0x05][..], "vshufpd ymm1, ymm6, ymm6, 5"),
-            (&[0xc5, 0xff, 0x12, 0xce][..], "vmovddup ymm1, ymm6"),
-            (&[0xc4, 0xe2, 0x4d, 0x2d, 0x0e][..], "vmaskmovpd ymm1, ymm6, ymmword ptr [rsi]"),
-            (&[0xc5, 0xfc, 0x5a, 0xce][..], "vcvtps2pd ymm1, xmm6"),
-            (&[0xc5, 0xf5, 0x73, 0xfe, 0x00][..], "vpslldq ymm1, ymm6, 0"),
-            (&[0x66, 0x48, 0x0f, 0x6e, 0xc8][..], "movq xmm1, rax"),
-            (&[0x66, 0x48, 0x0f, 0x3a, 0x22, 0xc8, 0x01][..], "pinsrq xmm1, rax, 1"),
-            (&[0xc5, 0x9d, 0xef, 0xce][..], "vpxor ymm1, ymm6, ymm12"),
-            (&[0xc5, 0xcd, 0x5f, 0xce][..], "vmaxpd ymm1, ymm6, ymm6"),
-            (&[0x66, 0x0f, 0x5f, 0xce][..], "maxpd xmm1, xmm6"),
-            (&[0xc4, 0xc1, 0x4d, 0x5c, 0xcc][..], "vsubpd ymm1, ymm6, ymm12"),
-            (&[0x66, 0x0f, 0x59, 0xcc][..], "mulpd xmm1, xmm4"),
-            (&[0xc5, 0xcb, 0x59, 0xcc][..], "vmulsd xmm1, xmm6, xmm4"),
-            (&[0xc4, 0xe3, 0xf1, 0x22, 0xc8, 0x00][..], "vpinsrq xmm1, xmm1, rax, 0"),
-            (&[0xc4, 0xe3, 0x4d, 0x0f, 0xce, 0x08][..], "vpalignr ymm1, ymm6, ymm6, 8"),
-            (&[0xc4, 0xe3, 0x7d, 0x19, 0xf1, 0x01][..], "vextractf128 xmm1, ymm6, 1"),
-            (&[0x66, 0x0f, 0x6d, 0xce][..], "punpckhqdq xmm1, xmm6"),
-            (&[0x66, 0x0f, 0xc6, 0xce, 0x01][..], "shufpd xmm1, xmm6, 1"),
-            (&[0x66, 0x0f, 0x70, 0xce, 0x4e][..], "pshufd xmm1, xmm6, 0x4e"),
-            (&[0xc5, 0x9d, 0xd4, 0xce][..], "vpaddq ymm1, ymm6, ymm12"),
-            (&[0xc5, 0xcd, 0x76, 0xce][..], "vpcmpeqd ymm1, ymm6, ymm6"),
-            (&[0xc5, 0xf5, 0x57, 0xc9][..], "vxorpd ymm1, ymm1, ymm1"),
-            (&[0xc5, 0xf8, 0x77][..], "vzeroupper"),
-            (&[0x90][..], "nop"),
-            (&[0x48, 0x83, 0xc0, 0x01][..], "add rax, 1"),
-            (&[0x66, 0x0f, 0x28, 0xf9][..], "movapd xmm7, xmm1"),
-            (&[0x66, 0x0f, 0x11, 0x4e, 0x40][..], "movupd xmmword ptr [rsi + 64], xmm1"),
-            (&[0xc5, 0xfd, 0x11, 0x4e, 0x40][..], "vmovupd ymmword ptr [rsi + 64], ymm1"),
-            (&[0xf2, 0x0f, 0x11, 0x4e, 0x40][..], "movsd qword ptr [rsi + 64], xmm1"),
-            (&[0xc5, 0xfd, 0x28, 0xf9][..], "vmovapd ymm7, ymm1"),
-            (&[0x0f, 0x18, 0x0e][..], "prefetcht0 byte ptr [rsi]"),
-            (&[0x66, 0x0f, 0x2e, 0xcc][..], "ucomisd xmm1, xmm4"),
-        ];
+        let between = WRITERS;
         let makers: [&[u8]; 6] = [
             &[0xc5, 0xdd, 0x58, 0xcd],       // vaddpd ymm1, ymm4, ymm5
             &[0xc5, 0xd9, 0x58, 0xcd],       // vaddpd xmm1, xmm4, xmm5
