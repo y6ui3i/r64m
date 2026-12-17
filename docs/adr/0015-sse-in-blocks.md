@@ -57,6 +57,10 @@ decision changes neither; both are named under "Not yet".
      case a program meets only by mistake), or the host's results as they are (QEMU
      does not; a program that prints a NaN's sign, as `printf("%f", 0.0/0.0)` does with
      `-nan`, would differ from the real CPU, and 0001 holds r64m to the real CPU).
+     (Since R298, 2026-12-17, the first of these is what is done for ADD, SUB, MUL,
+     DIV and SQRT of one number: programs meet the case on purpose, with data whose
+     missing values are no numbers and the logarithm of what is below nothing. The
+     dozen instructions stand beside the block, so what meets none pays nothing.)
    - What it costs: two host instructions an operation, the branch never taken. And
      the flags of the host are spent by the `fcmp`, so a guest comparison whose answer
      a later jump reads must not have arithmetic between; x86's arithmetic leaves
