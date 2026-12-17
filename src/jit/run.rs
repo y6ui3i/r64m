@@ -8413,26 +8413,31 @@ mod tests {
     }
 
     #[test]
-    fn a_result_that_is_not_a_number_is_left_to_the_interpreter() {
-        // subsd xmm1, xmm2; syscall
-        let code = [0xf2, 0x0f, 0x5c, 0xca, 0x0f, 0x05];
-        for (a, b, want, in_block) in [
-            (3.0f64.to_bits(), 1.0f64.to_bits(), 2.0f64.to_bits(), 1),
-            // Infinity less infinity: x86's has the sign set, the host's has not.
-            (f64::INFINITY.to_bits(), f64::INFINITY.to_bits(), 0xfff8_0000_0000_0000, 0),
-            // Quiet and signalling: x86 gives the first, the host the one that signals.
-            (0x7ff8_0000_0000_0001, 0xfff0_0000_0000_0002, 0x7ff8_0000_0000_0001, 0),
-        ] {
-            let mut m = guest(&code, &[]);
-            let mut jit = Jit::new(true, 1).unwrap();
-            let c = both(&mut jit, &mut m, CODE, &|c| {
-                c.xmm[2] = a;
-                c.xmm[3] = 7;
-                c.xmm[4] = b;
-            });
-            assert_eq!((c.xmm[2], c.xmm[3], c.steps), (want, 7, 2));
-            // The block was entered either way; it ran to its end only for the number.
-            assert_eq!((jit.stats.entered, jit.stats.checked, jit.stats.in_blocks), (1, in_block, in_block));
+    fn a_result_that_is_not_a_number_is_made_in_place_or_left_to_the_interpreter() {
+        // subsd xmm1, xmm2 (made in place, R298) and subpd xmm1, xmm2 (left to
+        // the interpreter), each before a syscall.
+        for (pre, in_place) in [(0xf2u8, true), (0x66, false)] {
+            let code = [pre, 0x0f, 0x5c, 0xca, 0x0f, 0x05];
+            for (a, b, want, in_block) in [
+                (3.0f64.to_bits(), 1.0f64.to_bits(), 2.0f64.to_bits(), 1),
+                // Infinity less infinity: x86's has the sign set, the host's has not.
+                (f64::INFINITY.to_bits(), f64::INFINITY.to_bits(), 0xfff8_0000_0000_0000, 0),
+                // Quiet and signalling: x86 gives the first, the host the one that signals.
+                (0x7ff8_0000_0000_0001, 0xfff0_0000_0000_0002, 0x7ff8_0000_0000_0001, 0),
+            ] {
+                let mut m = guest(&code, &[]);
+                let mut jit = Jit::new(true, 1).unwrap();
+                let c = both(&mut jit, &mut m, CODE, &|c| {
+                    c.xmm[2] = a;
+                    c.xmm[3] = 7;
+                    c.xmm[4] = b;
+                });
+                assert_eq!((c.xmm[2], c.xmm[3], c.steps), (want, 7, 2));
+                // The block was entered either way; where what is not a number leaves, it
+                // ran to its end only for the number.
+                let in_block = if in_place { 1 } else { in_block };
+                assert_eq!((jit.stats.entered, jit.stats.checked, jit.stats.in_blocks), (1, in_block, in_block));
+            }
         }
     }
 
@@ -8688,6 +8693,75 @@ mod tests {
             };
             assert_eq!((count(&Default::default(), true), count(&one, true), count(&one, false)), (2, 3, 2));
         }
+    }
+
+    #[test]
+    fn what_is_not_a_number_is_made_as_x86_makes_it_without_leaving() {
+        // (R298.) ADD, SUB, MUL, DIV and SQRT of one double and of one single, of
+        // registers every way they can be one, of the upper eight, and with the
+        // operand in memory, legacy and behind VEX; of every two of these, so that
+        // what is not a number is either operand, both (and which of two is told
+        // by what it carries and by its sign), or made of two that are. Held to the
+        // interpreter, MXCSR too, and no block is left for it. After each, MULSD
+        // (MULSS) by a number, which hands on what was made.
+        let doubles: [u64; 12] = [
+            0, 1 << 63, 1.5f64.to_bits(), (-3.0f64).to_bits(), f64::INFINITY.to_bits(), f64::NEG_INFINITY.to_bits(), 1, 0x7fef_ffff_ffff_ffff,
+            0x7ff8_0000_0000_0011, 0xfff8_0000_0000_0012, 0x7ff0_0000_0000_0013, 0xfff4_0000_0000_0014,
+        ];
+        let singles: [u32; 12] = [
+            0, 1 << 31, 1.5f32.to_bits(), (-3.0f32).to_bits(), f32::INFINITY.to_bits(), f32::NEG_INFINITY.to_bits(), 1, 0x7f7f_ffff, 0x7fc0_0011, 0xffc0_0012, 0x7f80_0013,
+            0xffa0_0014,
+        ];
+        for double in [true, false] {
+            let pre = if double { 0xf2u8 } else { 0xf3 };
+            let mut code = Vec::new();
+            let mut programs = Vec::new();
+            for op in [0x58u8, 0x59, 0x5c, 0x5e, 0x51] {
+                // op xmm1, xmm2; xmm1, xmm1; xmm1, [rsi + 8]; xmm9, xmm10.
+                let legacy: [&[u8]; 4] = [&[0x0f, op, 0xca], &[0x0f, op, 0xc9], &[0x0f, op, 0x4e, 8], &[0x45, 0x0f, op, 0xca]];
+                for (i, one) in legacy.into_iter().enumerate() {
+                    programs.push(CODE + code.len() as u64);
+                    code.push(pre);
+                    code.extend(one);
+                    code.extend(if i == 3 { vec![pre, 0x45, 0x0f, 0x59, 0xcf] } else { vec![pre, 0x41, 0x0f, 0x59, 0xcf] });
+                    code.extend([0x0f, 0x05]);
+                }
+                for (reg, v, rm) in [(3, 1, Ok(2)), (1, 1, Ok(2)), (2, 1, Ok(2)), (1, 1, Ok(1)), (3, 1, Err(8)), (11, 9, Ok(10))] {
+                    programs.push(CODE + code.len() as u64);
+                    code.extend(vex3(1, if double { 3 } else { 2 }, false, op, reg, v, rm));
+                    code.extend([0x0f, 0x05]);
+                }
+            }
+            let mut m = guest(&code, &[0; 64]);
+            for check in [true, false] {
+                let mut jit = Jit::new(check, 1).unwrap();
+                for a in 0..12 {
+                    for b in 0..12 {
+                        let of = |i: usize| if double { doubles[i] } else { singles[i] as u64 | 0xabcd_0123 << 32 };
+                        m.write_bytes(DATA + 8, &of(b).to_le_bytes()).unwrap();
+                        for &rip in &programs {
+                            both(&mut jit, &mut m, rip, &|c| {
+                                for r in 0..16 {
+                                    (c.xmm[2 * r], c.xmm[2 * r + 1]) = (of(if r == 2 || r == 10 { b } else { a }), 0x1234_5678_9abc_def0 + r as u64);
+                                }
+                                c.xmm[30] = if double { 2.0f64.to_bits() } else { 2.0f32.to_bits() as u64 };
+                                c.reg[RSI] = DATA;
+                            });
+                        }
+                    }
+                }
+                assert!(jit.stats.entered as usize >= programs.len() * 144);
+                assert_eq!(jit.stats.left_for_interpreter, 0);
+            }
+        }
+        // Said outright: nothing by nothing is the one with its sign set, and the
+        // operation is said to be invalid; a quiet one is handed on and nothing is
+        // said.
+        let code = [0xf2, 0x0f, 0x5e, 0xca, 0x0f, 0x05];
+        let (c, _) = checked(&code, &[], &|c| c.xmm[2] = 0);
+        assert_eq!((c.xmm[2], c.mxcsr & 0x3f), (0xfff8_0000_0000_0000, 1));
+        let (c, _) = checked(&code, &[], &|c| (c.xmm[2], c.xmm[4]) = (1.0f64.to_bits(), 0x7ff8_0000_0000_0007));
+        assert_eq!((c.xmm[2], c.mxcsr & 0x3f), (0x7ff8_0000_0000_0007, 0));
     }
 
     #[test]

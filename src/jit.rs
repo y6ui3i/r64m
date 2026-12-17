@@ -307,8 +307,9 @@ impl Code {
 
     /// The same, with the words from `far` on written before those at the piece's
     /// end instead. Every `b` and `bl` of the first part that goes into the second
-    /// is made to go as much further as the second was moved; nothing else may
-    /// reach from one part to the other by a distance.
+    /// is made to go as much further as the second was moved, and every `b` of the
+    /// second that goes back into the first too (R298); nothing else may reach from
+    /// one part to the other by a distance.
     pub fn append_apart(&mut self, words: &[u32], far: usize) -> Option<*const u8> {
         if words.len() > self.room() {
             return None;
@@ -327,6 +328,13 @@ impl Code {
                     if w & 0x7c00_0000 == 0x1400_0000 && i as i64 + by >= far as i64 {
                         debug_assert!(by + moved < 1 << 25);
                         at.add(i).write(w & 0xfc00_0000 | (by + moved) as u32 & 0x03ff_ffff);
+                    }
+                }
+                for (i, &w) in away.iter().enumerate() {
+                    let by = ((w << 6) as i32 >> 6) as i64;
+                    if w & 0xfc00_0000 == 0x1400_0000 && i as i64 + by < 0 {
+                        debug_assert!(moved - by < 1 << 25);
+                        self.base.add(end + i).write(0x1400_0000 | (by - moved) as u32 & 0x03ff_ffff);
                     }
                 }
             }
@@ -747,5 +755,12 @@ mod tests {
         assert_eq!(unsafe { next.add(1).read() }, a64::b((1 << 12) - 3 - 4));
         code.empty();
         assert_eq!((code.room(), code.away()), (1 << 12, 0));
+        // And a `b` of the far part that goes back into the near one comes to the
+        // same word of it; one within the far part is as it was.
+        let words = [a64::nop(), a64::b(2), a64::nop(), a64::b(1), a64::b(-3)];
+        let at = code.append_apart(&words, 3).unwrap() as *const u32;
+        let read = |i: usize| unsafe { at.add(i).read() };
+        assert_eq!(read(1), a64::b((1 << 12) - 2 - 1));
+        assert_eq!((read((1 << 12) - 2), read((1 << 12) - 1)), (a64::b(1), a64::b(1 - ((1 << 12) - 1))));
     }
 }
