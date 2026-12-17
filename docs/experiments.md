@@ -327,3 +327,4 @@ number passes the file's last, a new file is begun.
 - R295: one check for a chain of scalar operations (2026-12-16)
 - R296: where the scalar operations still checked one by one stand (2026-12-17)
 - R297: at 256 bits one check for both halves, and none of what is known to be a number (2026-12-17)
+- R298: x86's "not a number" made in place (2026-12-17)
