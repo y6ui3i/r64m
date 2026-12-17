@@ -9227,7 +9227,8 @@ mod tests {
                             1 => (if legacy { 1.0f64.to_bits() } else { odd }, odd),
                             9 | 10 => (0, 0),
                             11 if double => (f64::INFINITY.to_bits(), f64::INFINITY.to_bits()),
-                            11 => (0x7f80_0000_7f80_0000, 0x7f80_0000_7f80_0000),
+                            // (Only where the addend is none: elsewhere it is invalid.)
+                            11 => (0x7f80_0000, 0x7f80_0000),
                             _ => (1.0f64.to_bits(), 1.0f64.to_bits()),
                         };
                         (c.xmm[w], c.ymm[w]) = (low, high);
@@ -9240,6 +9241,42 @@ mod tests {
                 c.reg[RSI] = DATA;
             });
             assert_eq!(jit.stats.given_up, 0);
+        }
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
+    #[test]
+    fn a_run_looks_at_every_half_it_owes() {
+        // (R301.) Fifteen sums at 256 bits, more than there are registers for the
+        // upper halves, so that some are read back for the look; and one element of
+        // one sum that is not a number, each in its turn. The run is given up for
+        // every one of them, and for none without.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        for double in [true, false] {
+            let mut code = Vec::new();
+            for r in 0..15u8 {
+                code.extend(vex3(1, double as u8, true, 0x58, r, r, Ok(15)));
+            }
+            code.extend([0x0f, 0x05]);
+            let runs = translate(&guest(&code, &[]), CODE, false).unwrap().runs;
+            assert_eq!((runs.len(), runs[0].many), (1, 15));
+            for odd in 0..61 {
+                let mut m = guest(&code, &[0; 256]);
+                let mut jit = Jit::new(false, 1).unwrap();
+                both(&mut jit, &mut m, CODE, &|c| {
+                    run_begins(c, double);
+                    for w in 0..64 {
+                        let to = if w < 32 { &mut c.xmm[w] } else { &mut c.ymm[w - 32] };
+                        *to = if double { 1.0f64.to_bits() } else { 0x3f80_0000_3f80_0000 };
+                    }
+                    if odd < 60 {
+                        let (i, w) = (odd / 4, odd % 4);
+                        let to = if w < 2 { &mut c.xmm[2 * i + w] } else { &mut c.ymm[2 * i + w - 2] };
+                        *to = if double { 0x7ff8_0000_0000_0011 } else { 0x3f80_0000_7fc0_0011 };
+                    }
+                });
+                assert_eq!(jit.stats.given_up, (odd < 60) as u64, "{double} {odd}");
+            }
         }
         crate::cpu::HASWELL_HERE.with(|h| h.set(false));
     }
