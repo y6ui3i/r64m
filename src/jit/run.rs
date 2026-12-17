@@ -93,6 +93,8 @@ struct Block {
     /// The landings of returns in it (R046): the guest's return address and the
     /// host's address of the landing.
     pads: Vec<(u64, u64)>,
+    /// Its runs of packed operations that are looked at once (R301).
+    runs: Box<[translate::Run]>,
 }
 
 impl Block {
@@ -183,6 +185,8 @@ pub struct Stats {
     /// Instructions of which the host refused an ordered access for its alignment,
     /// each remembered and its block dropped to be made again (R271).
     pub refused: u64,
+    /// Runs of packed operations given up (R301): left from inside.
+    pub given_up: u64,
 }
 
 pub struct Jit {
@@ -193,6 +197,9 @@ pub struct Jit {
     /// alignment (R271): translated again, their accesses are plain ones between
     /// barriers.
     refused: translate::Refused,
+    /// The instructions of runs (R301) that were left from inside: what is not a
+    /// number came of one, or the host faulted. No run holds them again.
+    given_up: translate::Refused,
     /// How many blocks had been made when each of them was first refused (R286).
     refused_when: HashMap<u64, usize>,
     blocks: Vec<Block>,
@@ -340,6 +347,7 @@ impl Jit {
         Ok(Jit {
             spare: Default::default(),
             refused: Default::default(),
+            given_up: Default::default(),
             refused_when: HashMap::new(),
             code: Code::new(CODE_BYTES)?,
             blocks: Vec::new(),
@@ -705,6 +713,8 @@ impl Jit {
         let expected = if self.check && alone { self.interpreted(id, c, m) } else { None };
         let start = self.timed.then(std::time::Instant::now);
         c.no_table = self.none.as_ptr() as u64;
+        // (Nothing but the way out writes it while generated code runs.)
+        let mxcsr = c.mxcsr;
         let reason = unsafe { enter(c, self.blocks[id].code, m.base(), self.table.as_ptr()) };
         if let Some(start) = start {
             self.stats.running += start.elapsed().as_nanos() as u64;
@@ -737,6 +747,7 @@ impl Jit {
             } else {
                 block.starts.partition_point(|&(start, _)| start <= word) - 1
             };
+            let run = block.runs.iter().copied().find(|r| (r.first..r.first + r.many).contains(&(i as u16)));
             c.rip = block.at(i);
             c.steps += i as u64;
             self.stats.in_blocks += i as u64;
@@ -761,6 +772,21 @@ impl Jit {
                 if known.is_none_or(|made| found < made) {
                     self.drop_block(first, found);
                 }
+                if let Some(run) = run {
+                    self.begin_run_again(&run, found, i, c, m, mxcsr);
+                }
+            } else if let Some(run) = run {
+                // From inside a run (R301): its look found what is not a number, or a
+                // load of it faulted. Neither is likely to be the last time: the
+                // instructions are looked at one by one from now on.
+                let found = self.blocks.partition_point(|b| b.code as u64 <= pc) - 1;
+                let first = run.first as usize;
+                for i in first..first + run.many as usize {
+                    self.given_up.insert(self.blocks[found].at(i));
+                }
+                self.stats.given_up += 1;
+                self.begin_run_again(&run, found, i, c, m, mxcsr);
+                self.drop_block(self.blocks[found].first, found);
             }
             return Ok(false);
         }
@@ -777,6 +803,46 @@ impl Jit {
             }
         }
         Ok(true)
+    }
+
+    /// The CPU as it was when block `id` began the run (R301), of which it has been
+    /// left at the block's instruction `i`: what the run wrote was put aside, and is
+    /// put back. `mxcsr` is MXCSR as it was when generated code was gone into.
+    fn begin_run_again(&mut self, run: &translate::Run, id: usize, i: usize, c: &mut Cpu, m: &mut Mem, mxcsr: u32) {
+        let back = i - run.first as usize;
+        c.rip = self.blocks[id].at(run.first as usize);
+        c.steps -= back as u64;
+        self.stats.in_blocks -= back as u64;
+        for r in 0..16 {
+            if run.general >> r & 1 == 1 {
+                c.reg[r] = c.aside_reg[r];
+            }
+            if run.low >> r & 1 == 1 {
+                let two = 2 * r..2 * r + 2;
+                c.xmm[two.clone()].copy_from_slice(&c.aside[two]);
+            }
+        }
+        if run.record {
+            c.flag_rec = c.aside_rec;
+        }
+        // What the run's operations raised they raise again; but an FMA may have
+        // raised an invalid operation that x86 does not (R234). Whether one was
+        // raised before the run the host's one flag does not say: it is taken back
+        // if the run has such an FMA. (Wrong only where a comparison that stays in
+        // generated code raised it too, since that was last gone into.)
+        if c.mxcsr & !mxcsr & 1 != 0 {
+            let mut again = c.clone();
+            cpu::settle(&mut again);
+            for _ in 0..=back {
+                if translate::multiplies_nothing_by_infinity(&again, m) {
+                    c.mxcsr &= !1;
+                    break;
+                }
+                if !matches!(cpu::step(&mut again, m), Ok(Step::Next)) {
+                    break;
+                }
+            }
+        }
     }
 
     /// For `--jit-check`: what the interpreter makes of a block's instructions. The
@@ -893,7 +959,7 @@ impl Jit {
             self.failed = 1;
             return false;
         }
-        let Some(built) = translate::translate_with(m, rip, self.check, self.ordered, &self.refused, &mut self.spare) else {
+        let Some(built) = translate::translate_with(m, rip, self.check, self.ordered, &self.refused, &self.given_up, &mut self.spare) else {
             self.failed = 2;
             return false;
         };
@@ -915,7 +981,7 @@ impl Jit {
             return false;
         };
         // Made before the host refused one of its accesses: it would be refused
-        // again (R271).
+        // again (R271). And so would a run that was given up (R301).
         if self.holds_refused(&built) {
             return false;
         }
@@ -923,9 +989,11 @@ impl Jit {
         self.keep_block(rip, m, built, false)
     }
 
-    /// Whether one of the block's instructions is among those refused (R271).
+    /// Whether one of the block's instructions is among those refused (R271), or of a
+    /// run given up (R301).
     fn holds_refused(&self, built: &Built) -> bool {
-        !self.refused.is_empty() && built.starts.iter().any(|&(_, at)| self.refused.contains(&at))
+        let holds = |of: &translate::Refused| !of.is_empty() && built.starts.iter().any(|&(_, at)| of.contains(&at));
+        holds(&self.refused) || holds(&self.given_up)
     }
 
     /// Keeps a block: its code written, its lookups, landings and pages set up.
@@ -941,7 +1009,7 @@ impl Jit {
         if fresh && !guarded && super::cache::on() && !self.check && !self.holds_refused(&built) {
             super::cache::keep(super::cache::key(rip, self.ordered), rip, &built, m);
         }
-        let Built { mut words, starts, end, pads, lookups, counted, body, read, far, .. } = built;
+        let Built { mut words, starts, end, pads, lookups, counted, body, read, far, runs, .. } = built;
         if std::env::var_os("R64M_JIT_DUMP").is_some() {
             // For looking at what was made: each block's address, its instructions'
             // addresses, and its code as words an assembler can be given.
@@ -1017,7 +1085,7 @@ impl Jit {
         // (With no room kept for more: there will be none.)
         own.shrink_to_fit();
         let kept = starts.iter().map(|&(word, at)| (word, (at - rip) as u32)).collect();
-        self.blocks.push(Block { code, starts: kept, first: rip, pages, guest: (from, to), guarded, incoming: Vec::new(), pads: own });
+        self.blocks.push(Block { code, starts: kept, first: rip, pages, guest: (from, to), guarded, incoming: Vec::new(), pads: own, runs: runs.into() });
         self.stats.blocks += 1;
         if fresh {
             self.stats.translated += self.blocks.last().map_or(0, |b| b.starts.len() as u64);
@@ -8464,9 +8532,14 @@ mod tests {
         vec![pre, 0x0f, op, 0x46 | reg << 3, disp]
     }
 
-    /// How many checks for what is not a number a block has.
-    fn checks_in(code: &[u8], ordered: bool) -> usize {
-        let b = translate(&guest(code, &[]), CODE, ordered).unwrap();
+    /// Every address of `code` at `CODE`: a set by which no run is made of it (R301).
+    fn no_runs(code: &[u8]) -> translate::Refused {
+        (CODE..CODE + code.len() as u64).collect()
+    }
+
+    /// How many checks for what is not a number a block has, with no runs (R301).
+    fn checks_in(code: &[u8], exact: bool) -> usize {
+        let b = translate::translate_with(&guest(code, &[]), CODE, exact, false, &Default::default(), &no_runs(code), &mut Default::default()).unwrap();
         b.words.iter().filter(|&&w| w & 0xff00_001f == a64::b_cond(a64::Cond::Vs, 0)).count()
     }
 
@@ -8706,11 +8779,575 @@ mod tests {
             // Named itself, the others of the chain are checked one by one too.
             let one: translate::Refused = [CODE + [5, 9, 13][which]].into_iter().collect();
             let count = |refused: &translate::Refused, ordered: bool| {
-                let b = translate::translate_with(&m, CODE, false, ordered, refused, &mut Default::default()).unwrap();
+                let b = translate::translate_with(&m, CODE, false, ordered, refused, &Default::default(), &mut Default::default()).unwrap();
                 b.words.iter().filter(|&&w| w & 0xff00_001f == a64::b_cond(a64::Cond::Vs, 0)).count()
             };
             assert_eq!((count(&Default::default(), true), count(&one, true), count(&one, false)), (2, 3, 2));
         }
+    }
+
+    /// Numbers that only look like chance, the same every time.
+    struct Dice(u64);
+    impl Dice {
+        fn roll(&mut self, sides: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            ((self.0 >> 20) % sides as u64) as usize
+        }
+    }
+
+    /// A program for a run (R301): `n` instructions drawn from what may stand in one,
+    /// of doubles for the most part or of singles, at 128 bits and 256, legacy ones
+    /// between, every register written by some; and SYSCALL. One load, the `far`th
+    /// vector operand in memory, goes by R10, and the rest by RSI or RDI. Every other
+    /// program is as a matrix product's: what is summed up in twelve registers, and
+    /// the other four for what is multiplied, so that a run goes on and the upper
+    /// halves are more than there is room for.
+    fn run_program(dice: &mut Dice, n: usize, double: bool, far: usize, legacy: bool) -> Vec<u8> {
+        let mut code = Vec::new();
+        let mut loads = 0;
+        let product = dice.roll(2) == 0;
+        // An operand in memory at a multiple of 32, or a register.
+        let mut operand = |dice: &mut Dice, often: usize| -> (u8, u8, Vec<u8>) {
+            if dice.roll(often) != 0 {
+                let r = dice.roll(16) as u8;
+                return (r >> 3, 0xc0 | r & 7, vec![]);
+            }
+            loads += 1;
+            match (loads - 1 == far, dice.roll(2)) {
+                (true, _) => (1, 0x02, vec![]),
+                (_, 0) => (0, 0x46, vec![32 * dice.roll(4) as u8]),
+                _ => (0, 0x47, vec![32 * dice.roll(4) as u8]),
+            }
+        };
+        let vex = |map: u8, pp: u8, w: bool, long: bool, op: u8, reg: u8, v: u8, (b, modrm, disp): (u8, u8, Vec<u8>)| {
+            let mut c = vec![0xc4, (!reg >> 3 & 1) << 7 | 0x40 | (!b & 1) << 5 | map, (w as u8) << 7 | (!v & 15) << 3 | (long as u8) << 2 | pp, op, modrm | (reg & 7) << 3];
+            c.extend(disp);
+            c
+        };
+        let old = |pre: u8, op: &[u8], reg: u8, (b, modrm, disp): (u8, u8, Vec<u8>)| {
+            let mut c = if pre == 0 { vec![] } else { vec![pre] };
+            c.push(0x40 | (reg >> 3) << 2 | b);
+            c.push(0x0f);
+            c.extend(op);
+            c.push(modrm | (reg & 7) << 3);
+            c.extend(disp);
+            c
+        };
+        for _ in 0..n {
+            let (mut reg, mut v, mut long) = (dice.roll(16) as u8, dice.roll(16) as u8, dice.roll(4) != 0);
+            let double = double != (dice.roll(if product { 200 } else { 24 }) == 0);
+            let pp = double as u8;
+            let old_one = legacy && dice.roll(3) == 0;
+            if product {
+                (v, long) = (dice.roll(4) as u8, long || dice.roll(8) != 0);
+                if dice.roll(4) != 0 {
+                    reg = 4 + dice.roll(12) as u8;
+                    code.extend(match old_one {
+                        true => old(if double { 0x66 } else { 0 }, &[0x58], reg, operand(dice, 4)),
+                        false => vex(2, 1, double, long, [0xb8u8, 0xb6, 0xbc, 0xba][dice.roll(4)], reg, v, operand(dice, 4)),
+                    });
+                    continue;
+                }
+                reg = dice.roll(4) as u8;
+            }
+            code.extend(match if product { 13 + dice.roll(7) } else { dice.roll(20) } {
+                // The FMAs, all twenty-four of them; the sums more often than the rest.
+                0..8 if !old_one => {
+                    let op = [0x98u8, 0x96, 0x97, 0x9a, 0x9c, 0x9e, 0x98, 0x98][dice.roll(8)] + 0x10 * dice.roll(3) as u8;
+                    vex(2, 1, double, long, op, reg, v, operand(dice, 4))
+                }
+                0..12 => {
+                    let op = [0x58u8, 0x59, 0x5c, 0x58, 0x59, 0x5e, 0x51, 0x58][dice.roll(8)];
+                    match old_one {
+                        true => old(if double { 0x66 } else { 0 }, &[op], reg, operand(dice, 4)),
+                        false => vex(1, pp, false, long, op, reg, if op == 0x51 { 0 } else { v }, operand(dice, 4)),
+                    }
+                }
+                // ADDSUB, and the sums of neighbours.
+                12 => {
+                    let (op, pre) = ([0xd0u8, 0x7c][dice.roll(2)], if double { 1 } else { 3 });
+                    match old_one {
+                        true => old([0, 0x66, 0, 0xf2][pre as usize], &[op], reg, operand(dice, 4)),
+                        false => vex(1, pre, false, false, op, reg, v, operand(dice, 4)),
+                    }
+                }
+                // Loads and copies, and one element everywhere.
+                13 | 14 => match (old_one, dice.roll(3)) {
+                    (true, _) => old(0x66, &[0x28], reg, operand(dice, 2)),
+                    (_, 0) => vex(2, 1, false, true, if double { 0x19 } else { 0x18 }, reg, 0, operand(dice, 2)),
+                    _ => vex(1, pp, false, long, 0x10, reg, 0, operand(dice, 2)),
+                },
+                // Orders of elements, and the logic of them.
+                15 => match dice.roll(5) {
+                    0 => [vex(3, 1, double, true, if double { 0x01 } else { 0x04 }, reg, 0, operand(dice, 4)), vec![0x4e]].concat(),
+                    1 => [vex(3, 1, false, true, 0x06, reg, v, operand(dice, 4)), vec![0x21]].concat(),
+                    2 => [vex(1, pp, false, long, 0xc6, reg, v, operand(dice, 4)), vec![5]].concat(),
+                    3 if legacy => [old(0x66, &[0x70], reg, operand(dice, 4)), vec![0x4e]].concat(),
+                    _ => vex(1, pp, false, long, [0x14, 0x15, 0x57, 0x54][dice.roll(4)], reg, v, operand(dice, 4)),
+                },
+                // The general registers: add rdi, 32; sub rdi, 32; add rdi, 0x20 by
+                // LEA; add rcx, rdx; test rdx, rdx; cmp eax, 7; mov r9d, 5; mov r8,
+                // rcx; cmovne rbx, rcx; cmovbe ebx, edx.
+                16..19 => match dice.roll(10) {
+                    0 => vec![0x48, 0x83, 0xc7, 0x20],
+                    1 => vec![0x48, 0x83, 0xef, 0x20],
+                    2 => vec![0x48, 0x8d, 0x7f, 0x20],
+                    3 => vec![0x48, 0x01, 0xd1],
+                    4 => vec![0x48, 0x85, 0xd2],
+                    5 => vec![0x83, 0xf8, 0x07],
+                    6 => vec![0x41, 0xb9, 5, 0, 0, 0],
+                    7 => vec![0x49, 0x89, 0xc8],
+                    8 => vec![0x48, 0x0f, 0x45, 0xd9],
+                    _ => vec![0x0f, 0x46, 0xda],
+                },
+                _ => vec![0x0f, 0x18, 0x4e, 0x40],
+            });
+        }
+        code.extend([0x0f, 0x05]);
+        code
+    }
+
+    const FAR: u64 = DATA + 0x2_0000;
+
+    /// The registers such a program begins with: numbers of its precision, a little
+    /// over one, and where its operands are.
+    fn run_begins(c: &mut Cpu, double: bool) {
+        for i in 0..32 {
+            c.xmm[i] = run_number(i, double);
+            c.ymm[i] = run_number(i + 32, double);
+        }
+        (c.reg[RSI], c.reg[crate::cpu::RDI], c.reg[10]) = (DATA, DATA + 2048, FAR);
+        (c.reg[2], c.reg[crate::cpu::RCX], c.reg[crate::cpu::RAX]) = (3, 5, 7);
+        // (The flags as something left them: overflow, sign, carry.)
+        c.rflags |= 0x881;
+    }
+
+    fn run_number(i: usize, double: bool) -> u64 {
+        let x = 1.0 + (i * 37 % 64) as f64 / 256.0;
+        if double { x.to_bits() } else { (x as f32).to_bits() as u64 * 0x1_0000_0001 }
+    }
+
+    #[test]
+    fn a_run_of_packed_operations_is_the_interpreters_whatever_is_in_it() {
+        // (R301.) Programs drawn from all that may stand in a run, each of some tens
+        // of instructions: with numbers alone; and then, each time with nothing
+        // known of it, with something else in one element of a register or of
+        // memory: not a number, quiet or signalling, infinity, nothing. Held to the
+        // interpreter at the end, MXCSR and the count too.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let mut dice = Dice(0x1234_5678_9abc_def1);
+        let (mut runs, mut kept, mut given_up) = (0, 0, 0);
+        for which in 0..240 {
+            let (double, legacy, loose, ordered) = (which % 3 != 0, which % 4 == 0, which % 5 < 3, which % 7 == 0);
+            let n = 6 + dice.roll(70);
+            let code = run_program(&mut dice, n, double, usize::MAX, legacy);
+            let one = |exact: bool, bad: Option<(usize, u64)>| {
+                let mut data: Vec<u64> = (0..512).map(|i| run_number(i, double)).collect();
+                if let Some((at, what)) = bad.filter(|b| b.0 >= 64) {
+                    // (At both places the operands are at.)
+                    for at in [at - 64, at - 64 + 256] {
+                        data[at % 512] = what;
+                    }
+                }
+                let mut m = guest(&code, &data.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+                let mut jit = Jit::new(exact, 1).unwrap();
+                jit.ordered = ordered;
+                let mut before = 0;
+                for _ in 0..if bad.is_some() { 5 } else { 2 } {
+                    before = jit.stats.given_up;
+                    both(&mut jit, &mut m, CODE, &|c| {
+                        run_begins(c, double);
+                        if let Some((at, what)) = bad.filter(|b| b.0 < 64) {
+                            if at < 32 { c.xmm[at] = what } else { c.ymm[at - 32] = what }
+                        }
+                    });
+                }
+                // What is given up is not begun again.
+                assert_eq!(jit.stats.given_up, before, "{code:02x?}");
+                before
+            };
+            let mut all = || {
+                let many = translate(&guest(&code, &[]), CODE, false).unwrap().runs.len();
+                runs += many;
+                kept += (many > 0 && one(false, None) == 0) as usize;
+                one(true, None);
+                let bads: [u64; 6] = match double {
+                    true => [0x7ff8_0000_0000_0011, 0xfff8_0000_0000_0012, 0x7ff0_0000_0000_0013, f64::INFINITY.to_bits(), f64::NEG_INFINITY.to_bits(), 0],
+                    false => [0x3f80_0000_7fc0_0011, 0xffc0_0012_3f80_0000, 0x3f80_0000_7f80_0013, 0x7f80_0000_3f80_0000, 0xff80_0000, 0],
+                };
+                for bad in bads {
+                    given_up += one(false, Some((dice.roll(64 + 32), bad)));
+                }
+                one(true, Some((dice.roll(64 + 32), bads[0])));
+            };
+            if loose { with_loose(&mut all) } else { all() }
+        }
+        assert!(runs > 150 && kept > 120 && given_up > 250, "{runs} runs, {kept} programs whose runs were kept, {given_up} given up");
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
+    #[test]
+    fn a_run_that_the_host_faults_in_is_begun_again_as_it_began() {
+        // (R301.) The same programs with one operand in memory where nothing is: the
+        // fault is of that instruction, with everything before it done and nothing
+        // after. And where something is, it goes on.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let mut dice = Dice(0xfeed_beef_1234_5671);
+        let (mut given_up, mut beside, mut refused) = (0, 0, 0);
+        for which in 0..400 {
+            let (double, legacy, loose, ordered) = (which % 3 != 0, which % 4 == 0, which % 5 < 3, which % 7 == 0);
+            let n = 6 + dice.roll(56);
+            let far = dice.roll(8);
+            let code = run_program(&mut dice, n, double, far, legacy);
+            let data: Vec<u8> = (0..512).flat_map(|i| run_number(i, double).to_le_bytes()).collect();
+            let mut one = || {
+                let mut alone = Cpu::new(CODE, DATA + 4096);
+                run_begins(&mut alone, double);
+                let mut m = guest(&code, &data);
+                let want = loop {
+                    match cpu::step(&mut alone, &mut m) {
+                        Ok(Step::Syscall) => return,
+                        Ok(Step::Next) => {}
+                        Err(stop) => break stop,
+                    }
+                };
+                // Flags that are written over before anything reads them have no record
+                // in a block, and a fault between finds older ones, run or no run: they
+                // are to be x86's, or what a block without runs leaves.
+                let mut plain = 0;
+                for (exact, with_runs) in [(false, false), (false, true), (true, true)] {
+                    let mut c = Cpu::new(CODE, DATA + 4096);
+                    run_begins(&mut c, double);
+                    let mut jit = Jit::new(exact, 1).unwrap();
+                    if !with_runs {
+                        jit.given_up = no_runs(&code);
+                    }
+                    jit.ordered = ordered;
+                    let Event::Stop(stop) = jit.run(&mut c, &mut m) else { panic!("it went on") };
+                    cpu::settle(&mut c);
+                    assert_eq!(stop, want, "{code:02x?}");
+                    if !with_runs {
+                        plain = c.rflags;
+                    } else {
+                        assert!(c.rflags == alone.rflags || c.rflags == plain, "{which}: {:#x} for {:#x}", c.rflags, alone.rflags);
+                    }
+                    c.rflags = alone.rflags;
+                    assert_eq!(differs(&alone, &c, &[], &m), None, "{which}: {code:02x?}");
+                    given_up += jit.stats.given_up;
+                }
+                m.map(FAR, 4096, R | W).unwrap();
+                m.write_bytes(FAR, &data[..256]).unwrap();
+                both(&mut Jit::new(false, 1).unwrap(), &mut m, CODE, &|c| run_begins(c, double));
+                // Beside a multiple of 16: a legacy operand there is a fault that
+                // the block looks for; and where memory is ordered the host refuses
+                // an element that lies across one (R271).
+                let begins = |c: &mut Cpu| {
+                    run_begins(c, double);
+                    c.reg[10] += 13;
+                };
+                if legacy && !loose {
+                    let (mut alone, mut c) = (Cpu::new(CODE, DATA + 4096), Cpu::new(CODE, DATA + 4096));
+                    begins(&mut alone);
+                    begins(&mut c);
+                    let want = loop {
+                        match cpu::step(&mut alone, &mut m) {
+                            Ok(Step::Syscall) => break None,
+                            Ok(Step::Next) => {}
+                            Err(stop) => break Some(stop),
+                        }
+                    };
+                    let mut jit = Jit::new(false, 1).unwrap();
+                    let got = match jit.run(&mut c, &mut m) {
+                        Event::Stop(stop) => Some(stop),
+                        _ => None,
+                    };
+                    cpu::settle(&mut c);
+                    c.rflags = alone.rflags;
+                    assert_eq!(got, want);
+                    assert_eq!(differs(&alone, &c, &[], &m), None, "{which}: {code:02x?}");
+                    beside += (want.is_some() && jit.stats.given_up > 0) as u32;
+                } else if !legacy {
+                    let mut jit = Jit::new(false, 1).unwrap();
+                    jit.ordered = true;
+                    for _ in 0..2 {
+                        both(&mut jit, &mut m, CODE, &begins);
+                    }
+                    refused += jit.stats.refused;
+                }
+            };
+            if loose { with_loose(&mut one) } else { one() }
+        }
+        assert!(given_up > 200 && beside > 5 && refused > 10, "{given_up} {beside} {refused}");
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
+    #[test]
+    fn a_run_says_no_invalid_operation_of_its_own() {
+        // (R301, R234.) vfmadd231pd ymm1, ymm8, [rsi], seven of them, from YMM1
+        // and YMM8 to YMM7 and YMM14: in one, nothing times infinity and an addend that is not a number,
+        // of which x86 says no invalid operation and the host does. And one that is
+        // said is kept: by the run itself (nothing times infinity, and a number),
+        // or before it (in MXCSR).
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        for (op, double) in [(0xb8u8, true), (0xb8, false), (0x96, true), (0xae, false)] {
+            let code: Vec<u8> = (1..8u8).flat_map(|r| {
+                let mut c = vex3(2, 1, true, op, r, 7 + r, Err(0));
+                c[2] |= (double as u8) << 7;
+                c
+            }).chain([0x0f, 0x05]).collect();
+            assert_eq!(translate(&guest(&code, &[]), CODE, false).unwrap().runs.len(), 1);
+            let (inf, nan) = if double { (f64::INFINITY.to_bits(), 0x7ff8_0000_0000_0011) } else { (0x3f80_0000_7f80_0000, 0x3f80_0000_7fc0_0011) };
+            for bad in 1..8usize {
+                for lane in 0..4 {
+                    for (addend, before) in [(true, 0u32), (false, 0), (true, 1)] {
+                        // Where the addend is: the register written (231), vvvv's
+                        // (132), memory (213).
+                        let z = [bad, 7 + bad, 99][match op { 0x96 => 1, 0xae => 2, _ => 0 }];
+                        let mut regs = [[run_number(1, double); 4]; 16];
+                        let mut data = [run_number(2, double); 4];
+                        // The two that are multiplied.
+                        let nothing = if double { 0 } else { 0x3f80_0000_0000_0000 };
+                        let mut put = |r: usize, w: u64| if r == 99 { data[lane] = w } else { regs[r][lane] = w };
+                        let (x, y) = match op { 0x96 => (bad, 99), 0xae => (bad, 7 + bad), _ => (7 + bad, 99) };
+                        put(x, nothing);
+                        put(y, inf);
+                        if addend {
+                            put(z, nan);
+                        }
+                        let mut m = guest(&code, &data.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+                        let mut jit = Jit::new(false, 1).unwrap();
+                        let c = both(&mut jit, &mut m, CODE, &|c| {
+                            for (r, w) in regs.iter().enumerate() {
+                                (c.xmm[2 * r], c.xmm[2 * r + 1], c.ymm[2 * r], c.ymm[2 * r + 1]) = (w[0], w[1], w[2], w[3]);
+                            }
+                            c.reg[RSI] = DATA;
+                            c.mxcsr |= before;
+                        });
+                        assert_eq!(jit.stats.given_up, 1);
+                        assert_eq!(c.mxcsr & 1, (!addend) as u32 | before, "{op:x} {double} {bad} {lane}");
+                    }
+                }
+            }
+        }
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
+    #[test]
+    fn a_run_given_up_leaves_the_cpu_as_the_run_found_it() {
+        // (R301.) A block left by its run's look, and nothing done since: the CPU is
+        // as the interpreter has it at the run's first instruction, the flags too
+        // (as RFLAGS had them; the run's own additions write others).
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let mut dice = Dice(0x0bad_cafe_0bad_cafe);
+        let (mut left, mut flags) = (0, 0);
+        for which in 0..300 {
+            let double = which % 3 != 0;
+            let n = 20 + dice.roll(40);
+            let code = run_program(&mut dice, n, double, usize::MAX, which % 4 == 0);
+            let data: Vec<u8> = (0..512).flat_map(|i| run_number(i, double).to_le_bytes()).collect();
+            let mut m = guest(&code, &data);
+            let mut jit = Jit::new(false, 1).unwrap();
+            assert!(jit.make(CODE, &mut m));
+            let begins = |c: &mut Cpu| {
+                run_begins(c, double);
+                for i in 0..64 {
+                    let to = if i < 32 { &mut c.xmm[i] } else { &mut c.ymm[i - 32] };
+                    if i % 8 == which % 8 {
+                        *to = if double { f64::NAN.to_bits() } else { f32::NAN.to_bits() as u64 };
+                    }
+                }
+            };
+            let Some(&run) = jit.blocks[0].runs.first() else { continue };
+            let mut c = Cpu::new(CODE, DATA + 4096);
+            begins(&mut c);
+            // (To its end, where nothing that is no number goes into a sum.)
+            let whole = jit.run_block(0, &mut c, &mut m).unwrap();
+            if whole || jit.stats.given_up == 0 || c.rip != jit.blocks[0].at(run.first as usize) {
+                continue;
+            }
+            let mut alone = Cpu::new(CODE, DATA + 4096);
+            begins(&mut alone);
+            for _ in 0..run.first {
+                cpu::step(&mut alone, &mut m).unwrap();
+            }
+            cpu::settle(&mut c);
+            // (What the run raised stays raised: it will raise it again.)
+            c.mxcsr = alone.mxcsr;
+            // (Before the run an addition whose flags are written over may have left
+            // none.)
+            if run.first > 0 {
+                c.rflags = alone.rflags;
+            }
+            assert_eq!(differs(&alone, &c, &[], &m), None, "{which}: {code:02x?}");
+            left += 1;
+            flags += (run.first == 0 && run.record) as u32;
+        }
+        assert!(left > 100 && flags > 20, "{left} {flags}");
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
+    #[test]
+    fn what_a_run_has_looked_at_is_known_and_no_more() {
+        // (R301.) Seven sums into XMM1 to XMM7; a store, which ends the run; and an
+        // FMA whose addend is one of them, in an element where nothing is multiplied
+        // by infinity. Where the addend there is not a number the host is not to be
+        // asked (R234), and that is so where the sums are legacy ones (the upper
+        // half is not theirs), and where they are of the other precision (a double
+        // that is a number, and half of it none as a single).
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let store = [0xc5u8, 0xfd, 0x11, 0x66, 0x40]; // vmovupd [rsi + 64], ymm4
+        let cases: [(bool, bool, u64); 3] = [
+            // Legacy sums of doubles, then an FMA of doubles at 256 bits.
+            (true, true, 0x7ff8_0000_0000_0011),
+            // Sums of doubles at 256 bits, then an FMA of singles.
+            (false, false, 0x3ff0_0000_7fc0_0011),
+            // And one of doubles: known, and a number.
+            (false, true, 0x3ff0_0000_7fc0_0011),
+        ];
+        for (legacy, double, odd) in cases {
+            let mut code = Vec::new();
+            for r in 1..8u8 {
+                code.extend(if legacy { vec![0x66, 0x41, 0x0f, 0x58, 0xc1 | r << 3] } else { vex3(1, 1, true, 0x58, r, r, Ok(9)) });
+            }
+            code.extend(store);
+            let mut fma = vex3(2, 1, true, 0xb8, 1, 10, Ok(11));
+            fma[2] |= (double as u8) << 7;
+            code.extend(fma);
+            code.extend([0x0f, 0x05]);
+            assert_eq!(translate(&guest(&code, &[]), CODE, false).unwrap().runs.len(), 1);
+            let mut m = guest(&code, &[0; 256]);
+            let mut jit = Jit::new(false, 1).unwrap();
+            both(&mut jit, &mut m, CODE, &|c| {
+                for i in 0..16 {
+                    for w in [2 * i, 2 * i + 1] {
+                        // YMM9 is nothing, so that the sums are what they were.
+                        let (low, high) = match i {
+                            1 => (if legacy { 1.0f64.to_bits() } else { odd }, odd),
+                            9 | 10 => (0, 0),
+                            11 if double => (f64::INFINITY.to_bits(), f64::INFINITY.to_bits()),
+                            // (Only where the addend is none: elsewhere it is invalid.)
+                            11 => (0x7f80_0000, 0x7f80_0000),
+                            _ => (1.0f64.to_bits(), 1.0f64.to_bits()),
+                        };
+                        (c.xmm[w], c.ymm[w]) = (low, high);
+                    }
+                }
+                if legacy {
+                    // (Nothing invalid but where the addend is none.)
+                    (c.xmm[22], c.xmm[23]) = (0, 0);
+                }
+                c.reg[RSI] = DATA;
+            });
+            assert_eq!(jit.stats.given_up, 0);
+        }
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
+    #[test]
+    fn a_run_looks_at_every_half_it_owes() {
+        // (R301.) Fifteen sums at 256 bits, more than there are registers for the
+        // upper halves, so that some are read back for the look; and one element of
+        // one sum that is not a number, each in its turn. The run is given up for
+        // every one of them, and for none without. In the second order the upper
+        // halves of YMM0 and YMM1, the first two looked at, are both read back.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let orders = [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1, 12, 13, 14]];
+        for (double, order) in [(true, orders[0]), (true, orders[1]), (false, orders[0]), (false, orders[1])] {
+            let mut code = Vec::new();
+            for r in order {
+                code.extend(vex3(1, double as u8, true, 0x58, r, r, Ok(15)));
+            }
+            code.extend([0x0f, 0x05]);
+            let runs = translate(&guest(&code, &[]), CODE, false).unwrap().runs;
+            assert_eq!((runs.len(), runs[0].many), (1, 15));
+            for odd in 0..61 {
+                let mut m = guest(&code, &[0; 256]);
+                let mut jit = Jit::new(false, 1).unwrap();
+                both(&mut jit, &mut m, CODE, &|c| {
+                    run_begins(c, double);
+                    for w in 0..64 {
+                        let to = if w < 32 { &mut c.xmm[w] } else { &mut c.ymm[w - 32] };
+                        *to = if double { 1.0f64.to_bits() } else { 0x3f80_0000_3f80_0000 };
+                    }
+                    if odd < 60 {
+                        let (i, w) = (odd / 4, odd % 4);
+                        let to = if w < 2 { &mut c.xmm[2 * i + w] } else { &mut c.ymm[2 * i + w - 2] };
+                        *to = if double { 0x7ff8_0000_0000_0011 } else { 0x3f80_0000_7fc0_0011 };
+                    }
+                });
+                assert_eq!(jit.stats.given_up, (odd < 60) as u64, "{double} {odd}");
+            }
+        }
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
+    #[test]
+    fn an_invalid_operation_before_a_run_is_not_the_runs_to_take_back() {
+        // (R301.) vcmpltpd ymm15, ymm14, ymm14, which is invalid where YMM14 is not a
+        // number and stays in generated code; and a run given up for an addend that
+        // is not a number, with nothing invalid in it. vmovupd [rsi + 64], ymm15 is
+        // between, or nothing.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        for between in [false, true] {
+            let mut code = vex3(1, 1, true, 0xc2, 15, 14, Ok(14));
+            code.push(1);
+            if between {
+                code.extend([0xc5, 0x7d, 0x11, 0x7e, 0x40]);
+            }
+            for r in 1..8u8 {
+                code.extend(vex3(1, 1, true, 0x58, r, r, Ok(9)));
+            }
+            code.extend([0x0f, 0x05]);
+            for (first, second) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut m = guest(&code, &[0; 256]);
+                let mut jit = Jit::new(false, 1).unwrap();
+                let c = both(&mut jit, &mut m, CODE, &|c| {
+                    run_begins(c, true);
+                    if first {
+                        c.ymm[2 * 14] = 0x7ff8_0000_0000_0011;
+                    }
+                    if second {
+                        c.ymm[2 * 5] = 0x7ff8_0000_0000_0011;
+                    }
+                });
+                assert_eq!((c.mxcsr & 1, jit.stats.given_up), (first as u32, second as u64));
+            }
+        }
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
+    #[test]
+    fn a_run_is_kept_with_its_block_and_not_taken_once_given_up() {
+        // (R301.) What a block says of its runs is in the cache of translations with
+        // it; and an entry is as long as it says.
+        use crate::jit::cache;
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let code = run_program(&mut Dice(77), 40, true, usize::MAX, false);
+        let m = guest(&code, &[]);
+        let built = translate(&m, CODE, false).unwrap();
+        assert!(!built.runs.is_empty());
+        let e = cache::entry(CODE, &built, &m).unwrap();
+        let back = cache::read(&e, &m).unwrap();
+        assert_eq!((&back.runs, &back.words, &back.starts), (&built.runs, &built.words, &built.starts));
+        let again = [(cache::key(CODE, false), e.clone()), (cache::key(CODE + 1, false), e.clone())];
+        let file = cache::merged(&[], 0, &again).unwrap();
+        let file = cache::merged(&file, 2, &again[..1]).unwrap();
+        assert_eq!(cache::find_in(&file, 2, cache::key(CODE + 1, false), &m).unwrap().runs, built.runs);
+        let mut jit = Jit::new(false, 1).unwrap();
+        assert!(!jit.holds_refused(&built));
+        jit.given_up.insert(built.starts[built.runs[0].first as usize].1);
+        assert!(jit.holds_refused(&built));
+        // And none is made of an instruction that was given up.
+        let runs = |given_up: &translate::Refused| translate::translate_with(&m, CODE, false, false, &Default::default(), given_up, &mut Default::default()).unwrap();
+        assert!(runs(&no_runs(&code)).runs.is_empty());
+        let without = runs(&jit.given_up);
+        for run in &without.runs {
+            let of = run.first as usize..(run.first + run.many) as usize;
+            assert!(without.starts[of].iter().all(|s| !jit.given_up.contains(&s.1)));
+        }
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
     }
 
     #[test]
@@ -9115,6 +9752,7 @@ mod tests {
         }
         let mut m = guest(&code, &[]);
         let mut jit = Jit::new(false, 1).unwrap();
+        jit.given_up = no_runs(&code);
         for bad in [1u8, 2, 4, 8, 15] {
             for invalid in [1u8, 2, 4, 8, 15] {
                 let data = [four(bad, BAD, one), four(bad, BAD, one)].concat();
@@ -9553,8 +10191,8 @@ mod tests {
         // instruction, a barrier for each access; the others as they were.
         let m = guest(&code, &data);
         let all: translate::Refused = [5u64, 8, 11, 14, 17, 19, 20, 22, 27].iter().map(|at| CODE + at).collect();
-        let none = translate::translate_with(&m, CODE, false, true, &Default::default(), &mut Default::default()).unwrap();
-        let made = translate::translate_with(&m, CODE, false, true, &all, &mut Default::default()).unwrap();
+        let none = translate::translate_with(&m, CODE, false, true, &Default::default(), &Default::default(), &mut Default::default()).unwrap();
+        let made = translate::translate_with(&m, CODE, false, true, &all, &Default::default(), &mut Default::default()).unwrap();
         let ordered_in = |b: &translate::Built, i: usize| {
             let end = b.starts.get(i + 1).map_or(b.words.len(), |s| s.0 as usize);
             let words = &b.words[b.starts[i].0 as usize..end];
@@ -9580,12 +10218,12 @@ mod tests {
         }
         // Only what is named: one of them refused, the others are ordered still.
         let one: translate::Refused = [CODE + 11].into_iter().collect();
-        let made = translate::translate_with(&m, CODE, false, true, &one, &mut Default::default()).unwrap();
+        let made = translate::translate_with(&m, CODE, false, true, &one, &Default::default(), &mut Default::default()).unwrap();
         for i in 1..=9 {
             assert_eq!(ordered_in(&made, i).0 == 0, i == 3, "instruction {i}");
         }
         // Not in a block that is not ordered.
-        let made = translate::translate_with(&m, CODE, false, false, &all, &mut Default::default()).unwrap();
+        let made = translate::translate_with(&m, CODE, false, false, &all, &Default::default(), &mut Default::default()).unwrap();
         assert!(!made.words.contains(&a64::DMB_ISH));
     }
 

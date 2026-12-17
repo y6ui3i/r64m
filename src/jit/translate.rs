@@ -122,6 +122,27 @@ pub struct Built {
     /// away from the rest; the only things that reach into it are `b` and `bl`
     /// from before it, and nothing in it reaches back by a distance.
     pub far: u32,
+    /// The runs of packed operations that are looked at once (R301).
+    pub runs: Vec<Run>,
+}
+
+/// A run (R301): a stretch of a block's instructions that write the guest's
+/// registers without being looked at, with one look after the last. What they
+/// write was put aside before the first (`Cpu::aside`); whoever finds the block
+/// left from inside the stretch, by the look or by a fault, puts it back and has
+/// the interpreter begin at the first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Run {
+    /// Which of the block's instructions is the first, and how many there are.
+    pub first: u16,
+    pub many: u16,
+    /// The registers put aside, bit i for register i: general ones, and the lower
+    /// halves of vector registers. (The upper halves need not be: a run writes none
+    /// to the CPU's record before it has been looked at.)
+    pub general: u16,
+    pub low: u16,
+    /// The record of the flags is aside too.
+    pub record: bool,
 }
 
 /// What an address was made of (R146): a register and a displacement, or a constant.
@@ -1832,6 +1853,144 @@ struct Chain {
     end: u64,
 }
 
+/// A run is made where the instructions it spares are this many halves of those it
+/// adds, or more (R301).
+const RUN_PAYS: u32 = 3;
+
+/// What the packed arithmetic of a run has made and nothing has looked at (R301):
+/// for each vector register nothing, or whether it is of doubles, whether of 256
+/// bits, and whether what is not a number in it is in another of these too.
+type Owed = [Option<(bool, bool, bool)>; 16];
+
+/// The run being translated (R301).
+struct Running {
+    run: Run,
+    /// What is to be looked at after it.
+    owed: Owed,
+    /// How many ways out to the interpreter the block had before it.
+    bails: usize,
+    /// For each of its instructions, the registers whose upper halves it may read
+    /// and those whose it writes.
+    uppers: Vec<(u16, u16)>,
+    /// The upper halves the run has written, which the CPU's record does not have
+    /// yet; and those of them that are in the place aside (`Cpu::aside`), from
+    /// where they come back if no register keeps them.
+    owing: u16,
+    spilled: u16,
+}
+
+/// The registers whose upper halves an instruction of a run may read.
+fn run_reads(ins: &Ins) -> u16 {
+    let rm = match ins.rm {
+        Rm::Reg(s) => 1u16 << s,
+        Rm::Mem { .. } => 0,
+    };
+    // Those without a first source.
+    let one = matches!(ins.op, 0x110 | 0x128 | 0x16f | 0x112 | 0x116 | 0x301 | 0x304 | 0x305 | 0x151 | 0x170 | 0x118) || is_broadcast(ins.op) || matches!(ins.op, 0x218 | 0x219) || is_ymm_twice(ins.op);
+    match (ins.long || ins.vex, one) {
+        (false, _) => 0,
+        (_, true) => rm,
+        (_, false) if is_fma_packed(ins.op) => rm | 1 << ins.v | 1 << ins.reg,
+        _ => rm | 1 << ins.v,
+    }
+}
+
+/// Whether the instruction the CPU is at is an FMA of every element that multiplies
+/// nothing and infinity (R301). With an addend that is not a number x86 says no
+/// invalid operation of it and the host does (R234); with another both do.
+pub fn multiplies_nothing_by_infinity(c: &Cpu, m: &Mem) -> bool {
+    let (code, have) = m.code_at(c.rip);
+    let Some(ins) = read(unsafe { std::slice::from_raw_parts(code, have) }, c.rip).filter(|ins| is_fma_packed(ins.op)) else { return false };
+    let bytes = |i: u8| {
+        let i = 2 * i as usize;
+        [c.xmm[i], c.xmm[i + 1], c.ymm[i], c.ymm[i + 1]].map(u64::to_le_bytes).concat()
+    };
+    let len = if ins.long { 32 } else { 16 };
+    let operand = match ins.rm {
+        Rm::Reg(s) => bytes(s),
+        Rm::Mem { base, index, disp } => {
+            let seg = [0, c.fs_base, c.gs_base][ins.seg as usize];
+            let at = seg.wrapping_add(base.map_or(0, |r| c.reg[r as usize])).wrapping_add(index.map_or(0, |(r, by)| c.reg[r as usize] << by)).wrapping_add(disp as u64);
+            let mut b = vec![0; 32];
+            if m.read_bytes(at, &mut b[..len]).is_err() {
+                return false;
+            }
+            b
+        }
+    };
+    let of = [bytes(ins.reg), bytes(ins.v), operand];
+    let (x, y, _) = fma_operands(ins.op);
+    let size = ins.size as usize / 8;
+    (0..len).step_by(size).any(|at| {
+        // (A single is the same question as a double.)
+        let [x, y] = [x, y].map(|i: usize| {
+            let b = &of[i][at..at + size];
+            if size == 8 { f64::from_le_bytes(b.try_into().unwrap()) } else { f32::from_le_bytes(b.try_into().unwrap()) as f64 }
+        });
+        x == 0.0 && y.is_infinite() || x.is_infinite() && y == 0.0
+    })
+}
+
+/// Which of an FMA's operands are multiplied and which is the addend: 0, 1 and 2,
+/// the register written, vvvv's, the operand.
+fn fma_operands(op: u16) -> (usize, usize, usize) {
+    match op >> 4 & 0xf {
+        9 => (0, 2, 1),
+        0xa => (1, 0, 2),
+        _ => (1, 2, 0),
+    }
+}
+
+/// The packed arithmetic a run is made for: whether it is of doubles, and the
+/// registers whose every element goes into an element of what it makes (bit i for
+/// register i).
+fn run_arithmetic(ins: &Ins) -> Option<(bool, u16)> {
+    let rm = match ins.rm {
+        Rm::Reg(s) => 1u16 << s,
+        Rm::Mem { .. } => 0,
+    };
+    match ins.op {
+        0x151 if ins.pre < 2 => Some((ins.pre == 1, rm)),
+        0x158 | 0x159 | 0x15c | 0x15e if ins.pre < 2 => Some((ins.pre == 1, rm | 1 << ins.v)),
+        // (The sums of neighbours too: every element goes into one.)
+        0x1d0 | 0x17c if !ins.long => Some((ins.pre == 1, rm | 1 << ins.v)),
+        op if is_fma_packed(op) => Some((ins.size == 64, rm | 1 << ins.v | 1 << ins.reg)),
+        _ => None,
+    }
+}
+
+/// What of general registers alone may stand in a run (R301): the registers it
+/// writes, and whether it writes flags. Additions, copies and constants,
+/// comparisons, and the choice by flags.
+fn run_general(ins: &Ins) -> Option<(u16, bool)> {
+    if let Some(to) = adds_to(ins.op, ins) {
+        return Some((1 << to, ins.op != 0x8d));
+    }
+    let Rm::Reg(s) = ins.rm else { return None };
+    match ins.op {
+        _ if ins.size < 32 => None,
+        0x89 | 0xc7 => Some((1 << s, false)),
+        0x8b | 0x140..=0x14f => Some((1 << ins.reg, false)),
+        0xb8..=0xbf => Some((1 << ins.reg, false)),
+        0x39 | 0x3b | 0x85 => Some((0, true)),
+        0x81 | 0x83 if ins.reg & 7 == 7 => Some((0, true)),
+        0xf7 if ins.reg & 7 == 0 => Some((0, true)),
+        _ => None,
+    }
+}
+
+/// What else may stand in a run and writes the vector register in `reg`, all of it
+/// anew, with nothing looked at: loads and copies, orders of elements, logic.
+fn run_vector(ins: &Ins) -> bool {
+    match ins.op {
+        0x110 => ins.pre < 2 || matches!(ins.rm, Rm::Mem { .. }),
+        0x128 | 0x16f | 0x114 | 0x115 | 0x154..=0x157 | 0x170 | 0x1c6 | 0x1ef => true,
+        0x112 | 0x116 => ins.pre >= 2,
+        0x301 | 0x304..=0x306 | 0x30c | 0x30d | 0x318 => true,
+        op => is_broadcast(op) || matches!(op, 0x218 | 0x219) || is_ymm_twice(op),
+    }
+}
+
 struct Emit<'a> {
     w: Vec<u32>,
     /// The instruction being translated is behind VEX: its operand in memory may be
@@ -1895,6 +2054,9 @@ struct Emit<'a> {
     /// The instruction being translated: where it is, and how many of the block
     /// came before it (for a way out to the interpreter from inside it).
     now: (u64, usize),
+    /// The run being translated (R301), and the block's runs before it.
+    run: Option<Running>,
+    runs: Vec<Run>,
     /// Where the instruction being translated begins in `w`.
     ins_start: usize,
     /// The checks of addresses (R143): where each one's jump is, and which of the
@@ -2784,6 +2946,229 @@ impl Emit<'_> {
         Some(Chain { ops, put_off, end })
     }
 
+    /// The run that begins with `first`, the instruction at `at`, if one does, of
+    /// `room` instructions at the most (R301), and what is to be looked at after it:
+    /// packed sums, differences, products, quotients, roots and FMAs, with loads,
+    /// copies, orders of elements, prefetches and what `run_general` takes between
+    /// them. It has no store and no jump, so that nothing of it is seen from
+    /// outside before its look; and its last is an operation.
+    ///
+    /// What is not a number stays so through every operation it goes into, in its
+    /// own element: a register is looked at at the end, or what came of it is. Where
+    /// one that is in no other would be written over, the run ends before.
+    ///
+    /// The other number is how many instructions were gone through: from none of
+    /// them does a run begin that pays, if none does here.
+    fn run_at(&self, first: &Ins, at: u64, room: usize, given_up: &Refused) -> (Option<Running>, usize) {
+        let mut owed: Owed = [None; 16];
+        let mut run = Run::default();
+        let mut uppers: Vec<(u16, u16)> = Vec::new();
+        let mut saves = 0;
+        let mut best = None;
+        let mut next = at;
+        while uppers.len() < room {
+            let (code, have) = self.m.code_at(next);
+            let Some(ins) = read(unsafe { std::slice::from_raw_parts(code, have) }, next) else { break };
+            if stack_use(&ins) != Stack::No || given_up.contains(&next) {
+                break;
+            }
+            let d = ins.reg as usize;
+            let mut writes = 0;
+            if let Some((double, from)) = run_arithmetic(&ins) {
+                let mut had = owed;
+                for (i, o) in had.iter_mut().enumerate() {
+                    if let Some((of_double, long, elsewhere)) = o {
+                        *elsewhere |= from >> i & 1 == 1 && *of_double == double && (ins.long || !*long);
+                    }
+                }
+                if had[d].is_some_and(|(_, _, elsewhere)| !elsewhere) {
+                    break;
+                }
+                had[d] = Some((double, ins.long, false));
+                owed = had;
+                writes = 1 << d;
+                // (The host's instructions that it has no need of in a run.)
+                saves += if ins.long { 8 } else { 4 };
+            } else if let Some((to, flags)) = run_general(&ins) {
+                run.general |= to;
+                run.record |= flags;
+            } else if run_vector(&ins) {
+                if owed[d].is_some_and(|(_, _, elsewhere)| !elsewhere) {
+                    break;
+                }
+                owed[d] = None;
+                writes = 1 << d;
+            } else if ins.op != 0x118 {
+                break;
+            }
+            run.low |= writes;
+            uppers.push((run_reads(&ins), if ins.vex || ins.long { writes } else { 0 }));
+            if run_arithmetic(&ins).is_some() {
+                run.many = uppers.len() as u16;
+                best = Some((run, owed, saves));
+            }
+            next = next.wrapping_add(ins.len as u64);
+        }
+        debug_assert!(run_arithmetic(first).is_some());
+        let many = uppers.len().max(1);
+        let pays = best.filter(|(run, owed, saves)| {
+            uppers.truncate(run.many as usize);
+            let looks: u32 = owed.iter().flatten().filter(|o| !o.2).map(|o| 1 + o.1 as u32).sum();
+            let high = uppers.iter().fold(0, |a, u| a | u.1);
+            let aside = (run.low.count_ones() + high.count_ones()).div_ceil(2) + run.general.count_ones();
+            2 * saves >= RUN_PAYS * (aside + looks + 4)
+        });
+        (pays.map(|(run, owed, _)| Running { run, owed, bails: 0, uppers, owing: 0, spilled: 0 }), many)
+    }
+
+    /// What a run writes, put aside (R301): the code before its first instruction.
+    fn put_aside(&mut self, run: &Run) {
+        for r in (0..16).filter(|r| run.general >> r & 1 == 1) {
+            self.put(a64::mem_imm(Size::X, Op::Store, r, CPU, (offset_of!(Cpu, aside_reg) + 8 * r as usize) as u32));
+        }
+        if run.record {
+            for (i, r) in [REC_KIND, REC_A, REC_B].into_iter().enumerate() {
+                self.put(a64::mem_imm(Size::X, Op::Store, r, CPU, (offset_of!(Cpu, aside_rec) + 8 * i) as u32));
+            }
+        }
+        self.vectors_at(offset_of!(Cpu, aside), (0..16).filter(|i| run.low >> i & 1 == 1).map(|i| (i, i)));
+    }
+
+    /// Vector registers of the host's stored to places of 16 bytes from `at` in the
+    /// CPU's record: each the number of its place, in their order, and the register.
+    /// Two beside each other by one instruction.
+    fn vectors_at(&mut self, at: usize, of: impl Iterator<Item = (u8, u8)>) {
+        let mut of = of.peekable();
+        if of.peek().is_some() {
+            self.put(a64::arith_imm(true, false, false, T0, CPU, at as u32, false));
+        }
+        while let Some((i, x)) = of.next() {
+            match of.next_if(|&(next, _)| next == i + 1) {
+                Some((_, y)) => self.put(a64::stp_q(x, y, T0, 16 * i as u32)),
+                None => self.put(a64::fp_mem_imm(FpSize::Q, false, x, T0, 16 * i as i32, true)),
+            }
+        }
+    }
+
+    /// The upper halves a run has made, stored to the CPU's record, where nothing is
+    /// put back any more (R301).
+    fn pay_uppers(&mut self, run: &Running) {
+        // (Those no register keeps come back from aside, one by one.)
+        let kept = self.kept;
+        for i in (0..16u8).filter(|i| run.owing >> i & 1 == 1 && kept[*i as usize].is_none()) {
+            self.aside_upper(true, V2, i);
+            let off = offset_of!(Cpu, ymm) as i32 + 16 * i as i32;
+            self.put(a64::fp_mem_imm(FpSize::Q, false, V2, CPU, off, true));
+        }
+        let of = (0..16u8).filter(|i| run.owing >> i & 1 == 1).filter_map(|i| kept[i as usize].map(|k| (i, k)));
+        self.vectors_at(offset_of!(Cpu, ymm), of);
+    }
+
+    /// The place aside of the upper half of register `i` in a run (R301).
+    fn aside_upper(&mut self, load: bool, rt: u8, i: u8) {
+        let off = (offset_of!(Cpu, aside) + 256 + 16 * i as usize) as i32;
+        self.put(a64::fp_mem_imm(FpSize::Q, load, rt, CPU, off, true));
+    }
+
+    /// A register of the host's for another upper half in a run (R301): one that
+    /// keeps nothing, or else the one whose upper half is read again the latest,
+    /// put aside if the CPU's record has not got it and it is still wanted.
+    fn room_in_run(&mut self) -> u8 {
+        let run = self.run.as_ref().unwrap();
+        let now = self.now.1 - run.run.first as usize;
+        let mut best: Option<(usize, u8)> = None;
+        for k in (0..KEPT_MANY).filter(|k| self.held >> k & 1 == 0) {
+            let Some(i) = self.kept.iter().position(|&had| had == Some(KEPT + k)) else {
+                return KEPT + k;
+            };
+            let owing = i < 16 && run.owing >> i & 1 == 1;
+            let next = match i {
+                0..16 => run.uppers[now + 1..].iter().position(|&(reads, writes)| (reads | writes) >> i & 1 == 1),
+                _ => None,
+            };
+            let when = match next {
+                // The instruction itself has not read it yet.
+                _ if i < 16 && run.uppers[now].0 >> i & 1 == 1 => 0,
+                Some(n) if run.uppers[now + 1 + n].0 >> i & 1 == 1 => n,
+                // Written before it is read: not wanted.
+                Some(_) => usize::MAX,
+                None if owing => usize::MAX - 1,
+                None => usize::MAX,
+            };
+            if best.is_none_or(|(had, _)| when > had) {
+                best = Some((when, KEPT + k));
+            }
+        }
+        let (when, k) = best.expect("an instruction holds fewer registers than there are");
+        if let Some(i) = self.kept.iter().position(|&had| had == Some(k)) {
+            let run = self.run.as_mut().unwrap();
+            if when != usize::MAX && i < 16 && run.owing & !run.spilled & 1 << i != 0 {
+                run.spilled |= 1 << i;
+                self.aside_upper(false, k, i as u8);
+            }
+        }
+        k
+    }
+
+    /// The one look at what a run has made, after its last instruction, the block's
+    /// `n`th (R301); all that is looked at is known to be numbers from here on. The
+    /// way out is a check's (R149), which says which instruction it is.
+    fn look_at_run(&mut self, run: &Running, at: u64, n: usize) {
+        let mut known = [0u8; 16];
+        for double in [true, false] {
+            // Two at a time, each with what was before it of its own.
+            let mut so_far = [None, None];
+            let mut turn = 0;
+            for (i, o) in run.owed.iter().enumerate() {
+                let Some((_, long, _)) = o.filter(|o| o.0 == double && !o.2) else { continue };
+                let i = i as u8;
+                for upper in [false, true].into_iter().take(1 + long as usize) {
+                    let x = match (upper, self.kept[i as usize]) {
+                        (false, _) => i,
+                        (true, Some(k)) => k,
+                        (true, None) => {
+                            self.aside_upper(true, V2, i);
+                            V2
+                        }
+                    };
+                    known[i as usize] |= numbers_in(double, upper);
+                    let into = [V0, V1][turn];
+                    match so_far[turn] {
+                        // (V2 is for the next one: it is taken now.)
+                        None if x == V2 => {
+                            self.put(a64::vlogic(VLogic::Orr, into, x, x));
+                            so_far[turn] = Some(into);
+                        }
+                        None => so_far[turn] = Some(x),
+                        Some(had) => {
+                            self.put(a64::vfmax(double, into, had, x));
+                            so_far[turn] = Some(into);
+                        }
+                    }
+                    turn ^= 1;
+                }
+            }
+            let x = match so_far {
+                [Some(a), Some(b)] => {
+                    self.put(a64::vfmax(double, V0, a, b));
+                    V0
+                }
+                [Some(a), None] => a,
+                _ => continue,
+            };
+            self.put(a64::fmax_across(double, V0, x));
+            self.put(a64::fcmp(double, V0, V0));
+            self.checks.push((self.w.len(), n));
+            self.put(a64::b_cond(Cond::Vs, 0));
+        }
+        self.flags = None;
+        self.pay_uppers(run);
+        self.begin(at, n);
+        for (n, known) in self.numbers.iter_mut().zip(known) {
+            *n |= known;
+        }
+    }
+
     /// A chain's load, its operations and the one check, all of them the
     /// instruction at `at`, the block's `n`th, to whoever asks. The host's
     /// operations write the low element and make the rest of the register zero,
@@ -3170,6 +3555,9 @@ impl Emit<'_> {
             return;
         }
         self.upper_mem(load, rt, i);
+        if self.run.is_some() && !load {
+            return;
+        }
         let k = self.keep(i);
         self.put(a64::vlogic(VLogic::Orr, k, rt, rt));
     }
@@ -3183,6 +3571,21 @@ impl Emit<'_> {
             self.nothing &= !(1 << i);
             self.numbers[i as usize] &= !(numbers_in(true, true) | numbers_in(false, true));
             self.indexed = self.indexed.filter(|&v| v != i);
+        }
+        // In a run the record is written after its look (R301).
+        if let Some(run) = &mut self.run {
+            if !load {
+                run.owing |= 1 << i;
+                run.spilled &= !(1 << i);
+                let k = self.keep(i);
+                if k != rt {
+                    self.put(a64::vlogic(VLogic::Orr, k, rt, rt));
+                }
+                return;
+            } else if run.owing >> i & 1 == 1 {
+                assert!(run.spilled >> i & 1 == 1, "an upper half a run let go of is read");
+                return self.aside_upper(true, rt, i);
+            }
         }
         let off = offset_of!(Cpu, ymm) as i32 + 16 * i as i32;
         if a64::reaches_scaled(4, off as i64) {
@@ -3229,12 +3632,16 @@ impl Emit<'_> {
             self.held |= 1 << (k - KEPT);
             return k;
         }
-        while self.held >> self.keep_next & 1 == 1 {
-            self.keep_next = (self.keep_next + 1) % KEPT_MANY;
-        }
-        let k = KEPT + self.keep_next;
-        self.held |= 1 << self.keep_next;
-        self.keep_next = (self.keep_next + 1) % KEPT_MANY;
+        let k = if self.run.is_some() {
+            self.room_in_run()
+        } else {
+            while self.held >> self.keep_next & 1 == 1 {
+                self.keep_next = (self.keep_next + 1) % KEPT_MANY;
+            }
+            KEPT + self.keep_next
+        };
+        self.held |= 1 << (k - KEPT);
+        self.keep_next = (k - KEPT + 1) % KEPT_MANY;
         for had in self.kept.iter_mut().filter(|had| **had == Some(k)) {
             *had = None;
         }
@@ -3361,6 +3768,14 @@ impl Emit<'_> {
                     0x15c => a64::vfp(double, Fp::Sub, d, x, y),
                     _ => a64::vfp(double, Fp::Div, d, x, y),
                 };
+                if self.run.is_some() {
+                    let k = self.upper_out(reg);
+                    self.put(one(k, hv, hb));
+                    self.put(one(reg, v, b));
+                    self.upper_put(reg);
+                    self.mark_upper(true);
+                    return;
+                }
                 self.put(one(V0, hv, hb));
                 self.put(one(V2, v, b));
                 self.both_numbers(double, VX, V0, V2, at, n);
@@ -3399,6 +3814,18 @@ impl Emit<'_> {
         }
     }
 
+    /// One half of an FMA in a run (R301), `x` by `y` and `z` added, into `d` with
+    /// nothing looked at: in its place where `d` is the addend. V0 and VX are worked
+    /// in.
+    fn fma_in_run(&mut self, double: bool, (minus, turned): (bool, u8), d: u8, (x, y, z): (u8, u8, u8)) {
+        let acc = if d == z && (turned == 0 || d != x && d != y) { d } else { V0 };
+        self.fma_addend(double, turned, acc, z, VX);
+        self.put(a64::vfmla(double, minus, acc, x, y));
+        if acc != d {
+            self.put(a64::vlogic(VLogic::Orr, d, acc, acc));
+        }
+    }
+
     /// The FMAs of every element (R258), at 128 bits and at 256: the host's FMLA
     /// and FMLS, which add a product to a register and take it off, rounding once
     /// as x86's do. The opcode's high half says which two are multiplied and
@@ -3408,12 +3835,7 @@ impl Emit<'_> {
     /// is a number in every element, before anything of the guest's is written.
     fn fma_packed(&mut self, ins: &Ins, at: u64, n: usize) {
         let (reg, v, double) = (ins.reg, ins.v, ins.size == 64);
-        // 0, 1 and 2: the register written, vvvv's, the operand.
-        let (x, y, z) = match ins.op >> 4 & 0xf {
-            9 => (0, 2, 1),
-            0xa => (1, 0, 2),
-            _ => (1, 2, 0),
-        };
+        let (x, y, z) = fma_operands(ins.op);
         let (minus, turned) = match ins.op & 0xf {
             6 => (false, 1),
             7 => (false, 2),
@@ -3438,6 +3860,9 @@ impl Emit<'_> {
         if !ins.long {
             let c = self.fsrc(ins.rm, FpSize::Q);
             let of = [reg, v, c];
+            if self.run.is_some() {
+                return self.fma_in_run(double, (minus, turned), reg, (of[x], of[y], of[z]));
+            }
             if !known(false) {
                 self.one_of_numbers(double, V2, of[z], at, n);
             }
@@ -3451,6 +3876,13 @@ impl Emit<'_> {
         let (b, hb) = self.ymm_operand_in(ins.rm);
         let low = [reg, v, b];
         let high = [self.upper_in(reg), self.upper_in(v), hb];
+        if self.run.is_some() {
+            self.fma_in_run(double, (minus, turned), high[0], (high[x], high[y], high[z]));
+            self.fma_in_run(double, (minus, turned), reg, (low[x], low[y], low[z]));
+            self.upper_put(reg);
+            self.mark_upper(true);
+            return;
+        }
         match (known(false), known(true)) {
             (false, false) => self.both_numbers(double, VX, low[z], high[z], at, n),
             (false, true) => self.one_of_numbers(double, VX, low[z], at, n),
@@ -4276,16 +4708,19 @@ impl Emit<'_> {
             0x151 | 0x158 | 0x159 | 0x15c | 0x15e if pre < 2 => {
                 let double = pre == 1;
                 let b = self.fsrc(ins.rm, FpSize::Q);
+                let to = if self.run.is_some() { reg } else { V0 };
                 self.put(match ins.op {
-                    0x151 => a64::vfsqrt(double, V0, b),
-                    0x158 => a64::vfp(double, Fp::Add, V0, v, b),
-                    0x159 => a64::vfp(double, Fp::Mul, V0, v, b),
-                    0x15c => a64::vfp(double, Fp::Sub, V0, v, b),
-                    _ => a64::vfp(double, Fp::Div, V0, v, b),
+                    0x151 => a64::vfsqrt(double, to, b),
+                    0x158 => a64::vfp(double, Fp::Add, to, v, b),
+                    0x159 => a64::vfp(double, Fp::Mul, to, v, b),
+                    0x15c => a64::vfp(double, Fp::Sub, to, v, b),
+                    _ => a64::vfp(double, Fp::Div, to, v, b),
                 });
-                self.one_of_numbers(double, V2, V0, at, n);
-                self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
-                self.made = Some((reg, numbers_in(double, false)));
+                if self.run.is_none() {
+                    self.one_of_numbers(double, V2, V0, at, n);
+                    self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+                    self.made = Some((reg, numbers_in(double, false)));
+                }
             }
             // The packed smaller and larger (R255): where the first is smaller
             // (larger) it is taken, else the second, x86's rule for zeros and for
@@ -4563,22 +4998,30 @@ impl Emit<'_> {
                     self.put(a64::dup_from(Lane::D, V2, T0));
                 }
                 self.put(a64::vlogic(VLogic::Eor, V2, V2, b));
-                self.put(a64::vfp(double, Fp::Add, V0, v, V2));
-                self.put(a64::fmax_across(double, V2, V0));
-                self.put(a64::fcmp(double, V2, V2));
-                self.bail_if_unordered(at, n);
-                self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+                if self.run.is_some() {
+                    self.put(a64::vfp(double, Fp::Add, reg, v, V2));
+                } else {
+                    self.put(a64::vfp(double, Fp::Add, V0, v, V2));
+                    self.put(a64::fmax_across(double, V2, V0));
+                    self.put(a64::fcmp(double, V2, V2));
+                    self.bail_if_unordered(at, n);
+                    self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+                }
             }
             // HADDPD and HADDPS (R272): the sums of neighbours, the first
             // source's and then the operand's.
             0x17c => {
                 let double = pre == 1;
                 let b = self.fsrc(ins.rm, FpSize::Q);
-                self.put(a64::vfaddp(double, V0, v, b));
-                self.put(a64::fmax_across(double, V2, V0));
-                self.put(a64::fcmp(double, V2, V2));
-                self.bail_if_unordered(at, n);
-                self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+                if self.run.is_some() {
+                    self.put(a64::vfaddp(double, reg, v, b));
+                } else {
+                    self.put(a64::vfaddp(double, V0, v, b));
+                    self.put(a64::fmax_across(double, V2, V0));
+                    self.put(a64::fcmp(double, V2, V2));
+                    self.bail_if_unordered(at, n);
+                    self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+                }
             }
             // PACKSSWB, PACKSSDW, PACKUSWB, PACKUSDW (R272): each element of
             // the first source and then of the operand as one of half the
@@ -4743,6 +5186,17 @@ impl Emit<'_> {
         // (R290: once a register in a block, until an instruction of 256 bits
         // writes it; nothing else writes the record before the block is left.)
         if let (true, Some(d)) = (ins.vex, written) {
+            if self.run.is_some() {
+                // (Nothing is in the record in a run, R301.)
+                let k = self.keep(d);
+                self.put(a64::movi_16b(k, 0));
+                self.upper_put(d);
+                self.vex = false;
+                if sse_spends_flags(ins.op, ins.imm) {
+                    self.flags = None;
+                }
+                return;
+            }
             if self.nothing >> d & 1 == 0 {
                 let upper = offset_of!(Cpu, ymm) as u32 + 16 * d as u32;
                 self.put(a64::mem_imm(Size::X, Op::Store, a64::ZR, CPU, upper));
@@ -5156,7 +5610,7 @@ fn size(bits: u32) -> Size {
 /// or not anything can read them.
 #[cfg(test)]
 pub fn translate(m: &Mem, rip: u64, exact: bool) -> Option<Built> {
-    translate_with(m, rip, exact, false, &Refused::default(), &mut Spare::default())
+    translate_with(m, rip, exact, false, &Refused::default(), &Refused::default(), &mut Spare::default())
 }
 
 /// The guest's instructions of which the host has refused an ordered access for
@@ -5203,8 +5657,8 @@ fn emptied<T>(v: &mut Vec<T>) -> Vec<T> {
 /// The same, with the vectors of `spare`; with `ordered`, for a process that has more
 /// than one thread: every load and store of the guest's memory keeps x86's order
 /// between threads.
-pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &Refused, spare: &mut Spare) -> Option<Built> {
-    let mut e = Emit { w: emptied(&mut spare.words), marked: false, kept: [None; KEPT_FOR], indexed: None, keep_next: 0, nothing: 0, numbers: [0; 16], made: None, held: 0, ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), mends: emptied(&mut spare.mends), now: (0, 0), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, strict: strict(), plain: false, refused: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new), idle: Vec::new(), leaves: None };
+pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &Refused, given_up: &Refused, spare: &mut Spare) -> Option<Built> {
+    let mut e = Emit { w: emptied(&mut spare.words), marked: false, kept: [None; KEPT_FOR], indexed: None, keep_next: 0, nothing: 0, numbers: [0; 16], made: None, held: 0, ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), mends: emptied(&mut spare.mends), now: (0, 0), run: None, runs: Vec::new(), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, strict: strict(), plain: false, refused: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new), idle: Vec::new(), leaves: None };
     let mut starts = emptied(&mut spare.starts);
     let mut taken: Vec<Taken> = Vec::new();
     let mut sse = false;
@@ -5227,6 +5681,8 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
     // where the block goes on when that is done.
     let mut put_off: Vec<u64> = Vec::new();
     let mut resume = None;
+    // No run that pays begins before this many of the block's instructions (R301).
+    let mut no_run = 0;
     // The look is one instruction: the count's top bit, which the way in sets from
     // the thread's word and the host's handler sets in a thread it interrupts here.
     e.bails.push((0, rip, 0));
@@ -5238,6 +5694,20 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
         e.count(counter);
     }
     loop {
+        // A run's end (R301): the one look at what it made. Its ways out to the
+        // interpreter are checks' too: from inside it, what it has written is to be
+        // put back.
+        if let Some(run) = e.run.take_if(|r| starts.len() == (r.run.first + r.run.many) as usize) {
+            let n = starts.len() - 1;
+            e.look_at_run(&run, starts[n].1, n);
+            let first = run.run.first as usize;
+            while e.bails.len() > run.bails {
+                let (jump, _, n) = e.bails.pop().unwrap();
+                debug_assert!(n >= first);
+                e.checks.push((jump, n));
+            }
+            e.runs.push(run.run);
+        }
         if let Some(off) = put_off.pop() {
             at = off;
         } else if let Some(end) = resume.take() {
@@ -5261,7 +5731,7 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
         };
         // A chain (R295): its first instruction has all its code, and the others
         // none, so that a fault is at the first. What it put off comes next.
-        if let Some(chain) = e.chain(&ins, at, MOST - starts.len(), refused) {
+        if e.run.is_none() && let Some(chain) = e.chain(&ins, at, MOST - starts.len(), refused) {
             let n = starts.len();
             starts.push((e.w.len() as u32, at));
             e.refused = false;
@@ -5279,6 +5749,17 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
         starts.push((e.w.len() as u32, at));
         e.refused = ordered && refused.contains(&at);
         e.begin(at, starts.len() - 1);
+        // A run (R301).
+        if e.run.is_none() && starts.len() > no_run && run_arithmetic(&ins).is_some() {
+            let first = starts.len() - 1;
+            let (run, many) = e.run_at(&ins, at, MOST - first, given_up);
+            no_run = first + many;
+            if let Some(mut run) = run {
+                (run.run.first, run.bails) = (first as u16, e.bails.len());
+                e.put_aside(&run.run);
+                e.run = Some(run);
+            }
+        }
         let next = at.wrapping_add(ins.len as u64);
         let (bits, reg, field) = (ins.size, ins.reg, ins.reg & 7);
         let (wide, small) = (bits == 64, bits < 32);
@@ -6164,6 +6645,12 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
             assert!(unmade || e.flags == host_flags_of(&ins), "the host's flags after {:#x} at {at:#x}", ins.op);
         }
         if not_here {
+            // Not in the middle of a run (R301: a choice by flags that the host's do
+            // not answer): the block is made again without it.
+            if let Some(run) = &e.run {
+                let run: Refused = starts[run.run.first as usize..].iter().map(|s| s.1).collect();
+                return translate_with(m, rip, exact, ordered, refused, &(&run | given_up), spare);
+            }
             e.w.truncate(before);
             e.outs.retain(|&(branch, _, _)| branch < before);
             e.lookups.retain(|&at| (at as usize) < before);
@@ -6310,7 +6797,7 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
         away += over;
     }
     let counted = entry.map(|entry| (entry, e.exits.take().unwrap_or_default(), less));
-    Some(Built { words, starts, end: at, seen: e.seen, read: e.read, pads: e_pads, lookups: e_lookups, counted, body, far: away })
+    Some(Built { words, starts, end: at, seen: e.seen, read: e.read, pads: e_pads, lookups: e_lookups, counted, body, far: away, runs: e.runs })
 }
 
 impl Emit<'_> {
