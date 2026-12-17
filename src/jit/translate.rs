@@ -311,54 +311,99 @@ const ORDERS: [Order; 16] = [
     ([3, 3, 3, 3], |d, a, _| a64::dup_s(d, a, 3)),
 ];
 
-/// `Emit::shuffle`'s instructions (R300): one of `ORDERS` if one does it, else two,
-/// the second of what the first made in `t`; else whichever of them gives the most
-/// of the elements where they are to be, and the others put in one by one.
-fn shuffle_words(d: u8, a: u8, b: u8, by: u32, t: u8) -> Vec<u32> {
-    let pick = |i: u32| by >> (2 * i) & 3;
-    // The elements by number: `a`'s 0 to 3, and `b`'s 4 to 7 if it is another.
-    let second = if a == b { 0 } else { 4 };
-    let want = [0, 1, 2, 3].map(|i| pick(i) as u8 + if i < 2 { 0 } else { second });
-    let (of_a, of_b) = ((a, [0, 1, 2, 3]), (b, [0, 1, 2, 3].map(|x| x + second)));
-    if want == of_a.1 {
-        return if d == a { vec![] } else { vec![a64::vlogic(VLogic::Orr, d, a, a)] };
+/// How four elements are put in order by at the most two of `ORDERS` and some put
+/// in one by one, whatever the registers (R300). Registers: 0 is the first source, 1
+/// the second, 2 what the first instruction made.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Recipe {
+    /// The first instruction, by its place in `ORDERS`, and its two registers.
+    first: (u8, u8, u8),
+    then: Then,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Then {
+    Nothing,
+    Order(u8, u8, u8),
+    /// The elements, a bit each, still to be put in.
+    Put(u8),
+}
+
+/// The elements by number that `by` asks for: the first source's 0 to 3, and the
+/// second's 4 to 7 if it is another register.
+fn wanted(one: bool, by: u8) -> [u8; 4] {
+    [0, 1, 2, 3].map(|i| (by >> (2 * i) & 3) + if i < 2 || one { 0 } else { 4 })
+}
+
+/// The recipe for a byte, of `one` register or of two: looked for the first time it
+/// is asked for, and kept. (The search is some thousands of steps, and a sort has
+/// hundreds of these.)
+fn recipe(one: bool, by: u8) -> Recipe {
+    static KNOWN: [[std::sync::OnceLock<Recipe>; 256]; 2] = [const { [const { std::sync::OnceLock::new() }; 256] }; 2];
+    *KNOWN[one as usize][by as usize].get_or_init(|| look_for(one, by))
+}
+
+/// One of `ORDERS` if one does it; else two, the second of what the first made; else
+/// whichever of them gives the most of the elements where they are to be, and the
+/// others put in.
+fn look_for(one: bool, by: u8) -> Recipe {
+    let want = wanted(one, by);
+    let made = |o: u8, x: &[u8; 4], y: &[u8; 4]| ORDERS[o as usize].0.map(|i| if i < 4 { x[i as usize] } else { y[i as usize - 4] });
+    let sources = [[0, 1, 2, 3], [4, 5, 6, 7]];
+    let many = if one { 1 } else { 2 };
+    let orders = || 0..ORDERS.len() as u8;
+    let firsts = || orders().flat_map(move |o| (0..many).flat_map(move |x| (0..many).map(move |y| (o, x, y))));
+    let first_made = |(o, x, y): (u8, u8, u8)| made(o, &sources[x as usize], &sources[y as usize]);
+    if let Some(first) = firsts().find(|&f| first_made(f) == want) {
+        return Recipe { first, then: Then::Nothing };
     }
-    let made = |order: &Order, x: &[u8; 4], y: &[u8; 4]| order.0.map(|i| if i < 4 { x[i as usize] } else { y[i as usize - 4] });
-    let sources = if a == b { &[of_a][..] } else { &[of_a, of_b][..] };
-    let firsts = || ORDERS.iter().flat_map(|o| sources.iter().flat_map(move |x| sources.iter().map(move |y| (o, x, y))));
-    if let Some((o, x, y)) = firsts().find(|(o, x, y)| made(o, &x.1, &y.1) == want) {
-        return vec![o.1(d, x.0, y.0)];
-    }
-    // The elements that are not as they are to be, and one put in.
-    let wrong = |have: &[u8; 4]| (0..4u32).filter(|&i| have[i as usize] != want[i as usize]).collect::<Vec<_>>();
-    let put = |to: u8, i: u32| a64::ins_s(to, i, if i < 2 { a } else { b }, pick(i));
-    if d == a
-        && let [i] = wrong(&of_a.1)[..]
-    {
-        return vec![put(d, i)];
-    }
-    for (o, x, y) in firsts() {
-        let first = (t, made(o, &x.1, &y.1));
-        for o2 in &ORDERS {
-            for other in [first].iter().chain(sources) {
-                for (x2, y2) in [(&first, other), (other, &first)] {
-                    if made(o2, &x2.1, &y2.1) == want {
-                        return vec![o.1(t, x.0, y.0), o2.1(d, x2.0, y2.0)];
+    for first in firsts() {
+        let have = [sources[0], sources[1], first_made(first)];
+        for o in orders() {
+            for other in (0..many).chain([2]) {
+                for (x, y) in [(2, other), (other, 2)] {
+                    if made(o, &have[x as usize], &have[y as usize]) == want {
+                        return Recipe { first, then: Then::Order(o, x, y) };
                     }
                 }
             }
         }
     }
-    // What is nearest to it, and the others put in.
-    let to = if d == a || d == b { t } else { d };
-    let (o, x, y) = firsts().min_by_key(|(o, x, y)| wrong(&made(o, &x.1, &y.1)).len()).unwrap();
-    let left = wrong(&made(o, &x.1, &y.1));
-    let mut words = vec![o.1(to, x.0, y.0)];
-    words.extend(left.into_iter().map(|i| put(to, i)));
-    if to != d {
-        words.push(a64::vlogic(VLogic::Orr, d, to, to));
+    let wrong = |f| {
+        let have = first_made(f);
+        (0..4).filter(|&i| have[i] != want[i]).fold(0u8, |bits, i| bits | 1 << i)
+    };
+    let first = firsts().min_by_key(|&f| wrong(f).count_ones()).unwrap();
+    Recipe { first, then: Then::Put(wrong(first)) }
+}
+
+/// `Emit::shuffle`'s instructions (R300).
+fn shuffle_words(d: u8, a: u8, b: u8, by: u8, t: u8) -> Vec<u32> {
+    let put = |to: u8, i: u32| a64::ins_s(to, i, if i < 2 { a } else { b }, by as u32 >> (2 * i) & 3);
+    // The first source as it is, or all but one element of it.
+    let want = wanted(a == b, by);
+    let mut not_there = (0..4u32).filter(|&i| want[i as usize] != i as u8);
+    match (not_there.next(), not_there.next()) {
+        (None, _) if d == a => return vec![],
+        (None, _) => return vec![a64::vlogic(VLogic::Orr, d, a, a)],
+        (Some(i), None) if d == a => return vec![put(d, i)],
+        _ => {}
     }
-    words
+    let Recipe { first: (o, x, y), then } = recipe(a == b, by);
+    let order = |o: u8, d: u8, x: u8, y: u8| ORDERS[o as usize].1(d, [a, b, t][x as usize], [a, b, t][y as usize]);
+    match then {
+        Then::Nothing => vec![order(o, d, x, y)],
+        Then::Order(o2, x2, y2) => vec![order(o, t, x, y), order(o2, d, x2, y2)],
+        Then::Put(bits) => {
+            let to = if d == a || d == b { t } else { d };
+            let mut words = vec![order(o, to, x, y)];
+            words.extend((0..4).filter(|i| bits >> i & 1 != 0).map(|i| put(to, i)));
+            if to != d {
+                words.push(a64::vlogic(VLogic::Orr, d, to, to));
+            }
+            words
+        }
+    }
 }
 
 /// A check of what a scalar operation made, whose jump goes to `Emit::mend` (R298):
@@ -3849,7 +3894,7 @@ impl Emit<'_> {
     /// `a`'s, the upper two `b`'s (SHUFPS; of one register twice, PSHUFD). `d` may
     /// be either, `t` is neither and is worked in.
     fn shuffle(&mut self, d: u8, a: u8, b: u8, by: u32, t: u8) {
-        for word in shuffle_words(d, a, b, by, t) {
+        for word in shuffle_words(d, a, b, by as u8, t) {
             self.put(word);
         }
     }
