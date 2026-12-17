@@ -334,3 +334,4 @@ number passes the file's last, a new file is begun.
 ### [R301 to R350](experiments/R301-R350.md)
 
 - R301: one look for a whole run of packed operations (2026-12-17)
+- R302: data with what is not a number in it, counted (2026-12-17)
