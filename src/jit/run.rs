@@ -8850,6 +8850,180 @@ mod tests {
     ];
 
     #[test]
+    fn a_store_is_the_interpreters_only_where_it_lies_across_two_pages() {
+        // (R300.) vmovups [rsi], ymm1 and the masked stores of 32 bytes and of 16, at
+        // every address about the end of a page and about the middle of one.
+        let stores: [(&[u8], u64); 3] = [
+            (&[0xc5, 0xfc, 0x11, 0x0e], 32),
+            (&[0xc4, 0xe2, 0x6d, 0x2e, 0x0e], 32), // vmaskmovps [rsi], ymm2, ymm1
+            (&[0xc4, 0xe2, 0x69, 0x2e, 0x0e], 16), // vmaskmovps [rsi], xmm2, xmm1
+        ];
+        for (store, bytes) in stores {
+            let mut m = guest(&[store, &[0x0f, 0x05]].concat(), &[]);
+            m.map(DATA + 4096, 8192, R | W).unwrap();
+            let mut jit = Jit::new(false, 1).unwrap();
+            let mut left = |at: u64| {
+                let before = jit.stats.left_for_interpreter;
+                both(&mut jit, &mut m, CODE, &|c| {
+                    (c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3]) = (telling(1), telling(2), telling(3), telling(4));
+                    (c.xmm[4], c.xmm[5], c.ymm[4], c.ymm[5]) = (u64::MAX, u64::MAX, u64::MAX, u64::MAX);
+                    c.reg[RSI] = DATA + at;
+                });
+                jit.stats.left_for_interpreter - before
+            };
+            let within = left(0);
+            for end in [2048u64, 4096, 6144, 8192] {
+                for at in end - 40..end + 4 {
+                    let across = at >> 12 != (at + bytes - 1) >> 12;
+                    assert_eq!(left(at), within + across as u64, "{store:02x?} at {at:#x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_order_of_four_elements_and_every_blend() {
+        // (R300.) PSHUFD, SHUFPS, SHUFPD, VPERMILPS, VPERMQ, BLENDPS, BLENDPD and
+        // VPBLENDD by every byte, at both widths, the register written being none,
+        // one or both of those read, and with the operand in memory.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let mut code = Vec::new();
+        let mut programs = Vec::new();
+        for byte in 0..=255u8 {
+            let mut add = |form: Vec<u8>| {
+                programs.push(CODE + code.len() as u64);
+                code.extend(form);
+                code.extend([byte, 0x0f, 0x05]);
+            };
+            // pshufd, shufps and shufpd xmm1, xmm2, and of XMM1 itself.
+            for rm in [0xca, 0xc9] {
+                add(vec![0x66, 0x0f, 0x70, rm]);
+                add(vec![0x0f, 0xc6, rm]);
+                add(vec![0x66, 0x0f, 0xc6, rm]);
+            }
+            for long in [false, true] {
+                for (reg, v, rm) in [(1, 2, Ok(3)), (1, 1, Ok(3)), (1, 2, Ok(1)), (1, 2, Ok(2)), (1, 1, Ok(1)), (1, 2, Err(8))] {
+                    for (map, pre, op) in [(1, 0, 0xc6), (1, 1, 0xc6), (3, 1, 0x0c), (3, 1, 0x0d), (3, 1, 0x02)] {
+                        add(vex3(map, pre, long, op, reg, v, rm));
+                    }
+                }
+                for (reg, rm) in [(1, Ok(3)), (1, Ok(1)), (1, Err(8))] {
+                    add(vex3(1, 1, long, 0x70, reg, 0, rm));
+                    add(vex3(3, 1, long, 0x04, reg, 0, rm));
+                    if long {
+                        for op in [0x00, 0x01] {
+                            let mut form = vex3(3, 1, true, op, reg, 0, rm);
+                            form[2] |= 0x80;
+                            add(form);
+                        }
+                    }
+                }
+            }
+        }
+        let data: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(37) ^ 0x5a).collect();
+        let mut m = guest(&code, &data);
+        let mut jit = Jit::new(false, 1).unwrap();
+        for &rip in &programs {
+            both(&mut jit, &mut m, rip, &|c| {
+                for i in 0..32 {
+                    c.xmm[i] = telling(100 + i as u64);
+                    c.ymm[i] = telling(777 + i as u64);
+                }
+                c.reg[RSI] = DATA;
+            });
+        }
+        assert!(jit.stats.entered as usize >= programs.len());
+        // How long they are: an order of one register's elements is one of the
+        // host's instructions, or two, or three for a few; those it has are one.
+        let words = |code: &[u8]| translate(&guest(&[code, &[0x0f, 0x05]].concat(), &[]), CODE, false).unwrap().body as usize;
+        let none = words(&[0x0f, 0x28, 0xca]) - 1; // (movaps xmm1, xmm2)
+        let mut many = [0; 8];
+        for byte in 0..=255u8 {
+            many[words(&[0x66, 0x0f, 0x70, 0xca, byte]) - none] += 1;
+        }
+        assert_eq!(many, [0, 17, 194, 44, 1, 0, 0, 0], "pshufd by its instructions");
+        for byte in [0x00, 0x44, 0x4e, 0x50, 0x88, 0xa0, 0xb1, 0xdd, 0xe4, 0xee, 0xf5, 0xfa, 0xff, 0x39, 0x93] {
+            assert_eq!(words(&[0x66, 0x0f, 0x70, 0xca, byte]) - none, 1, "{byte:#x}");
+        }
+        for byte in 0..16u8 {
+            // blendps xmm1, xmm2: one put in of one or of two, or two put in.
+            let puts = [0, 1, 1, 1, 1, 2, 2, 2, 1, 2, 2, 2, 1, 2, 2, 1][byte as usize];
+            assert_eq!(words(&[0x66, 0x0f, 0x3a, 0x0c, 0xca, byte]) - none, puts, "{byte:#x}");
+        }
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
+    #[test]
+    fn what_a_comparison_has_looked_at_is_looked_at_once() {
+        // (R300.) A comparison of a kind that asks for numbers, with YMM1 (or its
+        // lower half) first, second or both; one of these; and another such, or an
+        // FMA with YMM1 for its addend. What is not a number comes into YMM1 by what
+        // is between, or is there from the start, in one element or in all; the
+        // second look is left out only where nothing has written what was looked at.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        // vcmppd (or vcmpps) reg, v, rm, kind.
+        let cmp = |pre: u8, long: bool, reg: u8, v: u8, rm: Result<u8, u8>, kind: u8| [vex3(1, pre, long, 0xc2, reg, v, rm), vec![kind]].concat();
+        let firsts = [cmp(1, true, 7, 1, Ok(2), 29), cmp(1, false, 7, 2, Ok(1), 8), cmp(1, true, 7, 1, Ok(1), 17), cmp(0, true, 7, 1, Ok(2), 30)];
+        let seconds = [
+            cmp(1, true, 5, 1, Ok(2), 29),
+            cmp(1, true, 5, 1, Err(96), 24),
+            cmp(1, false, 5, 2, Ok(1), 12),
+            cmp(1, true, 1, 1, Ok(1), 8),
+            cmp(0, true, 5, 1, Ok(2), 26),
+            vec![0xc4, 0xe2, 0xed, 0xb8, 0xcb], // vfmadd231pd ymm1, ymm2, ymm3
+        ];
+        let mut code = Vec::new();
+        let mut programs = Vec::new();
+        for first in &firsts {
+            for &(x, _) in WRITERS {
+                for second in &seconds {
+                    programs.push(CODE + code.len() as u64);
+                    code.extend([&first[..], x, second, &[0x0f, 0x05]].concat());
+                }
+            }
+        }
+        const BAD: u64 = 0x7ff8_0000_7fc0_0001;
+        let one = 1.0f64.to_bits();
+        let four = |mask: u8| [0, 1, 2, 3].map(|i| if mask >> i & 1 == 1 { BAD } else { one });
+        let mut m = guest(&code, &[]);
+        let mut jit = Jit::new(false, 1).unwrap();
+        for bad in [0u8, 1, 2, 4, 8, 15] {
+            for there in [0, bad] {
+                let data: Vec<u8> = [four(bad), four(bad), four(0), four(0)].concat().iter().flat_map(|w| w.to_le_bytes()).collect();
+                for &rip in &programs {
+                    m.write_bytes(DATA, &data).unwrap();
+                    both(&mut jit, &mut m, rip, &|c| {
+                        for r in 0..16 {
+                            let w = match r {
+                                1 => four(there),
+                                6 => four(bad),
+                                _ => [one; 4],
+                            };
+                            (c.xmm[2 * r], c.xmm[2 * r + 1], c.ymm[2 * r], c.ymm[2 * r + 1]) = (w[0], w[1], w[2], w[3]);
+                        }
+                        c.reg[RSI] = DATA;
+                        c.reg[crate::cpu::RAX] = BAD;
+                    });
+                }
+            }
+        }
+        assert!(jit.stats.entered as usize >= programs.len());
+        // How many looks there are.
+        let looks = |code: &[&[u8]]| checks_in(&[&code.concat()[..], &[0x0f, 0x05]].concat(), false);
+        let of = |x: &str| WRITERS.iter().find(|w| w.1 == x).unwrap().0;
+        for (name, whole, low) in [("nop", 1, 2), ("vmovapd ymm7, ymm1", 1, 2), ("vmovapd ymm1, ymm6", 2, 2), ("pinsrq xmm1, rax, 1", 2, 2), ("vinsertf128 ymm1, ymm1, xmm6, 1", 2, 2)] {
+            assert_eq!(looks(&[&firsts[0], of(name), &seconds[0]]), whole, "{name}");
+            assert_eq!(looks(&[&firsts[1], of(name), &seconds[0]]), low, "{name}");
+        }
+        // Singles are not doubles; memory is looked at each time; and a kind that is
+        // the host's looks at nothing.
+        assert_eq!(looks(&[&firsts[0], &seconds[4]]), 2);
+        assert_eq!(looks(&[&seconds[1], &seconds[1]]), 2);
+        assert_eq!(looks(&[&cmp(1, true, 7, 1, Ok(2), 13)]), 0);
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
+    #[test]
     fn a_table_is_looked_up_by_the_numbers_as_they_are() {
         // (R299.) vpermd ymm7, ymm1, ymm8; one of these; vpermd ymm5, ymm1, ymm9;
         // vpermps ymm3, ymm1, [rsi]; and the same with the last two into YMM1
@@ -8892,10 +9066,10 @@ mod tests {
             of(&[begun[0], begun[1], &lookup(0x36, 5, Ok(9)), &[0x0f, 0x05]]) - of(&[begun[0], begun[1], &[0x0f, 0x05]])
         };
         for x in ["nop", "add rax, 1", "vmovapd ymm7, ymm1", "vmovupd ymmword ptr [rsi + 64], ymm1", "movapd xmm7, xmm1"] {
-            assert!(words(x) <= 7, "{x}: {}", words(x));
+            assert!(words(x) <= 6, "{x}: {}", words(x));
         }
         for x in ["vmovapd ymm1, ymm6", "pinsrq xmm1, rax, 1", "vinsertf128 ymm1, ymm1, xmm6, 1", "vzeroupper", "movsd xmm1, qword ptr [rsi]"] {
-            assert!(words(x) >= 16, "{x}: {}", words(x));
+            assert!(words(x) >= 13, "{x}: {}", words(x));
         }
         crate::cpu::HASWELL_HERE.with(|h| h.set(false));
     }
