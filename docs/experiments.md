@@ -329,3 +329,4 @@ number passes the file's last, a new file is begun.
 - R297: at 256 bits one check for both halves, and none of what is known to be a number (2026-12-17)
 - R298: x86's "not a number" made in place (2026-12-17)
 - R299: the numbers of a table's elements made once, and no copies of upper halves (2026-12-17)
+- R300: the sort of singles: comparisons, choices, masks and lookups of 256 bits (2026-12-17)
