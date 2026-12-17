@@ -55,6 +55,11 @@ const VX: u8 = 19;
 /// and how many there are: v20 to v31.
 const KEPT: u8 = 20;
 const KEPT_MANY: u8 = 12;
+/// What may be kept in them, by its place in `Emit::kept`: the sixteen upper halves,
+/// and the numbers of bytes that a table is looked up by (R299).
+const KEPT_FOR: usize = 18;
+const BYTES_LOW: usize = 16;
+const BYTES_HIGH: usize = 17;
 
 /// Whether the host has Arm's AES instructions and its polynomial multiplication
 /// (one feature to Rust): asked once. Without them AES's four and PCLMULQDQ stay
@@ -1721,7 +1726,10 @@ struct Emit<'a> {
     /// that are in a register of the host's since (R264): which of v20 to v31, by
     /// the YMM register's number; and which of the twelve is given next. The
     /// CPU's record is as true as ever: these are only read.
-    kept: [Option<u8>; 16],
+    kept: [Option<u8>; KEPT_FOR],
+    /// The YMM register whose numbers of elements the two last of `kept` were made
+    /// of (R299, `bytes_of_elements`).
+    indexed: Option<u8>,
     keep_next: u8,
     /// The YMM registers (bit i for register i) whose upper halves this block has
     /// made nothing in the CPU's record and not written since (R290).
@@ -2344,15 +2352,16 @@ impl Emit<'_> {
         self.ins_start = end;
     }
 
-    /// What is known of the vector registers (`numbers`) after the host's
-    /// instructions from `start` to `end` (R297): nothing of those they may write,
-    /// but what the guest's instruction they are of has made.
+    /// What is known of the vector registers (`numbers`, and `indexed`) after the
+    /// host's instructions from `start` to `end` (R297): nothing of those they may
+    /// write, but what the guest's instruction they are of has made.
     fn still_numbers(&mut self, start: usize, end: usize) {
         let made = self.made.take();
-        if made.is_none() && self.numbers == [0; 16] {
+        if made.is_none() && self.numbers == [0; 16] && self.indexed.is_none() {
             return;
         }
         let written = self.w[start..end].iter().fold(0, |a, &w| a | may_write_vector(w));
+        self.indexed = self.indexed.filter(|&v| written >> v & 1 == 0);
         for (i, n) in self.numbers.iter_mut().enumerate() {
             if written >> i & 1 == 1 {
                 *n &= !(numbers_in(true, false) | numbers_in(false, false));
@@ -2765,7 +2774,7 @@ impl Emit<'_> {
         for i in 0..8 {
             self.put(a64::stp_q(V0, V0, T0, 32 * i));
         }
-        self.kept = [None; 16];
+        self.kept = [None; KEPT_FOR];
         self.nothing = 0xffff;
         self.mark_upper(false);
     }
@@ -2863,8 +2872,8 @@ impl Emit<'_> {
         }
         self.put(a64::dup_from(lane, V2, T2));
         if long {
-            self.upper(true, V0, v);
-            self.put(a64::vec3(shift, lane, V0, V0, V2));
+            let hv = self.upper_in(v);
+            self.put(a64::vec3(shift, lane, V0, hv, V2));
         }
         self.put(a64::vec3(shift, lane, reg, v, V2));
         if long {
@@ -2879,7 +2888,7 @@ impl Emit<'_> {
     /// memory here, where that of 128 bits reads eight.)
     fn ymm_pack_or_double(&mut self, ins: &Ins) {
         let (reg, v) = (ins.reg, ins.v);
-        let b = self.ymm_operand(ins.rm);
+        let (b, hb) = self.ymm_operand_in(ins.rm);
         match ins.op {
             0x112 | 0x116 => {
                 let half = |d: u8, s: u8| match (ins.op, ins.pre) {
@@ -2887,14 +2896,14 @@ impl Emit<'_> {
                     (0x112, _) => a64::vec3(V3::Trn1, Lane::S, d, s, s),
                     _ => a64::vec3(V3::Trn2, Lane::S, d, s, s),
                 };
-                self.put(half(V0, V2));
+                self.put(half(V0, hb));
                 self.put(half(reg, b));
                 self.upper(false, V0, reg);
             }
             // The conversions between 32-bit integers and singles (R282): the
             // upper half where it is, then the lower.
             0x15b => {
-                self.ints_and_singles(ins.pre, V2, V2, V0, VX);
+                self.ints_and_singles(ins.pre, V2, hb, V0, VX);
                 self.ints_and_singles(ins.pre, reg, b, V0, VX);
                 self.upper(false, V2, reg);
             }
@@ -2903,15 +2912,15 @@ impl Emit<'_> {
             // the byte of its own; of singles both halves are by the same byte.
             0x1c6 => {
                 let by = ins.imm as u32;
-                self.upper(true, V0, v);
+                let hv = self.upper_in(v);
                 if ins.pre == 1 {
-                    self.put(a64::ins_d(VX, 0, V0, by >> 2 & 1));
-                    self.put(a64::ins_d(VX, 1, V2, by >> 3 & 1));
+                    self.put(a64::ins_d(VX, 0, hv, by >> 2 & 1));
+                    self.put(a64::ins_d(VX, 1, hb, by >> 3 & 1));
                     self.put(a64::ins_d(V0, 0, v, by & 1));
                     self.put(a64::ins_d(V0, 1, b, by >> 1 & 1));
                 } else {
                     for i in 0..4 {
-                        self.put(a64::ins_s(VX, i, if i < 2 { V0 } else { V2 }, by >> (2 * i) & 3));
+                        self.put(a64::ins_s(VX, i, if i < 2 { hv } else { hb }, by >> (2 * i) & 3));
                     }
                     for i in 0..4 {
                         self.put(a64::ins_s(V0, i, if i < 2 { v } else { b }, by >> (2 * i) & 3));
@@ -2923,9 +2932,9 @@ impl Emit<'_> {
             op => {
                 let unsigned = matches!(op, 0x167 | 0x22b);
                 let lane = if matches!(op, 0x163 | 0x167) { Lane::B } else { Lane::H };
-                self.upper(true, V0, v);
-                self.put(a64::narrow(unsigned, false, lane, VX, V0));
-                self.put(a64::narrow(unsigned, true, lane, VX, V2));
+                let hv = self.upper_in(v);
+                self.put(a64::narrow(unsigned, false, lane, VX, hv));
+                self.put(a64::narrow(unsigned, true, lane, VX, hb));
                 self.put(a64::narrow(unsigned, false, lane, V0, v));
                 self.put(a64::narrow(unsigned, true, lane, V0, b));
                 self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
@@ -2997,8 +3006,8 @@ impl Emit<'_> {
             self.put(a64::vshift(VShift::Sshr, lane, V2, v, top));
             self.put(a64::vlogic(VLogic::And, V0, V0, V2));
             if ins.long {
-                self.upper(true, V2, v);
-                self.put(a64::vshift(VShift::Sshr, lane, V2, V2, top));
+                let hv = self.upper_in(v);
+                self.put(a64::vshift(VShift::Sshr, lane, V2, hv, top));
                 self.put(a64::vlogic(VLogic::And, V1, V1, V2));
                 self.upper(false, V1, reg);
                 self.mark_upper(true);
@@ -3017,9 +3026,7 @@ impl Emit<'_> {
             let (mask, from) = if h == 0 {
                 (v, reg)
             } else {
-                self.upper(true, V0, v);
-                self.upper(true, V1, reg);
-                (V0, V1)
+                (self.upper_in(v), self.upper_in(reg))
             };
             for q in 0..2 {
                 self.put(if q == 0 { a64::fmov_from_fp(true, T2, mask) } else { a64::high_to(T2, mask) });
@@ -3063,6 +3070,7 @@ impl Emit<'_> {
         if !load {
             self.nothing &= !(1 << i);
             self.numbers[i as usize] &= !(numbers_in(true, true) | numbers_in(false, true));
+            self.indexed = self.indexed.filter(|&v| v != i);
         }
         let off = offset_of!(Cpu, ymm) as i32 + 16 * i as i32;
         if a64::reaches_scaled(4, off as i64) {
@@ -3322,11 +3330,10 @@ impl Emit<'_> {
             _ => Lane::D,
         };
         let sign = (8 << lane as u32) - 1;
-        let b = self.ymm_operand(ins.rm);
-        self.upper(true, V0, by);
-        self.put(a64::vshift(VShift::Sshr, lane, V0, V0, sign));
-        self.upper(true, VX, v);
-        self.put(a64::bsl(V0, V2, VX));
+        let (b, hb) = self.ymm_operand_in(ins.rm);
+        let (h_by, hv) = (self.upper_in(by), self.upper_in(v));
+        self.put(a64::vshift(VShift::Sshr, lane, V0, h_by, sign));
+        self.put(a64::bsl(V0, hb, hv));
         self.put(a64::vshift(VShift::Sshr, lane, VX, by, sign));
         self.put(a64::bsl(VX, b, v));
         self.put(a64::vlogic(VLogic::Orr, reg, VX, VX));
@@ -3466,8 +3473,8 @@ impl Emit<'_> {
                 }
             } else {
                 if reg != v {
-                    self.upper(true, V0, v);
-                    self.upper(false, V0, reg);
+                    let hv = self.upper_in(v);
+                    self.upper(false, hv, reg);
                 }
                 if reg != b {
                     self.put(a64::vlogic(VLogic::Orr, reg, b, b));
@@ -3477,8 +3484,7 @@ impl Emit<'_> {
             // Out of it: to an XMM register, whose upper half is then nothing, or
             // to 128 bits of memory.
             let half = if high {
-                self.upper(true, V0, reg);
-                V0
+                self.upper_in(reg)
             } else {
                 reg
             };
@@ -3499,12 +3505,40 @@ impl Emit<'_> {
         self.mark_upper(true);
     }
 
+    /// The registers of the host's that hold the numbers of bytes for a lookup by
+    /// the numbers of elements of 32 bits in YMM register `v`, its lower half's and
+    /// its upper's (R268). A number's three bits, times four, are put in each byte
+    /// of its element (to the top and back down, then the even bytes and the even
+    /// pairs twice over), and 0 to 3 added: the numbers of the element's four
+    /// bytes. Once made they are kept with the upper halves (R299), and are good
+    /// until `v` is written or one of the two registers is taken for another.
+    fn bytes_of_elements(&mut self, v: u8) -> (u8, u8) {
+        if let (Some(i), Some(_), Some(_)) = (self.indexed, self.kept[BYTES_LOW], self.kept[BYTES_HIGH])
+            && i == v
+        {
+            return (self.keep(BYTES_LOW as u8), self.keep(BYTES_HIGH as u8));
+        }
+        let hv = self.upper_in(v);
+        let (low, high) = (self.keep(BYTES_LOW as u8), self.keep(BYTES_HIGH as u8));
+        self.constant(T0, 0x0302_0100);
+        self.put(a64::dup_from(Lane::S, VX, T0));
+        for (to, from) in [(high, hv), (low, v)] {
+            self.put(a64::vshift(VShift::Shl, Lane::S, to, from, 29));
+            self.put(a64::vshift(VShift::Ushr, Lane::S, to, to, 27));
+            self.put(a64::vec3(V3::Trn1, Lane::B, to, to, to));
+            self.put(a64::vec3(V3::Trn1, Lane::H, to, to, to));
+            self.put(a64::vec3(V3::Add, Lane::B, to, to, VX));
+        }
+        self.indexed = Some(v);
+        (low, high)
+    }
+
     /// The permutes across the halves (R268). What is read is all read before
     /// anything is written; the source's lower half is in a register (the
     /// guest's, or V1 from memory) and its upper in V2.
     fn ymm_across(&mut self, ins: &Ins) {
         let (reg, v) = (ins.reg, ins.v);
-        let b = self.ymm_operand(ins.rm);
+        let (b, hb) = self.ymm_operand_in(ins.rm);
         if ins.op >= 0x300 {
             // VPERMQ and VPERMPD: two bits of the byte for each element of 64
             // bits, the lowest first. The lower half is made in VX and the upper
@@ -3513,30 +3547,20 @@ impl Emit<'_> {
             for (to, bits) in [(VX, byte), (V0, byte >> 4)] {
                 for i in 0..2 {
                     let from = bits >> (2 * i) & 3;
-                    self.put(a64::ins_d(to, i as u32, if from < 2 { b } else { V2 }, from as u32 & 1));
+                    self.put(a64::ins_d(to, i as u32, if from < 2 { b } else { hb }, from as u32 & 1));
                 }
             }
             self.put(a64::vlogic(VLogic::Orr, reg, VX, VX));
         } else {
             // VPERMD and VPERMPS: the source's halves side by side in V1 and V2
-            // are the table of a TBL of two registers. A number's three bits,
-            // times four, are put in each byte of its element (to the top and
-            // back down, then the even bytes and the even pairs twice over), and
-            // 0 to 3 added: the numbers of the element's four bytes.
+            // are the table of a TBL of two registers, by the numbers of bytes.
             if b != V1 {
                 self.put(a64::vlogic(VLogic::Orr, V1, b, b));
+                self.put(a64::vlogic(VLogic::Orr, V2, hb, hb));
             }
-            self.constant(T0, 0x0302_0100);
-            self.put(a64::dup_from(Lane::S, VX, T0));
-            self.upper(true, V0, v);
-            for (to, from) in [(V0, V0), (reg, v)] {
-                self.put(a64::vshift(VShift::Shl, Lane::S, to, from, 29));
-                self.put(a64::vshift(VShift::Ushr, Lane::S, to, to, 27));
-                self.put(a64::vec3(V3::Trn1, Lane::B, to, to, to));
-                self.put(a64::vec3(V3::Trn1, Lane::H, to, to, to));
-                self.put(a64::vec3(V3::Add, Lane::B, to, to, VX));
-                self.put(a64::tbl2(to, V1, to));
-            }
+            let (low, high) = self.bytes_of_elements(v);
+            self.put(a64::tbl2(V0, V1, high));
+            self.put(a64::tbl2(reg, V1, low));
         }
         self.upper(false, V0, reg);
         self.mark_upper(true);
@@ -3549,7 +3573,7 @@ impl Emit<'_> {
         if ins.op == 0x305 {
             // Each half's two doubles, each either of that half's: two bits of
             // the byte a half, the lower bit for the lower double.
-            let b = self.ymm_operand(ins.rm);
+            let (b, hb) = self.ymm_operand_in(ins.rm);
             let pick = |d: u8, s: u8, bits: u8| match bits & 3 {
                 0 => Some(a64::vec3(V3::Zip1, Lane::D, d, s, s)),
                 1 => Some(a64::ext(d, s, s, 8)),
@@ -3559,7 +3583,7 @@ impl Emit<'_> {
             if let Some(word) = pick(reg, b, byte) {
                 self.put(word);
             }
-            if let Some(word) = pick(V2, V2, byte >> 2) {
+            if let Some(word) = pick(V2, hb, byte >> 2) {
                 self.put(word);
             }
             self.upper(false, V2, reg);
@@ -3570,24 +3594,24 @@ impl Emit<'_> {
             // asked for.
             let (low, high) = (byte & 0xf, byte >> 4);
             let asked = |h: u8| [low, high].iter().any(|s| s & 8 == 0 && s & 3 == h);
-            let b = match ins.rm {
-                Rm::Reg(s) => {
-                    if asked(3) {
-                        self.upper(true, V2, s);
-                    }
-                    s
-                }
-                Rm::Mem { .. } => self.ymm_operand(ins.rm),
+            let (b, hb) = match ins.rm {
+                Rm::Reg(s) if !asked(3) => (s, s),
+                rm => self.ymm_operand_in(rm),
             };
-            if asked(1) {
-                self.upper(true, V0, v);
-            }
+            let hv = if asked(1) { self.upper_in(v) } else { v };
             let half = |s: u8| match s & 3 {
                 0 => v,
-                1 => V0,
+                1 => hv,
                 2 => b,
-                _ => V2,
+                _ => hb,
             };
+            // What the lower half is to be, out of the way if it is the upper half
+            // of the register written (R299: it is read where it is kept).
+            let mut from = half(low);
+            if low & 8 == 0 && Some(from) == self.kept[reg as usize] {
+                self.put(a64::vlogic(VLogic::Orr, V0, from, from));
+                from = V0;
+            }
             // The upper half first, to the record: every register read is still
             // as it was.
             if high & 8 != 0 {
@@ -3598,8 +3622,8 @@ impl Emit<'_> {
             }
             if low & 8 != 0 {
                 self.put(a64::movi_16b(reg, 0));
-            } else if half(low) != reg {
-                self.put(a64::vlogic(VLogic::Orr, reg, half(low), half(low)));
+            } else if from != reg {
+                self.put(a64::vlogic(VLogic::Orr, reg, from, from));
             }
         }
         self.mark_upper(true);
@@ -3712,16 +3736,16 @@ impl Emit<'_> {
     /// host's own before anything is written.
     fn ymm_choice(&mut self, ins: &Ins, at: u64, n: usize) {
         let (reg, v, double) = (ins.reg, ins.v, if ins.op == 0x1c2 { ins.pre == 1 } else { ins.op == 0x30d });
-        let b = self.ymm_operand(ins.rm);
-        self.upper(true, V0, v);
+        let (b, hb) = self.ymm_operand_in(ins.rm);
+        let hv = self.upper_in(v);
         if ins.op == 0x1c2 {
-            self.compare_into(true, double, V0, VX, V0, V2, ins.imm as u8, at, n);
+            self.compare_into(true, double, V0, VX, hv, hb, ins.imm as u8, at, n);
             self.compare_into(true, double, V2, VX, v, b, ins.imm as u8, at, n);
             self.put(a64::vlogic(VLogic::Orr, reg, V2, V2));
             self.upper(false, V0, reg);
         } else {
             let byte = ins.imm as u8;
-            self.blend_into(double, VX, V0, V2, byte >> if double { 2 } else { 4 });
+            self.blend_into(double, VX, hv, hb, byte >> if double { 2 } else { 4 });
             self.blend_into(double, V2, v, b, byte);
             self.put(a64::vlogic(VLogic::Orr, reg, V2, V2));
             self.upper(false, VX, reg);
@@ -4987,7 +5011,7 @@ fn emptied<T>(v: &mut Vec<T>) -> Vec<T> {
 /// than one thread: every load and store of the guest's memory keeps x86's order
 /// between threads.
 pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &Refused, spare: &mut Spare) -> Option<Built> {
-    let mut e = Emit { w: emptied(&mut spare.words), marked: false, kept: [None; 16], keep_next: 0, nothing: 0, numbers: [0; 16], made: None, held: 0, ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), mends: emptied(&mut spare.mends), now: (0, 0), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, strict: strict(), plain: false, refused: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new), idle: Vec::new(), leaves: None };
+    let mut e = Emit { w: emptied(&mut spare.words), marked: false, kept: [None; KEPT_FOR], indexed: None, keep_next: 0, nothing: 0, numbers: [0; 16], made: None, held: 0, ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), mends: emptied(&mut spare.mends), now: (0, 0), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, strict: strict(), plain: false, refused: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new), idle: Vec::new(), leaves: None };
     let mut starts = emptied(&mut spare.starts);
     let mut taken: Vec<Taken> = Vec::new();
     let mut sse = false;
