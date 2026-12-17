@@ -1895,10 +1895,10 @@ fn run_reads(ins: &Ins) -> u16 {
     }
 }
 
-/// Whether the instruction the CPU is at is an FMA of every element that the host
-/// says an invalid operation of and x86 does not (R234, R301): nothing times
-/// infinity, and an addend that is not a number.
-pub fn says_invalid_alone(c: &Cpu, m: &Mem) -> bool {
+/// Whether the instruction the CPU is at is an FMA of every element that multiplies
+/// nothing and infinity (R301). With an addend that is not a number x86 says no
+/// invalid operation of it and the host does (R234); with another both do.
+pub fn multiplies_nothing_by_infinity(c: &Cpu, m: &Mem) -> bool {
     let (code, have) = m.code_at(c.rip);
     let Some(ins) = read(unsafe { std::slice::from_raw_parts(code, have) }, c.rip).filter(|ins| is_fma_packed(ins.op)) else { return false };
     let bytes = |i: u8| {
@@ -1919,15 +1919,15 @@ pub fn says_invalid_alone(c: &Cpu, m: &Mem) -> bool {
         }
     };
     let of = [bytes(ins.reg), bytes(ins.v), operand];
-    let (x, y, z) = fma_operands(ins.op);
+    let (x, y, _) = fma_operands(ins.op);
     let size = ins.size as usize / 8;
     (0..len).step_by(size).any(|at| {
         // (A single is the same question as a double.)
-        let [x, y, z] = [x, y, z].map(|i: usize| {
+        let [x, y] = [x, y].map(|i: usize| {
             let b = &of[i][at..at + size];
             if size == 8 { f64::from_le_bytes(b.try_into().unwrap()) } else { f32::from_le_bytes(b.try_into().unwrap()) as f64 }
         });
-        z.is_nan() && (x == 0.0 && y.is_infinite() || x.is_infinite() && y == 0.0)
+        x == 0.0 && y.is_infinite() || x.is_infinite() && y == 0.0
     })
 }
 

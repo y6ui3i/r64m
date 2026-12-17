@@ -834,7 +834,7 @@ impl Jit {
             let mut again = c.clone();
             cpu::settle(&mut again);
             for _ in 0..=back {
-                if translate::says_invalid_alone(&again, m) {
+                if translate::multiplies_nothing_by_infinity(&again, m) {
                     c.mxcsr &= !1;
                     break;
                 }
@@ -8800,10 +8800,14 @@ mod tests {
     /// A program for a run (R301): `n` instructions drawn from what may stand in one,
     /// of doubles for the most part or of singles, at 128 bits and 256, legacy ones
     /// between, every register written by some; and SYSCALL. One load, the `far`th
-    /// vector operand in memory, goes by R10, and the rest by RSI or RDI.
+    /// vector operand in memory, goes by R10, and the rest by RSI or RDI. Every other
+    /// program is as a matrix product's: what is summed up in twelve registers, and
+    /// the other four for what is multiplied, so that a run goes on and the upper
+    /// halves are more than there is room for.
     fn run_program(dice: &mut Dice, n: usize, double: bool, far: usize, legacy: bool) -> Vec<u8> {
         let mut code = Vec::new();
         let mut loads = 0;
+        let product = dice.roll(2) == 0;
         // An operand in memory at a multiple of 32, or a register.
         let mut operand = |dice: &mut Dice, often: usize| -> (u8, u8, Vec<u8>) {
             if dice.roll(often) != 0 {
@@ -8832,11 +8836,23 @@ mod tests {
             c
         };
         for _ in 0..n {
-            let (reg, v, long) = (dice.roll(16) as u8, dice.roll(16) as u8, dice.roll(4) != 0);
-            let double = double != (dice.roll(24) == 0);
+            let (mut reg, mut v, mut long) = (dice.roll(16) as u8, dice.roll(16) as u8, dice.roll(4) != 0);
+            let double = double != (dice.roll(if product { 200 } else { 24 }) == 0);
             let pp = double as u8;
             let old_one = legacy && dice.roll(3) == 0;
-            code.extend(match dice.roll(20) {
+            if product {
+                (v, long) = (dice.roll(4) as u8, long || dice.roll(8) != 0);
+                if dice.roll(4) != 0 {
+                    reg = 4 + dice.roll(12) as u8;
+                    code.extend(match old_one {
+                        true => old(if double { 0x66 } else { 0 }, &[0x58], reg, operand(dice, 4)),
+                        false => vex(2, 1, double, long, [0xb8u8, 0xb6, 0xbc, 0xba][dice.roll(4)], reg, v, operand(dice, 4)),
+                    });
+                    continue;
+                }
+                reg = dice.roll(4) as u8;
+            }
+            code.extend(match if product { 13 + dice.roll(7) } else { dice.roll(20) } {
                 // The FMAs, all twenty-four of them; the sums more often than the rest.
                 0..8 if !old_one => {
                     let op = [0x98u8, 0x96, 0x97, 0x9a, 0x9c, 0x9e, 0x98, 0x98][dice.roll(8)] + 0x10 * dice.roll(3) as u8;
@@ -8938,7 +8954,9 @@ mod tests {
                 let mut m = guest(&code, &data.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
                 let mut jit = Jit::new(exact, 1).unwrap();
                 jit.ordered = ordered;
-                for _ in 0..2 {
+                let mut before = 0;
+                for _ in 0..if bad.is_some() { 5 } else { 2 } {
+                    before = jit.stats.given_up;
                     both(&mut jit, &mut m, CODE, &|c| {
                         run_begins(c, double);
                         if let Some((at, what)) = bad.filter(|b| b.0 < 64) {
@@ -8946,7 +8964,9 @@ mod tests {
                         }
                     });
                 }
-                jit.stats.given_up
+                // What is given up is not begun again.
+                assert_eq!(jit.stats.given_up, before, "{code:02x?}");
+                before
             };
             let mut all = || {
                 let many = translate(&guest(&code, &[]), CODE, false).unwrap().runs.len();
@@ -8975,7 +8995,7 @@ mod tests {
         // after. And where something is, it goes on.
         crate::cpu::HASWELL_HERE.with(|h| h.set(true));
         let mut dice = Dice(0xfeed_beef_1234_5671);
-        let mut given_up = 0;
+        let (mut given_up, mut beside, mut refused) = (0, 0, 0);
         for which in 0..400 {
             let (double, legacy, loose, ordered) = (which % 3 != 0, which % 4 == 0, which % 5 < 3, which % 7 == 0);
             let n = 6 + dice.roll(56);
@@ -9018,12 +9038,48 @@ mod tests {
                     given_up += jit.stats.given_up;
                 }
                 m.map(FAR, 4096, R | W).unwrap();
-                m.write_bytes(FAR, &data[..64]).unwrap();
+                m.write_bytes(FAR, &data[..256]).unwrap();
                 both(&mut Jit::new(false, 1).unwrap(), &mut m, CODE, &|c| run_begins(c, double));
+                // Beside a multiple of 16: a legacy operand there is a fault that
+                // the block looks for; and where memory is ordered the host refuses
+                // an element that lies across one (R271).
+                let begins = |c: &mut Cpu| {
+                    run_begins(c, double);
+                    c.reg[10] += 13;
+                };
+                if legacy && !loose {
+                    let (mut alone, mut c) = (Cpu::new(CODE, DATA + 4096), Cpu::new(CODE, DATA + 4096));
+                    begins(&mut alone);
+                    begins(&mut c);
+                    let want = loop {
+                        match cpu::step(&mut alone, &mut m) {
+                            Ok(Step::Syscall) => break None,
+                            Ok(Step::Next) => {}
+                            Err(stop) => break Some(stop),
+                        }
+                    };
+                    let mut jit = Jit::new(false, 1).unwrap();
+                    let got = match jit.run(&mut c, &mut m) {
+                        Event::Stop(stop) => Some(stop),
+                        _ => None,
+                    };
+                    cpu::settle(&mut c);
+                    c.rflags = alone.rflags;
+                    assert_eq!(got, want);
+                    assert_eq!(differs(&alone, &c, &[], &m), None, "{which}: {code:02x?}");
+                    beside += (want.is_some() && jit.stats.given_up > 0) as u32;
+                } else if !legacy {
+                    let mut jit = Jit::new(false, 1).unwrap();
+                    jit.ordered = true;
+                    for _ in 0..2 {
+                        both(&mut jit, &mut m, CODE, &begins);
+                    }
+                    refused += jit.stats.refused;
+                }
             };
             if loose { with_loose(&mut one) } else { one() }
         }
-        assert!(given_up > 200, "{given_up}");
+        assert!(given_up > 200 && beside > 5 && refused > 10, "{given_up} {beside} {refused}");
         crate::cpu::HASWELL_HERE.with(|h| h.set(false));
     }
 
@@ -9073,6 +9129,151 @@ mod tests {
                         assert_eq!(c.mxcsr & 1, (!addend) as u32 | before, "{op:x} {double} {bad} {lane}");
                     }
                 }
+            }
+        }
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
+    #[test]
+    fn a_run_given_up_leaves_the_cpu_as_the_run_found_it() {
+        // (R301.) A block left by its run's look, and nothing done since: the CPU is
+        // as the interpreter has it at the run's first instruction, the flags too
+        // (as RFLAGS had them; the run's own additions write others).
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let mut dice = Dice(0x0bad_cafe_0bad_cafe);
+        let (mut left, mut flags) = (0, 0);
+        for which in 0..300 {
+            let double = which % 3 != 0;
+            let n = 20 + dice.roll(40);
+            let code = run_program(&mut dice, n, double, usize::MAX, which % 4 == 0);
+            let data: Vec<u8> = (0..512).flat_map(|i| run_number(i, double).to_le_bytes()).collect();
+            let mut m = guest(&code, &data);
+            let mut jit = Jit::new(false, 1).unwrap();
+            assert!(jit.make(CODE, &mut m));
+            let begins = |c: &mut Cpu| {
+                run_begins(c, double);
+                for i in 0..64 {
+                    let to = if i < 32 { &mut c.xmm[i] } else { &mut c.ymm[i - 32] };
+                    if i % 8 == which % 8 {
+                        *to = if double { f64::NAN.to_bits() } else { f32::NAN.to_bits() as u64 };
+                    }
+                }
+            };
+            let Some(&run) = jit.blocks[0].runs.first() else { continue };
+            let mut c = Cpu::new(CODE, DATA + 4096);
+            begins(&mut c);
+            // (To its end, where nothing that is no number goes into a sum.)
+            let whole = jit.run_block(0, &mut c, &mut m).unwrap();
+            if whole || jit.stats.given_up == 0 || c.rip != jit.blocks[0].at(run.first as usize) {
+                continue;
+            }
+            let mut alone = Cpu::new(CODE, DATA + 4096);
+            begins(&mut alone);
+            for _ in 0..run.first {
+                cpu::step(&mut alone, &mut m).unwrap();
+            }
+            cpu::settle(&mut c);
+            // (What the run raised stays raised: it will raise it again.)
+            c.mxcsr = alone.mxcsr;
+            // (Before the run an addition whose flags are written over may have left
+            // none.)
+            if run.first > 0 {
+                c.rflags = alone.rflags;
+            }
+            assert_eq!(differs(&alone, &c, &[], &m), None, "{which}: {code:02x?}");
+            left += 1;
+            flags += (run.first == 0 && run.record) as u32;
+        }
+        assert!(left > 100 && flags > 20, "{left} {flags}");
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
+    #[test]
+    fn what_a_run_has_looked_at_is_known_and_no_more() {
+        // (R301.) Seven sums into XMM1 to XMM7; a store, which ends the run; and an
+        // FMA whose addend is one of them, in an element where nothing is multiplied
+        // by infinity. Where the addend there is not a number the host is not to be
+        // asked (R234), and that is so where the sums are legacy ones (the upper
+        // half is not theirs), and where they are of the other precision (a double
+        // that is a number, and half of it none as a single).
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let store = [0xc5u8, 0xfd, 0x11, 0x66, 0x40]; // vmovupd [rsi + 64], ymm4
+        let cases: [(bool, bool, u64); 3] = [
+            // Legacy sums of doubles, then an FMA of doubles at 256 bits.
+            (true, true, 0x7ff8_0000_0000_0011),
+            // Sums of doubles at 256 bits, then an FMA of singles.
+            (false, false, 0x3ff0_0000_7fc0_0011),
+            // And one of doubles: known, and a number.
+            (false, true, 0x3ff0_0000_7fc0_0011),
+        ];
+        for (legacy, double, odd) in cases {
+            let mut code = Vec::new();
+            for r in 1..8u8 {
+                code.extend(if legacy { vec![0x66, 0x41, 0x0f, 0x58, 0xc1 | r << 3] } else { vex3(1, 1, true, 0x58, r, r, Ok(9)) });
+            }
+            code.extend(store);
+            let mut fma = vex3(2, 1, true, 0xb8, 1, 10, Ok(11));
+            fma[2] |= (double as u8) << 7;
+            code.extend(fma);
+            code.extend([0x0f, 0x05]);
+            assert_eq!(translate(&guest(&code, &[]), CODE, false).unwrap().runs.len(), 1);
+            let mut m = guest(&code, &[0; 256]);
+            let mut jit = Jit::new(false, 1).unwrap();
+            both(&mut jit, &mut m, CODE, &|c| {
+                for i in 0..16 {
+                    for w in [2 * i, 2 * i + 1] {
+                        // YMM9 is nothing, so that the sums are what they were.
+                        let (low, high) = match i {
+                            1 => (if legacy { 1.0f64.to_bits() } else { odd }, odd),
+                            9 | 10 => (0, 0),
+                            11 if double => (f64::INFINITY.to_bits(), f64::INFINITY.to_bits()),
+                            11 => (0x7f80_0000_7f80_0000, 0x7f80_0000_7f80_0000),
+                            _ => (1.0f64.to_bits(), 1.0f64.to_bits()),
+                        };
+                        (c.xmm[w], c.ymm[w]) = (low, high);
+                    }
+                }
+                if legacy {
+                    // (Nothing invalid but where the addend is none.)
+                    (c.xmm[22], c.xmm[23]) = (0, 0);
+                }
+                c.reg[RSI] = DATA;
+            });
+            assert_eq!(jit.stats.given_up, 0);
+        }
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
+    #[test]
+    fn an_invalid_operation_before_a_run_is_not_the_runs_to_take_back() {
+        // (R301.) vcmpltpd ymm15, ymm14, ymm14, which is invalid where YMM14 is not a
+        // number and stays in generated code; and a run given up for an addend that
+        // is not a number, with nothing invalid in it. vmovupd [rsi + 64], ymm15 is
+        // between, or nothing.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        for between in [false, true] {
+            let mut code = vex3(1, 1, true, 0xc2, 15, 14, Ok(14));
+            code.push(1);
+            if between {
+                code.extend([0xc5, 0x7d, 0x11, 0x7e, 0x40]);
+            }
+            for r in 1..8u8 {
+                code.extend(vex3(1, 1, true, 0x58, r, r, Ok(9)));
+            }
+            code.extend([0x0f, 0x05]);
+            for (first, second) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut m = guest(&code, &[0; 256]);
+                let mut jit = Jit::new(false, 1).unwrap();
+                let c = both(&mut jit, &mut m, CODE, &|c| {
+                    run_begins(c, true);
+                    if first {
+                        c.ymm[2 * 14] = 0x7ff8_0000_0000_0011;
+                    }
+                    if second {
+                        c.ymm[2 * 5] = 0x7ff8_0000_0000_0011;
+                    }
+                });
+                assert_eq!((c.mxcsr & 1, jit.stats.given_up), (first as u32, second as u64));
             }
         }
         crate::cpu::HASWELL_HERE.with(|h| h.set(false));
