@@ -88,6 +88,15 @@ pub struct Cpu {
     /// of 16 from the record's beginning, which one load or store of 128 bits at
     /// a constant reaches: `the_upper_halves_are_at_a_multiple_of_sixteen`.)
     pub ymm: [u64; 32],
+    /// Where a run of packed operations puts aside, as it begins, what it will
+    /// write (R301): the lower halves of vector registers, each in its own place as
+    /// above; the general registers; and the flags' record. Only what the block
+    /// says of the run (`translate::Run`) is there, and only until the run has been
+    /// looked at. The second half of the first is for upper halves the run has made
+    /// and has no register for (those of before it are in `ymm` until its end).
+    pub aside: [u64; 64],
+    pub aside_reg: [u64; 16],
+    pub aside_rec: [u64; 3],
     /// A table of blocks as large as the thread's own with every place empty, which
     /// is its table while a signal waits (R224): every lookup then goes out to r64m.
     /// Written before generated code is gone into; zero where there is no table.
@@ -154,6 +163,9 @@ impl Cpu {
             kick: 0,
             no_table: 0,
             ymm: [0; 32],
+            aside: [0; 64],
+            aside_reg: [0; 16],
+            aside_rec: [0; 3],
             in_use: 0,
             partly: false,
         }

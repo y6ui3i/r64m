@@ -11,12 +11,12 @@
 //! the order of the keys; then the entries, in any order (R087: the old ones as
 //! they lay, the new ones after them).
 
-use super::translate::Built;
+use super::translate::{Built, Run};
 use crate::mem::Mem;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-const MAGIC: &[u8; 8] = b"r64mtc03";
+const MAGIC: &[u8; 8] = b"r64mtc04";
 
 /// The cache of this process: where its file is, and what the file held when the
 /// process began (mapped, never written; a rename by another leaves it as it was).
@@ -226,16 +226,17 @@ fn pieces(rip: u64, b: &Built, out: &mut Vec<(u64, u64)>) {
 
 /// An entry: end, seen (two words, the first above the second if none), then body
 /// and the counts of pieces, words, starts, pads and lookups, and where the far
-/// part begins; each piece (where, how long, its bytes); the words, starts, pads
-/// and lookups.
+/// part begins, and the count of runs (R301); each piece (where, how long, its
+/// bytes); the words, starts, pads, lookups and runs.
 pub(crate) fn read(e: &[u8], m: &Mem) -> Option<Built> {
     let (end, seen_lo, seen_hi) = (u64_at(e, 0)?, u64_at(e, 8)?, u64_at(e, 16)?);
     let (body, nr, nw, ns, np, nl) = (u32_at(e, 24)?, u32_at(e, 28)? as usize, u32_at(e, 32)? as usize, u32_at(e, 36)? as usize, u32_at(e, 40)? as usize, u32_at(e, 44)? as usize);
     let far = u32_at(e, 48)?;
+    let nrun = u32_at(e, 52)? as usize;
     if far as usize > nw {
         return None;
     }
-    let mut at = 52;
+    let mut at = 56;
     let mut now = Vec::new();
     for _ in 0..nr {
         let (from, len) = (u64_at(e, at)?, u32_at(e, at + 8)? as usize);
@@ -267,8 +268,15 @@ pub(crate) fn read(e: &[u8], m: &Mem) -> Option<Built> {
     for i in 0..nl {
         lookups.push(u32_at(e, at + 4 * i)?);
     }
+    at += 4 * nl;
+    let mut runs = Vec::with_capacity(nrun);
+    for i in 0..nrun {
+        let w: &[u8; 10] = e.get(at + 10 * i..at + 10 * i + 10)?.try_into().ok()?;
+        let of = |i: usize| u16::from_le_bytes([w[2 * i], w[2 * i + 1]]);
+        runs.push(Run { first: of(0), many: of(1), general: of(2), low: of(3), record: of(4) != 0 });
+    }
     let seen = (seen_lo <= seen_hi).then_some((seen_lo, seen_hi));
-    Some(Built { words, starts, end, seen, read: Vec::new(), pads, lookups, counted: None, body, far })
+    Some(Built { words, starts, end, seen, read: Vec::new(), pads, lookups, counted: None, body, far, runs })
 }
 
 /// Keeps a block just made at `rip`, to be written out as the process ends.
@@ -318,16 +326,17 @@ fn put(e: &mut Vec<u8>, pieces: &mut Vec<(u64, u64)>, rip: u64, b: &Built, m: &M
     self::pieces(rip, b, pieces);
     let guest: usize = pieces.iter().map(|&(from, to)| 12 + (to - from) as usize).sum();
     let (nw, nsp, nl) = (b.words.len(), b.starts.len() + b.pads.len(), b.lookups.len());
-    e.reserve(52 + guest + 4 * nw + 12 * nsp + 4 * nl);
+    e.reserve(56 + guest + 4 * nw + 12 * nsp + 4 * nl + 10 * b.runs.len());
     let (lo, hi) = b.seen.unwrap_or((1, 0));
-    let mut head = [0u8; 52];
+    let mut head = [0u8; 56];
     for (i, v) in [b.end, lo, hi].into_iter().enumerate() {
         head[8 * i..8 * i + 8].copy_from_slice(&v.to_le_bytes());
     }
     for (i, v) in [b.body, pieces.len() as u32, nw as u32, b.starts.len() as u32, b.pads.len() as u32, nl as u32].into_iter().enumerate() {
         head[24 + 4 * i..28 + 4 * i].copy_from_slice(&v.to_le_bytes());
     }
-    head[48..].copy_from_slice(&b.far.to_le_bytes());
+    head[48..52].copy_from_slice(&b.far.to_le_bytes());
+    head[52..].copy_from_slice(&(b.runs.len() as u32).to_le_bytes());
     e.extend_from_slice(&head);
     for &(from, to) in pieces.iter() {
         let len = (to - from) as usize;
@@ -357,6 +366,11 @@ fn put(e: &mut Vec<u8>, pieces: &mut Vec<(u64, u64)>, rip: u64, b: &Built, m: &M
     e.resize(at + 4 * nl, 0);
     for (d, l) in e[at..].chunks_exact_mut(4).zip(&b.lookups) {
         d.copy_from_slice(&l.to_le_bytes());
+    }
+    for r in &b.runs {
+        for v in [r.first, r.many, r.general, r.low, r.record as u16] {
+            e.extend_from_slice(&v.to_le_bytes());
+        }
     }
     true
 }
@@ -394,11 +408,12 @@ pub fn save() {
 /// How long the entry at the start of `e` is.
 fn entry_len(e: &[u8]) -> Option<usize> {
     let (nr, nw, ns, np, nl) = (u32_at(e, 28)? as usize, u32_at(e, 32)? as usize, u32_at(e, 36)? as usize, u32_at(e, 40)? as usize, u32_at(e, 44)? as usize);
-    let mut at = 52;
+    let nrun = u32_at(e, 52)? as usize;
+    let mut at = 56;
     for _ in 0..nr {
         at += 12 + u32_at(e, at + 8)? as usize;
     }
-    let len = at + 4 * nw + 12 * (ns + np) + 4 * nl;
+    let len = at + 4 * nw + 12 * (ns + np) + 4 * nl + 10 * nrun;
     (len <= e.len()).then_some(len)
 }
 
