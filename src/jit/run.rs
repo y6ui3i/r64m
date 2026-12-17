@@ -8500,10 +8500,10 @@ mod tests {
 
     #[test]
     fn a_result_that_is_not_a_number_is_made_in_place_or_left_to_the_interpreter() {
-        // subsd xmm1, xmm2 (made in place, R298) and subpd xmm1, xmm2 (left to
-        // the interpreter), each before a syscall.
-        for (pre, in_place) in [(0xf2u8, true), (0x66, false)] {
-            let code = [pre, 0x0f, 0x5c, 0xca, 0x0f, 0x05];
+        // subsd xmm1, xmm2 and subpd xmm1, xmm2 (made in place, R298 and R303) and
+        // haddpd xmm1, xmm2 (left to the interpreter), each before a syscall.
+        for (pre, op, in_place) in [(0xf2u8, 0x5c, true), (0x66, 0x5c, true), (0x66, 0x7c, false)] {
+            let code = [pre, 0x0f, op, 0xca, 0x0f, 0x05];
             for (a, b, want, in_block) in [
                 (3.0f64.to_bits(), 1.0f64.to_bits(), 2.0f64.to_bits(), 1),
                 // Infinity less infinity: x86's has the sign set, the host's has not.
@@ -8514,17 +8514,99 @@ mod tests {
                 let mut m = guest(&code, &[]);
                 let mut jit = Jit::new(true, 1).unwrap();
                 let c = both(&mut jit, &mut m, CODE, &|c| {
-                    c.xmm[2] = a;
-                    c.xmm[3] = 7;
-                    c.xmm[4] = b;
+                    // (The horizontal one takes the second from the first's own.)
+                    (c.xmm[2], c.xmm[3]) = if op == 0x7c { (a, b ^ 1 << 63) } else { (a, 7) };
+                    (c.xmm[4], c.xmm[5]) = (b, 7);
                 });
-                assert_eq!((c.xmm[2], c.xmm[3], c.steps), (want, 7, 2));
+                if op != 0x7c {
+                    // (The packed one takes 7 from 7 above.)
+                    assert_eq!((c.xmm[2], c.xmm[3]), (want, if pre == 0x66 { 0 } else { 7 }));
+                }
+                assert_eq!(c.steps, 2);
                 // The block was entered either way; where what is not a number leaves, it
                 // ran to its end only for the number.
                 let in_block = if in_place { 1 } else { in_block };
                 assert_eq!((jit.stats.entered, jit.stats.checked, jit.stats.in_blocks), (1, in_block, in_block));
             }
         }
+    }
+
+    #[test]
+    fn what_is_not_a_number_in_a_packed_result_is_made_as_x86_makes_it_without_leaving() {
+        // (R303.) ADD, SUB, MUL, DIV and SQRT of every element, of doubles and of
+        // singles, legacy and behind VEX at 128 bits and at 256, of registers every
+        // way they can be one, of the upper eight, and from memory; every two of
+        // twelve values in one element, and others beside them in the rest, so that
+        // each element is mended by itself. Held to the interpreter, MXCSR too, and
+        // no block is left for it.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let doubles: [u64; 12] = [
+            0, 1 << 63, 1.5f64.to_bits(), (-3.0f64).to_bits(), f64::INFINITY.to_bits(), f64::NEG_INFINITY.to_bits(), 1, 0x7fef_ffff_ffff_ffff,
+            0x7ff8_0000_0000_0011, 0xfff8_0000_0000_0012, 0x7ff0_0000_0000_0013, 0xfff4_0000_0000_0014,
+        ];
+        let singles: [u32; 12] = [
+            0, 1 << 31, 1.5f32.to_bits(), (-3.0f32).to_bits(), f32::INFINITY.to_bits(), f32::NEG_INFINITY.to_bits(), 1, 0x7f7f_ffff, 0x7fc0_0011, 0xffc0_0012, 0x7f80_0013,
+            0xffa0_0014,
+        ];
+        for double in [true, false] {
+            let pp = double as u8;
+            let mut code = Vec::new();
+            let mut programs = Vec::new();
+            for op in [0x58u8, 0x59, 0x5c, 0x5e, 0x51] {
+                // op xmm1, xmm2; xmm1, xmm1; xmm1, [rsi]; xmm9, xmm10.
+                let legacy: [&[u8]; 4] = [&[0x0f, op, 0xca], &[0x0f, op, 0xc9], &[0x0f, op, 0x0e], &[0x45, 0x0f, op, 0xca]];
+                for one in legacy {
+                    programs.push(CODE + code.len() as u64);
+                    if double {
+                        code.push(0x66);
+                    }
+                    code.extend(one);
+                    code.extend([0x0f, 0x05]);
+                }
+                for long in [false, true] {
+                    for (reg, v, rm) in [(3, 1, Ok(2)), (1, 1, Ok(2)), (2, 1, Ok(2)), (1, 1, Ok(1)), (3, 1, Err(0)), (1, 1, Err(0)), (11, 9, Ok(10))] {
+                        programs.push(CODE + code.len() as u64);
+                        // (A root has no first operand.)
+                        code.extend(vex3(1, pp, long, op, reg, if op == 0x51 { 0 } else { v }, rm));
+                        // What was made goes on into another: vmulpX ymm15, ymm<reg>, ymm14.
+                        code.extend(vex3(1, pp, true, 0x59, 15, reg, Ok(14)));
+                        code.extend([0x0f, 0x05]);
+                    }
+                }
+            }
+            let mut m = guest(&code, &[0; 64]);
+            for check in [true, false] {
+                let mut jit = Jit::new(check, 1).unwrap();
+                // (In a run they are looked at together, R301.)
+                jit.given_up = no_runs(&code);
+                for a in 0..12 {
+                    for b in 0..12 {
+                        // Element `e` of an operand whose first is `i`: the values in
+                        // turn, so that every element has two of its own.
+                        let of = |i: usize, e: usize| match double {
+                            true => doubles[(i + 5 * e) % 12],
+                            false => (singles[(i + 5 * e) % 12] as u64) | (singles[(i + 5 * e + 7) % 12] as u64) << 32,
+                        };
+                        let second: Vec<u8> = (0..4).flat_map(|e| of(b, e).to_le_bytes()).collect();
+                        m.write_bytes(DATA, &second).unwrap();
+                        for &rip in &programs {
+                            both(&mut jit, &mut m, rip, &|c| {
+                                for r in 0..16 {
+                                    let i = if r == 2 || r == 10 { b } else { a };
+                                    (c.xmm[2 * r], c.xmm[2 * r + 1], c.ymm[2 * r], c.ymm[2 * r + 1]) = (of(i, 0), of(i, 1), of(i, 2), of(i, 3));
+                                }
+                                let two = if double { 2.0f64.to_bits() } else { 2.0f32.to_bits() as u64 * 0x1_0000_0001 };
+                                (c.xmm[28], c.xmm[29], c.ymm[28], c.ymm[29]) = (two, two, two, two);
+                                c.reg[RSI] = DATA;
+                            });
+                        }
+                    }
+                }
+                assert!(jit.stats.entered as usize >= programs.len() * 144);
+                assert_eq!(jit.stats.left_for_interpreter, 0);
+            }
+        }
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
     }
 
     /// `op xmm<reg>, [rsi + disp]` (a legacy scalar instruction of `pre`).
@@ -9777,8 +9859,16 @@ mod tests {
             let x = between.iter().find(|b| b.1 == name).unwrap().0;
             checks_in(&[makers[maker], x, fmas[fma], &[0x0f, 0x05]].concat(), false) - checks_in(&[makers[maker], &[0x0f, 0x05]].concat(), false)
         };
-        for (maker, whole) in [(0, true), (1, false), (2, false), (3, true), (4, false), (5, true)] {
+        // (What a sum or a root makes is not known to be numbers since R303: what is
+        // none is made in place there. What an FMA makes is.)
+        for (maker, whole, known) in [(0, true, false), (1, false, false), (2, false, false), (3, true, true), (4, false, true), (5, true, false)] {
             for (fma, long) in [(0, true), (1, false), (2, true), (3, true), (4, true), (5, false)] {
+                if !known {
+                    for name in ["nop", "add rax, 1", "movapd xmm7, xmm1", "vmovupd ymmword ptr [rsi + 64], ymm1", "vmovapd ymm1, ymm6", "pinsrq xmm1, rax, 1"] {
+                        assert_eq!(count(maker, name, fma), 2, "{maker} {name} {fma}");
+                    }
+                    continue;
+                }
                 for name in ["nop", "add rax, 1", "movapd xmm7, xmm1", "movupd xmmword ptr [rsi + 64], xmm1", "vmovupd ymmword ptr [rsi + 64], ymm1", "movsd qword ptr [rsi + 64], xmm1", "prefetcht0 byte ptr [rsi]"] {
                     assert_eq!(count(maker, name, fma), if long && !whole { 2 } else { 1 }, "{maker} {name} {fma}");
                 }
