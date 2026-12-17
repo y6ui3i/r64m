@@ -3583,7 +3583,7 @@ impl Emit<'_> {
                 }
                 return;
             } else if run.owing >> i & 1 == 1 {
-                debug_assert!(run.spilled >> i & 1 == 1);
+                assert!(run.spilled >> i & 1 == 1, "an upper half a run let go of is read");
                 return self.aside_upper(true, rt, i);
             }
         }
@@ -5731,7 +5731,7 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
         };
         // A chain (R295): its first instruction has all its code, and the others
         // none, so that a fault is at the first. What it put off comes next.
-        if let Some(chain) = e.chain(&ins, at, MOST - starts.len(), refused).filter(|_| e.run.is_none()) {
+        if e.run.is_none() && let Some(chain) = e.chain(&ins, at, MOST - starts.len(), refused) {
             let n = starts.len();
             starts.push((e.w.len() as u32, at));
             e.refused = false;
