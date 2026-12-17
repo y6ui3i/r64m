@@ -257,6 +257,37 @@ pub fn may_write(w: u32) -> u32 {
     }
 }
 
+/// The guest's vector registers (the host's v0 to v15) a host instruction may
+/// write, as a mask: more than it does rather than fewer (R297).
+pub fn may_write_vector(w: u32) -> u16 {
+    let bit = |r: u32| (1u32 << (r & 31)) as u16;
+    if w >> 25 & 7 == 7 {
+        // What works on vectors and floats, but for FCMP and FCCMP, which have
+        // the flags to write and something else where Rd is.
+        return if w & 0xff20_fc07 == 0x1e20_2000 || w & 0xff20_0c00 == 0x1e20_0400 { 0 } else { bit(w) };
+    }
+    if w >> 25 & 5 != 4 || w >> 26 & 1 == 0 {
+        return 0;
+    }
+    let load = w >> 22 & 1 != 0;
+    match w >> 27 & 7 {
+        // A constant beside the code: always a load.
+        0b011 if w >> 24 & 1 == 0 => bit(w),
+        _ if !load => 0,
+        0b101 => bit(w) | bit(w >> 10),
+        0b111 | 0b011 => bit(w),
+        // Of one to four registers in a row.
+        _ => (0..4).map(|i| bit(w + i)).fold(0, |a, b| a | b),
+    }
+}
+
+/// What a block knows of a vector register (`Emit::numbers`): no element of its
+/// lower half, or of its upper, is other than a number, read as doubles or as
+/// singles.
+fn numbers_in(double: bool, upper: bool) -> u8 {
+    1 << (double as u8 | (upper as u8) << 1)
+}
+
 /// What `w` adds to register `r` if it is an ADD or a SUB of 64 bits of an
 /// immediate, not setting the flags, of the register to itself (R148).
 fn moved_by(w: u32, r: u8) -> Option<i64> {
@@ -1686,6 +1717,12 @@ struct Emit<'a> {
     /// The YMM registers (bit i for register i) whose upper halves this block has
     /// made nothing in the CPU's record and not written since (R290).
     nothing: u16,
+    /// The vector registers known to hold numbers alone, by `numbers_in` (R297): an
+    /// instruction before this one in the block made the register and found it so,
+    /// and nothing has written it since. And what the instruction being translated
+    /// makes so: the register and how much of it.
+    numbers: [u8; 16],
+    made: Option<(u8, u8)>,
     /// The kept registers this instruction reads or writes (bit i for v20 + i):
     /// none of them is taken for another upper half before the next instruction.
     held: u16,
@@ -2291,8 +2328,28 @@ impl Emit<'_> {
                 }
             }
         }
+        self.still_numbers(start, end);
         self.now = (at, n);
         self.ins_start = end;
+    }
+
+    /// What is known of the vector registers (`numbers`) after the host's
+    /// instructions from `start` to `end` (R297): nothing of those they may write,
+    /// but what the guest's instruction they are of has made.
+    fn still_numbers(&mut self, start: usize, end: usize) {
+        let made = self.made.take();
+        if made.is_none() && self.numbers == [0; 16] {
+            return;
+        }
+        let written = self.w[start..end].iter().fold(0, |a, &w| a | may_write_vector(w));
+        for (i, n) in self.numbers.iter_mut().enumerate() {
+            if written >> i & 1 == 1 {
+                *n &= !(numbers_in(true, false) | numbers_in(false, false));
+            }
+        }
+        if let Some((reg, what)) = made {
+            self.numbers[reg as usize] |= what;
+        }
     }
 
     /// Nothing is checked from here (a loop of the host's within an instruction).
@@ -2968,6 +3025,7 @@ impl Emit<'_> {
         // (R290: what is stored is no longer known to be nothing.)
         if !load {
             self.nothing &= !(1 << i);
+            self.numbers[i as usize] &= !(numbers_in(true, true) | numbers_in(false, true));
         }
         let off = offset_of!(Cpu, ymm) as i32 + 16 * i as i32;
         if a64::reaches_scaled(4, off as i64) {
@@ -3044,34 +3102,65 @@ impl Emit<'_> {
         }
     }
 
+    /// The same, its upper half where it is kept, to be read and not written
+    /// (R297): the registers of the two halves.
+    fn ymm_operand_in(&mut self, rm: Rm) -> (u8, u8) {
+        match rm {
+            Rm::Reg(s) => (s, self.upper_in(s)),
+            Rm::Mem { .. } => (self.ymm_operand(rm), V2),
+        }
+    }
+
+    /// The instruction is the interpreter's if any element of `a` or `b` is not a
+    /// number (R297: one look at both). `t` is to work in, and may be either.
+    fn both_numbers(&mut self, double: bool, t: u8, a: u8, b: u8, at: u64, n: usize) {
+        self.put(a64::vfmax(double, t, a, b));
+        self.one_of_numbers(double, t, t, at, n);
+    }
+
+    /// The same of one register.
+    fn one_of_numbers(&mut self, double: bool, t: u8, a: u8, at: u64, n: usize) {
+        self.put(a64::fmax_across(double, t, a));
+        self.put(a64::fcmp(double, t, t));
+        self.bail_if_unordered(at, n);
+    }
+
+    /// The two halves of YMM register `i`, made in the host's `low` and `high`,
+    /// written to it (R297); numbers all, as has been seen.
+    fn ymm_made(&mut self, double: bool, i: u8, low: u8, high: u8) {
+        self.put(a64::vlogic(VLogic::Orr, i, low, low));
+        let k = self.upper_out(i);
+        self.put(a64::vlogic(VLogic::Orr, k, high, high));
+        self.upper_put(i);
+        self.made = Some((i, numbers_in(double, false) | numbers_in(double, true)));
+    }
+
     /// The packed arithmetic of floats at 256 bits (R256): R255's on each half.
     /// Both halves are made in the host's own registers, and both are numbers in
     /// every element, before either is written: the way out to the interpreter
     /// leaves nothing changed.
     fn ymm_float(&mut self, ins: &Ins, at: u64, n: usize) {
         let (reg, v, double) = (ins.reg, ins.v, ins.pre == 1);
-        let b = self.ymm_operand(ins.rm);
+        let (b, hb) = self.ymm_operand_in(ins.rm);
+        // (The square root has the operand alone.)
+        let hv = if ins.op == 0x151 { hb } else { self.upper_in(v) };
         match ins.op {
             // The smaller and the larger: the upper halves into VX, then the lower
             // into V0.
             0x15d | 0x15f => {
-                self.upper(true, V0, v);
                 let smaller = ins.op == 0x15d;
-                let (more, less) = if smaller { (V2, V0) } else { (V0, V2) };
+                let (more, less) = if smaller { (hb, hv) } else { (hv, hb) };
                 self.put(a64::vfcm(Fcm::Gt, double, VX, more, less));
-                self.put(a64::bsl(VX, V0, V2));
+                self.put(a64::bsl(VX, hv, hb));
                 let (more, less) = if smaller { (b, v) } else { (v, b) };
                 self.put(a64::vfcm(Fcm::Gt, double, V0, more, less));
                 self.put(a64::bsl(V0, v, b));
                 self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
                 self.upper(false, VX, reg);
             }
-            // The rest: the upper halves into V0, the lower into V2. (The square
-            // root has the operand alone.)
+            // The rest: the upper halves into V0, the lower into V2 (which is the
+            // operand's upper half until then, if it came from memory).
             op => {
-                if op != 0x151 {
-                    self.upper(true, V0, v);
-                }
                 let one = |d: u8, x: u8, y: u8| match op {
                     0x151 => a64::vfsqrt(double, d, y),
                     0x158 => a64::vfp(double, Fp::Add, d, x, y),
@@ -3079,15 +3168,10 @@ impl Emit<'_> {
                     0x15c => a64::vfp(double, Fp::Sub, d, x, y),
                     _ => a64::vfp(double, Fp::Div, d, x, y),
                 };
-                self.put(one(V0, V0, V2));
+                self.put(one(V0, hv, hb));
                 self.put(one(V2, v, b));
-                for made in [V2, V0] {
-                    self.put(a64::fmax_across(double, VX, made));
-                    self.put(a64::fcmp(double, VX, VX));
-                    self.bail_if_unordered(at, n);
-                }
-                self.put(a64::vlogic(VLogic::Orr, reg, V2, V2));
-                self.upper(false, V0, reg);
+                self.both_numbers(double, VX, V0, V2, at, n);
+                self.ymm_made(double, reg, V2, V0);
             }
         }
         self.mark_upper(true);
@@ -3096,14 +3180,8 @@ impl Emit<'_> {
     /// The addend of an FMA of every element (R258), `z`, into the host's `acc`
     /// (which may be `z`), with `t` to work in: as it is, or with its sign turned
     /// in the elements whose bit of `turned` is set (bit 0 the even ones, bit 1
-    /// the odd), for the forms that take the addend off. Before it, as R248: an
-    /// addend that is not a number in any element is the interpreter's, before the
-    /// host is asked (of nothing times infinity and such an addend the host says
-    /// an invalid operation, and x86 does not: R234).
-    fn fma_addend(&mut self, double: bool, turned: u8, acc: u8, z: u8, t: u8, at: u64, n: usize) {
-        self.put(a64::fmax_across(double, t, z));
-        self.put(a64::fcmp(double, t, t));
-        self.bail_if_unordered(at, n);
+    /// the odd), for the forms that take the addend off.
+    fn fma_addend(&mut self, double: bool, turned: u8, acc: u8, z: u8, t: u8) {
         match turned {
             0 => {
                 if acc != z {
@@ -3126,16 +3204,6 @@ impl Emit<'_> {
                 }
             }
         }
-    }
-
-    /// The product of `x` and `y` added to the addend in `acc`, or with `minus`
-    /// taken off it, rounded once in every element; and what is made is a number
-    /// in every element, or the instruction is the interpreter's.
-    fn fma_made(&mut self, double: bool, minus: bool, acc: u8, x: u8, y: u8, t: u8, at: u64, n: usize) {
-        self.put(a64::vfmla(double, minus, acc, x, y));
-        self.put(a64::fmax_across(double, t, acc));
-        self.put(a64::fcmp(double, t, t));
-        self.bail_if_unordered(at, n);
     }
 
     /// The FMAs of every element (R258), at 128 bits and at 256: the host's FMLA
@@ -3161,41 +3229,49 @@ impl Emit<'_> {
             0xc => (true, 0),
             _ => (true, 3),
         };
+        // As R248, an addend that is not a number in any element is the
+        // interpreter's before the host is asked (of nothing times infinity and
+        // such an addend the host says an invalid operation, and x86 does not:
+        // R234). Not looked at where it is known to be numbers alone: the register,
+        // if it is one, was made so in this block (R297).
+        let addend = match (z, ins.rm) {
+            (0, _) => Some(reg),
+            (1, _) => Some(v),
+            (_, Rm::Reg(s)) => Some(s),
+            _ => None,
+        };
+        let known = addend.map_or(0, |r| self.numbers[r as usize]);
+        let known = |upper: bool| known & numbers_in(double, upper) != 0;
         if !ins.long {
             let c = self.fsrc(ins.rm, FpSize::Q);
             let of = [reg, v, c];
-            self.fma_addend(double, turned, V0, of[z], V2, at, n);
-            self.fma_made(double, minus, V0, of[x], of[y], V2, at, n);
+            if !known(false) {
+                self.one_of_numbers(double, V2, of[z], at, n);
+            }
+            self.fma_addend(double, turned, V0, of[z], V2);
+            self.put(a64::vfmla(double, minus, V0, of[x], of[y]));
+            self.one_of_numbers(double, V2, V0, at, n);
             self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+            self.made = Some((reg, numbers_in(double, false)));
             return;
         }
-        let b = self.ymm_operand(ins.rm);
+        let (b, hb) = self.ymm_operand_in(ins.rm);
         let low = [reg, v, b];
-        // The upper halves: the operand's is in V2. Where it is the addend, the
-        // sum is made there, and the other two are read after the addend is
-        // ready (V0 is what it is worked in); else the addend is read into V0
-        // and the other of the two multiplied into VX.
-        let upper = if z == 2 {
-            self.fma_addend(double, turned, V2, V2, V0, at, n);
-            self.upper(true, V0, low[x]);
-            self.upper(true, VX, low[y]);
-            self.fma_made(double, minus, V2, V0, VX, V0, at, n);
-            V2
-        } else {
-            self.upper(true, V0, low[z]);
-            self.fma_addend(double, turned, V0, V0, VX, at, n);
-            let other = if x == 2 { y } else { x };
-            self.upper(true, VX, low[other]);
-            let (hx, hy) = if x == 2 { (V2, VX) } else { (VX, V2) };
-            self.fma_made(double, minus, V0, hx, hy, VX, at, n);
-            V0
-        };
-        // The lower halves, into the one of V0 and V2 that is free now.
-        let lower = if upper == V2 { V0 } else { V2 };
-        self.fma_addend(double, turned, lower, low[z], VX, at, n);
-        self.fma_made(double, minus, lower, low[x], low[y], VX, at, n);
-        self.put(a64::vlogic(VLogic::Orr, reg, lower, lower));
-        self.upper(false, upper, reg);
+        let high = [self.upper_in(reg), self.upper_in(v), hb];
+        match (known(false), known(true)) {
+            (false, false) => self.both_numbers(double, VX, low[z], high[z], at, n),
+            (false, true) => self.one_of_numbers(double, VX, low[z], at, n),
+            (true, false) => self.one_of_numbers(double, VX, high[z], at, n),
+            (true, true) => {}
+        }
+        // The upper halves into V0, then the lower into V2 (which is the operand's
+        // upper half until then, if it came from memory).
+        self.fma_addend(double, turned, V0, high[z], VX);
+        self.put(a64::vfmla(double, minus, V0, high[x], high[y]));
+        self.fma_addend(double, turned, V2, low[z], VX);
+        self.put(a64::vfmla(double, minus, V2, low[x], low[y]));
+        self.both_numbers(double, VX, V0, V2, at, n);
+        self.ymm_made(double, reg, V2, V0);
         self.mark_upper(true);
     }
 
@@ -3949,10 +4025,9 @@ impl Emit<'_> {
                     0x15c => a64::vfp(double, Fp::Sub, V0, v, b),
                     _ => a64::vfp(double, Fp::Div, V0, v, b),
                 });
-                self.put(a64::fmax_across(double, V2, V0));
-                self.put(a64::fcmp(double, V2, V2));
-                self.bail_if_unordered(at, n);
+                self.one_of_numbers(double, V2, V0, at, n);
                 self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+                self.made = Some((reg, numbers_in(double, false)));
             }
             // The packed smaller and larger (R255): where the first is smaller
             // (larger) it is taken, else the second, x86's rule for zeros and for
@@ -4874,7 +4949,7 @@ fn emptied<T>(v: &mut Vec<T>) -> Vec<T> {
 /// than one thread: every load and store of the guest's memory keeps x86's order
 /// between threads.
 pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &Refused, spare: &mut Spare) -> Option<Built> {
-    let mut e = Emit { w: emptied(&mut spare.words), marked: false, kept: [None; 16], keep_next: 0, nothing: 0, held: 0, ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), now: (0, 0), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, strict: strict(), plain: false, refused: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new), idle: Vec::new(), leaves: None };
+    let mut e = Emit { w: emptied(&mut spare.words), marked: false, kept: [None; 16], keep_next: 0, nothing: 0, numbers: [0; 16], made: None, held: 0, ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), now: (0, 0), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, strict: strict(), plain: false, refused: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new), idle: Vec::new(), leaves: None };
     let mut starts = emptied(&mut spare.starts);
     let mut taken: Vec<Taken> = Vec::new();
     let mut sse = false;

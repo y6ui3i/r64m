@@ -8691,6 +8691,225 @@ mod tests {
     }
 
     #[test]
+    fn what_is_known_to_be_a_number_is_one_still() {
+        // (R297.) An operation that leaves numbers alone in YMM1 (or in its lower
+        // half); one of these; and an FMA with YMM1 for its addend. The FMA's
+        // check of the addend is left out where YMM1 is known to hold numbers: if
+        // it is not so, nothing times infinity beside it says an invalid operation
+        // that x86 does not say (in an element where the addend is not a number).
+        let between: &[(&[u8], &str)] = &[
+            (&[0xc5, 0xfd, 0x28, 0xce][..], "vmovapd ymm1, ymm6"),
+            (&[0xc5, 0xf9, 0x28, 0xce][..], "vmovapd xmm1, xmm6"),
+            (&[0x66, 0x0f, 0x28, 0xce][..], "movapd xmm1, xmm6"),
+            (&[0xf2, 0x0f, 0x10, 0x0e][..], "movsd xmm1, qword ptr [rsi]"),
+            (&[0x66, 0x0f, 0x12, 0x0e][..], "movlpd xmm1, qword ptr [rsi]"),
+            (&[0x66, 0x0f, 0x16, 0x0e][..], "movhpd xmm1, qword ptr [rsi]"),
+            (&[0x0f, 0x12, 0xce][..], "movhlps xmm1, xmm6"),
+            (&[0x0f, 0x16, 0xce][..], "movlhps xmm1, xmm6"),
+            (&[0xf2, 0x0f, 0x10, 0xce][..], "movsd xmm1, xmm6"),
+            (&[0xc4, 0xe3, 0x75, 0x18, 0xce, 0x01][..], "vinsertf128 ymm1, ymm1, xmm6, 1"),
+            (&[0xc4, 0xe3, 0x75, 0x18, 0xce, 0x00][..], "vinsertf128 ymm1, ymm1, xmm6, 0"),
+            (&[0xc4, 0xe3, 0x75, 0x18, 0x0e, 0x01][..], "vinsertf128 ymm1, ymm1, xmmword ptr [rsi], 1"),
+            (&[0xc4, 0xe2, 0x7d, 0x19, 0x0e][..], "vbroadcastsd ymm1, qword ptr [rsi]"),
+            (&[0xc4, 0xe2, 0x7d, 0x1a, 0x0e][..], "vbroadcastf128 ymm1, xmmword ptr [rsi]"),
+            (&[0xc5, 0xfd, 0x10, 0x0e][..], "vmovupd ymm1, ymmword ptr [rsi]"),
+            (&[0xc5, 0xf9, 0x10, 0x0e][..], "vmovupd xmm1, xmmword ptr [rsi]"),
+            (&[0xc4, 0xe3, 0x4d, 0x06, 0xce, 0x01][..], "vperm2f128 ymm1, ymm6, ymm6, 1"),
+            (&[0xc4, 0xe3, 0x75, 0x06, 0xce, 0x20][..], "vperm2f128 ymm1, ymm1, ymm6, 0x20"),
+            (&[0xc4, 0xe3, 0x75, 0x06, 0xce, 0x30][..], "vperm2f128 ymm1, ymm1, ymm6, 0x30"),
+            (&[0xc5, 0xcd, 0x14, 0xce][..], "vunpcklpd ymm1, ymm6, ymm6"),
+            (&[0xc5, 0xcd, 0x15, 0xce][..], "vunpckhpd ymm1, ymm6, ymm6"),
+            (&[0xc5, 0xcd, 0x56, 0xce][..], "vorpd ymm1, ymm6, ymm6"),
+            (&[0xc5, 0xcd, 0x54, 0xce][..], "vandpd ymm1, ymm6, ymm6"),
+            (&[0xc5, 0xcd, 0xeb, 0xce][..], "vpor ymm1, ymm6, ymm6"),
+            (&[0x66, 0x0f, 0xeb, 0xce][..], "por xmm1, xmm6"),
+            (&[0xc4, 0xe3, 0x75, 0x0d, 0xce, 0x08][..], "vblendpd ymm1, ymm1, ymm6, 8"),
+            (&[0xc4, 0xe3, 0x75, 0x0d, 0xce, 0x01][..], "vblendpd ymm1, ymm1, ymm6, 1"),
+            (&[0xc4, 0xe3, 0x75, 0x4b, 0xce, 0x60][..], "vblendvpd ymm1, ymm1, ymm6, ymm6"),
+            (&[0xc4, 0xe3, 0xfd, 0x00, 0xce, 0x4e][..], "vpermq ymm1, ymm6, 0x4e"),
+            (&[0xc4, 0xe3, 0x7d, 0x05, 0xce, 0x05][..], "vpermilpd ymm1, ymm6, 5"),
+            (&[0xc5, 0xcd, 0xc6, 0xce, 0x05][..], "vshufpd ymm1, ymm6, ymm6, 5"),
+            (&[0xc5, 0xff, 0x12, 0xce][..], "vmovddup ymm1, ymm6"),
+            (&[0xc4, 0xe2, 0x4d, 0x2d, 0x0e][..], "vmaskmovpd ymm1, ymm6, ymmword ptr [rsi]"),
+            (&[0xc5, 0xfc, 0x5a, 0xce][..], "vcvtps2pd ymm1, xmm6"),
+            (&[0xc5, 0xf5, 0x73, 0xfe, 0x00][..], "vpslldq ymm1, ymm6, 0"),
+            (&[0x66, 0x48, 0x0f, 0x6e, 0xc8][..], "movq xmm1, rax"),
+            (&[0x66, 0x48, 0x0f, 0x3a, 0x22, 0xc8, 0x01][..], "pinsrq xmm1, rax, 1"),
+            (&[0xc5, 0x9d, 0xef, 0xce][..], "vpxor ymm1, ymm6, ymm12"),
+            (&[0xc5, 0xcd, 0x5f, 0xce][..], "vmaxpd ymm1, ymm6, ymm6"),
+            (&[0x66, 0x0f, 0x5f, 0xce][..], "maxpd xmm1, xmm6"),
+            (&[0xc4, 0xc1, 0x4d, 0x5c, 0xcc][..], "vsubpd ymm1, ymm6, ymm12"),
+            (&[0x66, 0x0f, 0x59, 0xcc][..], "mulpd xmm1, xmm4"),
+            (&[0xc5, 0xcb, 0x59, 0xcc][..], "vmulsd xmm1, xmm6, xmm4"),
+            (&[0xc4, 0xe3, 0xf1, 0x22, 0xc8, 0x00][..], "vpinsrq xmm1, xmm1, rax, 0"),
+            (&[0xc4, 0xe3, 0x4d, 0x0f, 0xce, 0x08][..], "vpalignr ymm1, ymm6, ymm6, 8"),
+            (&[0xc4, 0xe3, 0x7d, 0x19, 0xf1, 0x01][..], "vextractf128 xmm1, ymm6, 1"),
+            (&[0x66, 0x0f, 0x6d, 0xce][..], "punpckhqdq xmm1, xmm6"),
+            (&[0x66, 0x0f, 0xc6, 0xce, 0x01][..], "shufpd xmm1, xmm6, 1"),
+            (&[0x66, 0x0f, 0x70, 0xce, 0x4e][..], "pshufd xmm1, xmm6, 0x4e"),
+            (&[0xc5, 0x9d, 0xd4, 0xce][..], "vpaddq ymm1, ymm6, ymm12"),
+            (&[0xc5, 0xcd, 0x76, 0xce][..], "vpcmpeqd ymm1, ymm6, ymm6"),
+            (&[0xc5, 0xf5, 0x57, 0xc9][..], "vxorpd ymm1, ymm1, ymm1"),
+            (&[0xc5, 0xf8, 0x77][..], "vzeroupper"),
+            (&[0x90][..], "nop"),
+            (&[0x48, 0x83, 0xc0, 0x01][..], "add rax, 1"),
+            (&[0x66, 0x0f, 0x28, 0xf9][..], "movapd xmm7, xmm1"),
+            (&[0x66, 0x0f, 0x11, 0x4e, 0x40][..], "movupd xmmword ptr [rsi + 64], xmm1"),
+            (&[0xc5, 0xfd, 0x11, 0x4e, 0x40][..], "vmovupd ymmword ptr [rsi + 64], ymm1"),
+            (&[0xf2, 0x0f, 0x11, 0x4e, 0x40][..], "movsd qword ptr [rsi + 64], xmm1"),
+            (&[0xc5, 0xfd, 0x28, 0xf9][..], "vmovapd ymm7, ymm1"),
+            (&[0x0f, 0x18, 0x0e][..], "prefetcht0 byte ptr [rsi]"),
+            (&[0x66, 0x0f, 0x2e, 0xcc][..], "ucomisd xmm1, xmm4"),
+        ];
+        let makers: [&[u8]; 6] = [
+            &[0xc5, 0xdd, 0x58, 0xcd],       // vaddpd ymm1, ymm4, ymm5
+            &[0xc5, 0xd9, 0x58, 0xcd],       // vaddpd xmm1, xmm4, xmm5
+            &[0x66, 0x0f, 0x58, 0xcc],       // addpd xmm1, xmm4
+            &[0xc4, 0xe2, 0xdd, 0xa8, 0xcd], // vfmadd213pd ymm1, ymm4, ymm5
+            &[0xc4, 0xe2, 0xd9, 0xa8, 0xcd], // vfmadd213pd xmm1, xmm4, xmm5
+            &[0xc5, 0xfd, 0x51, 0xcc],       // vsqrtpd ymm1, ymm4
+        ];
+        let fmas: [&[u8]; 6] = [
+            &[0xc4, 0xe2, 0xed, 0xb8, 0xcb], // vfmadd231pd ymm1, ymm2, ymm3
+            &[0xc4, 0xe2, 0xe9, 0xb8, 0xcb], // vfmadd231pd xmm1, xmm2, xmm3
+            &[0xc4, 0xe2, 0xf5, 0x98, 0xd3], // vfmadd132pd ymm2, ymm1, ymm3
+            &[0xc4, 0xe2, 0xe5, 0xa8, 0xd1], // vfmadd213pd ymm2, ymm3, ymm1
+            &[0xc4, 0xe2, 0xe5, 0xa7, 0xd1], // vfmsubadd213pd ymm2, ymm3, ymm1
+            &[0xc4, 0xe2, 0xe1, 0xac, 0xd1], // vfnmadd213pd xmm2, xmm3, xmm1
+        ];
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        const BAD: u64 = 0xfff8_0000_0000_0001;
+        let one = 1.0f64.to_bits();
+        // Elements by a mask's bits: `there` where a bit is set, else `else_`.
+        let four = |mask: u8, there: u64, else_: u64| [0, 1, 2, 3].map(|i| if mask >> i & 1 == 1 { there } else { else_ });
+        let mut code = Vec::new();
+        let mut programs = Vec::new();
+        for maker in makers {
+            for &(x, name) in between {
+                for fma in fmas {
+                    programs.push((CODE + code.len() as u64, name));
+                    code.extend([maker, x, fma, &[0x0f, 0x05]].concat());
+                }
+            }
+        }
+        let mut m = guest(&code, &[]);
+        let mut jit = Jit::new(false, 1).unwrap();
+        for bad in [1u8, 2, 4, 8, 15] {
+            for invalid in [1u8, 2, 4, 8, 15] {
+                let data = [four(bad, BAD, one), four(bad, BAD, one)].concat();
+                for &(rip, _name) in &programs {
+                    m.write_bytes(DATA, &data.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+                    both(&mut jit, &mut m, rip, &|c| {
+                        let inf = f64::INFINITY.to_bits();
+                        for (r, w) in [(1, [one; 4]), (2, four(invalid, 0, one)), (3, four(invalid, inf, one)), (4, [one; 4]), (5, [one; 4]), (6, four(bad, BAD, one)), (12, [0; 4])] {
+                            (c.xmm[2 * r], c.xmm[2 * r + 1], c.ymm[2 * r], c.ymm[2 * r + 1]) = (w[0], w[1], w[2], w[3]);
+                        }
+                        c.reg[RSI] = DATA;
+                        c.reg[crate::cpu::RAX] = BAD;
+                    });
+                }
+            }
+        }
+        assert!(jit.stats.entered as usize >= programs.len());
+        // How many checks there are: those of the operation, one for what the FMA
+        // makes, and one for its addend where YMM1 (or the half of it that is not
+        // known) may hold something else by then.
+        let count = |maker: usize, name: &str, fma: usize| {
+            let x = between.iter().find(|b| b.1 == name).unwrap().0;
+            checks_in(&[makers[maker], x, fmas[fma], &[0x0f, 0x05]].concat(), false) - checks_in(&[makers[maker], &[0x0f, 0x05]].concat(), false)
+        };
+        for (maker, whole) in [(0, true), (1, false), (2, false), (3, true), (4, false), (5, true)] {
+            for (fma, long) in [(0, true), (1, false), (2, true), (3, true), (4, true), (5, false)] {
+                for name in ["nop", "add rax, 1", "movapd xmm7, xmm1", "movupd xmmword ptr [rsi + 64], xmm1", "vmovupd ymmword ptr [rsi + 64], ymm1", "movsd qword ptr [rsi + 64], xmm1", "prefetcht0 byte ptr [rsi]"] {
+                    assert_eq!(count(maker, name, fma), if long && !whole { 2 } else { 1 }, "{maker} {name} {fma}");
+                }
+                for name in ["vmovapd ymm1, ymm6", "movsd xmm1, qword ptr [rsi]", "pinsrq xmm1, rax, 1", "vbroadcastsd ymm1, qword ptr [rsi]", "vperm2f128 ymm1, ymm6, ymm6, 1"] {
+                    assert_eq!(count(maker, name, fma), 2, "{maker} {name} {fma}");
+                }
+                assert_eq!(count(maker, "vinsertf128 ymm1, ymm1, xmm6, 1", fma), if long { 2 } else { 1 });
+            }
+        }
+        // Numbers as doubles may be none as singles, and the other way: vaddpd
+        // ymm1, ymm9, ymm10 and vfmadd231ps ymm1, ymm2, ymm11; vaddps and
+        // vfmadd231pd ymm1, ymm2, ymm3.
+        let others: [&[u8]; 2] = [
+            &[0xc4, 0xc1, 0x35, 0x58, 0xca, 0xc4, 0xc2, 0x6d, 0xb8, 0xcb, 0x0f, 0x05],
+            &[0xc4, 0xc1, 0x34, 0x58, 0xca, 0xc4, 0xe2, 0xed, 0xb8, 0xcb, 0x0f, 0x05],
+        ];
+        for code in others {
+            assert_eq!(checks_in(code, false), 3);
+            let mut jit = Jit::new(false, 1).unwrap();
+            both(&mut jit, &mut guest(code, &[]), CODE, &|c| {
+                // (A double whose lower half is a quiet "not a number" of a single.)
+                let inf = f32::INFINITY.to_bits() as u64;
+                for (r, w) in [(2, 0u64), (3, 0), (9, 0x3ff0_0000_7fc0_0001), (10, 1 << 63), (11, inf)] {
+                    (c.xmm[2 * r], c.xmm[2 * r + 1], c.ymm[2 * r], c.ymm[2 * r + 1]) = (w, w, w, w);
+                }
+            });
+            assert!(jit.stats.entered >= 1);
+        }
+        // An addend from memory is looked at whatever is known of the register
+        // written: vaddpd ymm1, ymm2, ymm2; vfmadd213pd ymm1, ymm3, [rsi], of 256
+        // bits and of 128.
+        for last in [[0xc4u8, 0xe2, 0xe5, 0xa8, 0x0e], [0xc4, 0xe2, 0xe1, 0xa8, 0x0e]] {
+            let code = [&[0xc5u8, 0xed, 0x58, 0xca][..], &last, &[0x0f, 0x05]].concat();
+            assert_eq!(checks_in(&code, false), 3);
+            let quiet = 0x7ff8_0000_0000_0001u64.to_le_bytes().repeat(4);
+            let mut jit = Jit::new(false, 1).unwrap();
+            let c = both(&mut jit, &mut guest(&code, &quiet), CODE, &|c| {
+                let inf = f64::INFINITY.to_bits();
+                (c.xmm[6], c.xmm[7], c.ymm[6], c.ymm[7]) = (inf, inf, inf, inf);
+                c.reg[RSI] = DATA;
+            });
+            assert_eq!(c.mxcsr & 1, 0);
+            assert!(jit.stats.entered >= 1);
+        }
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
+    #[test]
+    fn what_a_host_instruction_may_write_of_the_guests_vectors() {
+        // (R297.) What the assembler gives for each, and the registers of v0 to v15
+        // it writes; more may be said, but not of these.
+        use translate::may_write_vector as of;
+        let exact = [
+            (a64::fp_mem_imm(a64::FpSize::Q, true, 3, 20, 16, true), 1 << 3),
+            (a64::fp_mem_imm(a64::FpSize::Q, false, 3, 20, 16, true), 0),
+            (a64::fp_mem_imm(a64::FpSize::D, true, 4, 20, 16, true), 1 << 4),
+            (a64::fp_mem_imm(a64::FpSize::S, false, 4, 20, 16, true), 0),
+            (0x3dc0_0060, 1),                // ldr q0, [x3]
+            (0x3cc1_0061, 1 << 1),           // ldur q1, [x3, #16]
+            (0x3c81_0061, 0),                // stur q1, [x3, #16]
+            (0x3ce5_6862, 1 << 2),           // ldr q2, [x3, x5]
+            (0x3ca5_6862, 0),                // str q2, [x3, x5]
+            (0xad40_1865, 1 << 5 | 1 << 6),  // ldp q5, q6, [x3]
+            (0xad00_1865, 0),                // stp q5, q6, [x3]
+            (0x9c00_0047, 1 << 7),           // ldr q7, 8
+            (0x9c80_0047, 1 << 7),           // ldr q7, -1048568
+            (0x4c40_2068, 0xf << 8),         // ld1 {v8.16b-v11.16b}, [x3]
+            (0x4c00_2068, 0),                // st1 {v8.16b-v11.16b}, [x3]
+            (0x4ddf_cc69, 0xf << 9),         // ld1r {v9.2d}, [x3], #8
+            (0x1dc0_0869, 1 << 9),           // ldapur q9, [x3]
+            (0x9e67_006a, 1 << 10),          // fmov d10, x3
+            (0x4e18_1c6b, 1 << 11),          // mov v11.d[1], x3
+            (0x9e62_006c, 1 << 12),          // scvtf d12, x3
+            (a64::fcmp(true, 19, 19), 0),
+            (a64::fcmp(false, 2, 2), 0),
+            (a64::fccmp(true, 2, 3, 0b0111, a64::Cond::Vc), 0),
+            (a64::vfmax(true, 19, 1, 2), 0), // a register of the block's own
+            (a64::vfmla(true, false, 13, 1, 2), 1 << 13),
+            (a64::vlogic(a64::VLogic::Orr, 15, 1, 1), 1 << 15),
+            (0x9100_4063, 0),                // add x3, x3, #16
+            (0xf940_0063, 0),                // ldr x3, [x3]
+            (0xa940_1063, 0),                // ldp x3, x4, [x3]
+            (0xc8df_fc63, 0),                // ldar x3, [x3]
+        ];
+        for (i, (w, want)) in exact.into_iter().enumerate() {
+            assert_eq!(of(w), want, "the {i}th, {w:08x}");
+        }
+    }
+
+    #[test]
     fn comparisons_of_floats_under_every_condition() {
         // ucomisd, comisd, ucomiss, comiss of xmm1 with xmm2 and with [rsi]; and
         // with XMM8 and XMM9.

@@ -553,6 +553,11 @@ pub fn fmax_across(double: bool, rd: u8, rn: u8) -> u32 {
     (if double { 0x7e70_f800 } else { 0x6e30_f800 }) | r(rn) << 5 | r(rd)
 }
 
+/// The larger of each two elements, not a number if either is not (FMAX; R297).
+pub fn vfmax(double: bool, rd: u8, rn: u8, rm: u8) -> u32 {
+    0x4e20_f400 | ty(double) | r(rm) << 16 | r(rn) << 5 | r(rd)
+}
+
 /// Four 32-bit integers as singles (SCVTF), rounded as the host is set to; and
 /// four singles as integers, cut off toward zero (FCVTZS): what does not fit is the
 /// largest or the smallest integer and what is not a number is zero, as of one
@@ -969,6 +974,8 @@ mod tests {
     fn the_bits_are_the_assemblers() {
         let cases: &[(u32, u32, &str)] = &[
             (movz(true, 5, 0x1234, 0), 0xd2824685, "movz x5, #0x1234"),
+            (vfmax(true, 19, 16, 18), 0x4e72f613, "fmax v19.2d, v16.2d, v18.2d"),
+            (vfmax(false, 3, 4, 5), 0x4e25f483, "fmax v3.4s, v4.4s, v5.4s"),
             // (clang -march=armv8.3-a, 2026-11-26.)
             (casal(true, 25, 3, 17), 0xc8f9fe23, "casal x25, x3, [x17]"),
             (DMB_ISH, 0xd5033bbf, "dmb ish"),
@@ -1384,7 +1391,7 @@ mod tests {
         for (ours, theirs, name) in cases {
             assert_eq!(ours, theirs, "{name}: {ours:08x}, the assembler {theirs:08x}");
         }
-        assert_eq!(cases.len(), 401);
+        assert_eq!(cases.len(), 403);
     }
 
     #[test]
