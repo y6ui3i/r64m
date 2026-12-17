@@ -281,6 +281,15 @@ pub fn may_write_vector(w: u32) -> u16 {
     }
 }
 
+/// A check of what a scalar operation made, whose jump goes to `Emit::mend` (R298):
+/// where the jump is, the precision, the first operand and the second.
+struct Mend {
+    jump: usize,
+    double: bool,
+    a: Option<u8>,
+    b: u8,
+}
+
 /// What a block knows of a vector register (`Emit::numbers`): no element of its
 /// lower half, or of its upper, is other than a number, read as doubles or as
 /// singles.
@@ -1753,6 +1762,8 @@ struct Emit<'a> {
     /// the conditional jump to each is, the instruction it leaves to the interpreter,
     /// and how many of the block's instructions came before that one.
     bails: Vec<(usize, u64, usize)>,
+    /// The checks whose jump goes to `mend` (R298).
+    mends: Vec<Mend>,
     /// The instruction being translated: where it is, and how many of the block
     /// came before it (for a way out to the interpreter from inside it).
     now: (u64, usize),
@@ -2554,6 +2565,32 @@ impl Emit<'_> {
     fn bail_if_unordered(&mut self, at: u64, n: usize) {
         self.bails.push((self.w.len(), at, n));
         self.put(a64::b_cond(Cond::Vs, 0));
+    }
+
+    /// A jump, if what the host's operation made in V0 is not a number, to code
+    /// beside the block that makes it x86's, and comes back to the word after the
+    /// jump (R298). `a` is the first operand (a root has none) and `b` the second:
+    /// registers that still hold what they did.
+    fn mend_if_unordered(&mut self, double: bool, a: Option<u8>, b: u8) {
+        self.mends.push(Mend { jump: self.w.len(), double, a, b });
+        self.put(a64::b_cond(Cond::Vs, 0));
+    }
+
+    /// That code. What is not a number is, by x86's rule, the first operand if it
+    /// is none, else the second if it is none, made quiet; else what was asked is
+    /// invalid, and it is the quiet one with the sign set that carries nothing (the
+    /// host's own has the sign clear). Which of two the host took is not asked: a
+    /// signalling one goes before a quiet one there. What is invalid, a signalling
+    /// operand too, the host said when it made V0. The sum of one that is not a
+    /// number with itself is itself, made quiet.
+    fn mend(&mut self, m: &Mend) {
+        self.put(a64::vfneg(m.double, V0, V0));
+        for x in [Some(m.b), m.a].into_iter().flatten() {
+            self.put(a64::fcmp(m.double, x, x));
+            self.put(a64::fcsel(m.double, V0, x, V0, Cond::Vs));
+        }
+        self.put(a64::fp_arith(m.double, Fp::Add, V0, V0, V0));
+        self.put(a64::b(m.jump as i32 + 1 - self.w.len() as i32));
     }
 
     /// The chain that begins with `first`, the instruction at `at`, if one does, of
@@ -4041,8 +4078,8 @@ impl Emit<'_> {
                 self.put(a64::bsl(V0, v, b));
                 self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
             }
-            // The arithmetic of the low element: the host's, where what it makes is
-            // a number.
+            // The arithmetic of the low element: the host's, and where what it makes
+            // is not a number, x86's, made beside the block (R298).
             0x151 | 0x158 | 0x159 | 0x15c | 0x15e => {
                 let b = self.fsrc(ins.rm, low);
                 self.put(match ins.op {
@@ -4053,7 +4090,7 @@ impl Emit<'_> {
                     _ => a64::fp_arith(double, Fp::Div, V0, v, b),
                 });
                 self.put(a64::fcmp(double, V0, V0));
-                self.bail_if_unordered(at, n);
+                self.mend_if_unordered(double, (ins.op != 0x151).then_some(v), b);
                 self.merge_low(double, reg, v, V0);
             }
             // The FMAs of one number (R248): the host's, which round once as
@@ -4922,6 +4959,7 @@ pub struct Spare {
     pads: Vec<(u32, u64)>,
     lookups: Vec<u32>,
     bails: Vec<(usize, u64, usize)>,
+    mends: Vec<Mend>,
     checks: Vec<(usize, usize)>,
     outs: Vec<(usize, u64, bool)>,
     takens: Vec<(usize, usize)>,
@@ -4949,7 +4987,7 @@ fn emptied<T>(v: &mut Vec<T>) -> Vec<T> {
 /// than one thread: every load and store of the guest's memory keeps x86's order
 /// between threads.
 pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &Refused, spare: &mut Spare) -> Option<Built> {
-    let mut e = Emit { w: emptied(&mut spare.words), marked: false, kept: [None; 16], keep_next: 0, nothing: 0, numbers: [0; 16], made: None, held: 0, ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), now: (0, 0), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, strict: strict(), plain: false, refused: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new), idle: Vec::new(), leaves: None };
+    let mut e = Emit { w: emptied(&mut spare.words), marked: false, kept: [None; 16], keep_next: 0, nothing: 0, numbers: [0; 16], made: None, held: 0, ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), mends: emptied(&mut spare.mends), now: (0, 0), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, strict: strict(), plain: false, refused: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new), idle: Vec::new(), leaves: None };
     let mut starts = emptied(&mut spare.starts);
     let mut taken: Vec<Taken> = Vec::new();
     let mut sse = false;
@@ -5913,6 +5951,7 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
             e.outs.retain(|&(branch, _, _)| branch < before);
             e.lookups.retain(|&at| (at as usize) < before);
             e.bails.retain(|&(jump, _, _)| jump < before);
+            e.mends.retain(|m| m.jump < before);
             e.moves.retain(|&(start, _, _)| start < before);
             e.idle.retain(|&word| word < before);
             e.due = due_before;
@@ -5983,6 +6022,12 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
         e.w[jump] |= ((e.w.len() - jump) as u32 & 0x7_ffff) << 5;
         e.put(a64::nop());
     }
+    let mut mends = std::mem::take(&mut e.mends);
+    let near_mends = e.w.len();
+    for m in &mends {
+        e.w[m.jump] |= ((e.w.len() - m.jump) as u32 & 0x7_ffff) << 5;
+        e.put(a64::nop());
+    }
     // And the checks' ways out (R149): a load from an address no host has, which
     // names the instruction; the handler of faults keeps the address.
     let mut checks = std::mem::take(&mut e.checks);
@@ -6000,6 +6045,11 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
         e.bail_out(at, n);
     }
     spare.bails = bails;
+    for (i, m) in mends.drain(..).enumerate() {
+        e.w[near_mends + i] = a64::b((e.w.len() - near_mends - i) as i32);
+        e.mend(&m);
+    }
+    spare.mends = mends;
     // And what the ways out to constant addresses go to until they are joined.
     let mut outs = std::mem::take(&mut e.outs);
     for (branch, rip, on) in outs.drain(..) {
