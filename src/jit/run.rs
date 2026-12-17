@@ -8850,6 +8850,38 @@ mod tests {
     ];
 
     #[test]
+    fn a_store_is_the_interpreters_only_where_it_lies_across_two_pages() {
+        // (R300.) vmovups [rsi], ymm1 and the masked stores of 32 bytes and of 16, at
+        // every address about the end of a page and about the middle of one.
+        let stores: [(&[u8], u64); 3] = [
+            (&[0xc5, 0xfc, 0x11, 0x0e], 32),
+            (&[0xc4, 0xe2, 0x6d, 0x2e, 0x0e], 32), // vmaskmovps [rsi], ymm2, ymm1
+            (&[0xc4, 0xe2, 0x69, 0x2e, 0x0e], 16), // vmaskmovps [rsi], xmm2, xmm1
+        ];
+        for (store, bytes) in stores {
+            let mut m = guest(&[store, &[0x0f, 0x05]].concat(), &[]);
+            m.map(DATA + 4096, 8192, R | W).unwrap();
+            let mut jit = Jit::new(false, 1).unwrap();
+            let mut left = |at: u64| {
+                let before = jit.stats.left_for_interpreter;
+                both(&mut jit, &mut m, CODE, &|c| {
+                    (c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3]) = (telling(1), telling(2), telling(3), telling(4));
+                    (c.xmm[4], c.xmm[5], c.ymm[4], c.ymm[5]) = (u64::MAX, u64::MAX, u64::MAX, u64::MAX);
+                    c.reg[RSI] = DATA + at;
+                });
+                jit.stats.left_for_interpreter - before
+            };
+            let within = left(0);
+            for end in [2048u64, 4096, 6144, 8192] {
+                for at in end - 40..end + 4 {
+                    let across = at >> 12 != (at + bytes - 1) >> 12;
+                    assert_eq!(left(at), within + across as u64, "{store:02x?} at {at:#x}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_order_of_four_elements_and_every_blend() {
         // (R300.) PSHUFD, SHUFPS, SHUFPD, VPERMILPS, VPERMQ, BLENDPS, BLENDPD and
         // VPBLENDD by every byte, at both widths, the register written being none,
