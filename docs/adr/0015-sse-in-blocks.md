@@ -60,7 +60,9 @@ decision changes neither; both are named under "Not yet".
      (Since R298, 2026-12-17, the first of these is what is done for ADD, SUB, MUL,
      DIV and SQRT of one number: programs meet the case on purpose, with data whose
      missing values are no numbers and the logarithm of what is below nothing. The
-     dozen instructions stand beside the block, so what meets none pays nothing.)
+     dozen instructions stand beside the block, so what meets none pays nothing.
+     Since R303, 2026-12-18, for the same five of every element too, outside a run
+     (R301).)
    - What it costs: two host instructions an operation, the branch never taken. And
      the flags of the host are spent by the `fcmp`, so a guest comparison whose answer
      a later jump reads must not have arithmetic between; x86's arithmetic leaves

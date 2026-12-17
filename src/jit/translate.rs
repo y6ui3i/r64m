@@ -429,7 +429,8 @@ fn shuffle_words(d: u8, a: u8, b: u8, by: u8, t: u8) -> Vec<u32> {
     }
 }
 
-/// A check of what a scalar operation made, whose jump goes to `Emit::mend` (R298):
+/// A check of what an operation made, whose jump goes to `Emit::mend` (R298; R303
+/// of every element):
 /// where the jump is, the precision, the first operand and the second.
 struct Mend {
     jump: usize,
@@ -3781,9 +3782,9 @@ impl Emit<'_> {
     }
 
     /// The packed arithmetic of floats at 256 bits (R256): R255's on each half.
-    /// Both halves are made in the host's own registers, and both are numbers in
-    /// every element, before either is written: the way out to the interpreter
-    /// leaves nothing changed.
+    /// Both halves are made in the host's own registers before either is written,
+    /// so that the operands are whole where what is not a number is made x86's
+    /// (R303); in a run they are written at once (R301).
     fn ymm_float(&mut self, ins: &Ins, at: u64, n: usize) {
         let (reg, v, double) = (ins.reg, ins.v, ins.pre == 1);
         let (b, hb) = self.ymm_operand_in(ins.rm);
@@ -3798,8 +3799,7 @@ impl Emit<'_> {
                 self.smaller_into(double, smaller, reg, v, b);
                 self.upper_put(reg);
             }
-            // The rest: the upper halves into V0, the lower into V2 (which is the
-            // operand's upper half until then, if it came from memory).
+            // The rest: the upper halves into VX, the lower into V0.
             op => {
                 let one = |d: u8, x: u8, y: u8| match op {
                     0x151 => a64::vfsqrt(double, d, y),
@@ -4754,9 +4754,8 @@ impl Emit<'_> {
             }
             // VPBROADCASTB, W, D and Q (R242).
             op if is_broadcast(op) => self.broadcast(ins),
-            // The packed arithmetic (R255): the host's on the whole register, where
-            // every element of what it makes is a number; the largest of them is
-            // not one if any is not.
+            // The packed arithmetic (R255): the host's on the whole register. The
+            // largest of what it makes is not a number if any element is not.
             0x151 | 0x158 | 0x159 | 0x15c | 0x15e if pre < 2 => {
                 let double = pre == 1;
                 let b = self.fsrc(ins.rm, FpSize::Q);
