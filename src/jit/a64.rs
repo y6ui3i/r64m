@@ -342,6 +342,11 @@ pub fn tbz(rt: u8, bit: u32, words: i32) -> u32 {
     0x3600_0000 | (bit >> 5) << 31 | (bit & 31) << 19 | (words as u32 & 0x3fff) << 5 | r(rt)
 }
 
+/// A jump by `words` if bit `bit` of a register is set.
+pub fn tbnz(rt: u8, bit: u32, words: i32) -> u32 {
+    tbz(rt, bit, words) | 1 << 24
+}
+
 pub fn br(rn: u8) -> u32 {
     0xd61f_0000 | r(rn) << 5
 }
@@ -584,6 +589,16 @@ pub fn vnot(rd: u8, rn: u8) -> u32 {
 /// Each bit of `rd` from `rn` where `rd`'s was set, else from `rm` (BSL).
 pub fn bsl(rd: u8, rn: u8, rm: u8) -> u32 {
     0x6e60_1c00 | r(rm) << 16 | r(rn) << 5 | r(rd)
+}
+
+/// `rn` put into `rd` where `by`'s bits are set (BIT), the rest of `rd` left.
+pub fn bit(rd: u8, rn: u8, by: u8) -> u32 {
+    0x6ea0_1c00 | r(by) << 16 | r(rn) << 5 | r(rd)
+}
+
+/// `rn` put into `rd` where `by`'s bits are clear (BIF), the rest of `rd` left.
+pub fn bif(rd: u8, rn: u8, by: u8) -> u32 {
+    0x6ee0_1c00 | r(by) << 16 | r(rn) << 5 | r(rd)
 }
 
 /// The host's flags (N, Z, C, V) written from bits 31 to 28 of a general register.
@@ -1312,6 +1327,10 @@ mod tests {
             (fcm(Fcm::Gt, true, 16, 2, 1), 0x7ee1e450, "fcmgt d16, d2, d1"),
             (vnot(16, 16), 0x6e205a10, "mvn v16.16b, v16.16b"),
             (bsl(16, 17, 3), 0x6e631e30, "bsl v16.16b, v17.16b, v3.16b"),
+            // R300.
+            (bit(3, 17, 19), 0x6eb31e23, "bit v3.16b, v17.16b, v19.16b"),
+            (bif(20, 1, 19), 0x6ef31c34, "bif v20.16b, v1.16b, v19.16b"),
+            (tbnz(16, 12, 4), 0x37600090, "tbnz w16, #12, #16"),
             (mrs_fpsr(16), 0xd53b4430, "mrs x16, fpsr"),
             (msr_nzcv(16), 0xd51b4210, "msr nzcv, x16"),
             (msr_nzcv(2), 0xd51b4202, "msr nzcv, x2"),
@@ -1391,7 +1410,7 @@ mod tests {
         for (ours, theirs, name) in cases {
             assert_eq!(ours, theirs, "{name}: {ours:08x}, the assembler {theirs:08x}");
         }
-        assert_eq!(cases.len(), 403);
+        assert_eq!(cases.len(), 406);
     }
 
     #[test]

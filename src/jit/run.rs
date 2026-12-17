@@ -8850,6 +8850,76 @@ mod tests {
     ];
 
     #[test]
+    fn what_a_comparison_has_looked_at_is_looked_at_once() {
+        // (R300.) A comparison of a kind that asks for numbers, with YMM1 (or its
+        // lower half) first, second or both; one of these; and another such, or an
+        // FMA with YMM1 for its addend. What is not a number comes into YMM1 by what
+        // is between, or is there from the start, in one element or in all; the
+        // second look is left out only where nothing has written what was looked at.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        // vcmppd (or vcmpps) reg, v, rm, kind.
+        let cmp = |pre: u8, long: bool, reg: u8, v: u8, rm: Result<u8, u8>, kind: u8| [vex3(1, pre, long, 0xc2, reg, v, rm), vec![kind]].concat();
+        let firsts = [cmp(1, true, 7, 1, Ok(2), 29), cmp(1, false, 7, 2, Ok(1), 8), cmp(1, true, 7, 1, Ok(1), 17), cmp(0, true, 7, 1, Ok(2), 30)];
+        let seconds = [
+            cmp(1, true, 5, 1, Ok(2), 29),
+            cmp(1, true, 5, 1, Err(96), 24),
+            cmp(1, false, 5, 2, Ok(1), 12),
+            cmp(1, true, 1, 1, Ok(1), 8),
+            cmp(0, true, 5, 1, Ok(2), 26),
+            vec![0xc4, 0xe2, 0xed, 0xb8, 0xcb], // vfmadd231pd ymm1, ymm2, ymm3
+        ];
+        let mut code = Vec::new();
+        let mut programs = Vec::new();
+        for first in &firsts {
+            for &(x, _) in WRITERS {
+                for second in &seconds {
+                    programs.push(CODE + code.len() as u64);
+                    code.extend([&first[..], x, second, &[0x0f, 0x05]].concat());
+                }
+            }
+        }
+        const BAD: u64 = 0x7ff8_0000_7fc0_0001;
+        let one = 1.0f64.to_bits();
+        let four = |mask: u8| [0, 1, 2, 3].map(|i| if mask >> i & 1 == 1 { BAD } else { one });
+        let mut m = guest(&code, &[]);
+        let mut jit = Jit::new(false, 1).unwrap();
+        for bad in [0u8, 1, 2, 4, 8, 15] {
+            for there in [0, bad] {
+                let data: Vec<u8> = [four(bad), four(bad), four(0), four(0)].concat().iter().flat_map(|w| w.to_le_bytes()).collect();
+                for &rip in &programs {
+                    m.write_bytes(DATA, &data).unwrap();
+                    both(&mut jit, &mut m, rip, &|c| {
+                        for r in 0..16 {
+                            let w = match r {
+                                1 => four(there),
+                                6 => four(bad),
+                                _ => [one; 4],
+                            };
+                            (c.xmm[2 * r], c.xmm[2 * r + 1], c.ymm[2 * r], c.ymm[2 * r + 1]) = (w[0], w[1], w[2], w[3]);
+                        }
+                        c.reg[RSI] = DATA;
+                        c.reg[crate::cpu::RAX] = BAD;
+                    });
+                }
+            }
+        }
+        assert!(jit.stats.entered as usize >= programs.len());
+        // How many looks there are.
+        let looks = |code: &[&[u8]]| checks_in(&[&code.concat()[..], &[0x0f, 0x05]].concat(), false);
+        let of = |x: &str| WRITERS.iter().find(|w| w.1 == x).unwrap().0;
+        for (name, whole, low) in [("nop", 1, 2), ("vmovapd ymm7, ymm1", 1, 2), ("vmovapd ymm1, ymm6", 2, 2), ("pinsrq xmm1, rax, 1", 2, 2), ("vinsertf128 ymm1, ymm1, xmm6, 1", 2, 2)] {
+            assert_eq!(looks(&[&firsts[0], of(name), &seconds[0]]), whole, "{name}");
+            assert_eq!(looks(&[&firsts[1], of(name), &seconds[0]]), low, "{name}");
+        }
+        // Singles are not doubles; memory is looked at each time; and a kind that is
+        // the host's looks at nothing.
+        assert_eq!(looks(&[&firsts[0], &seconds[4]]), 2);
+        assert_eq!(looks(&[&seconds[1], &seconds[1]]), 2);
+        assert_eq!(looks(&[&cmp(1, true, 7, 1, Ok(2), 13)]), 0);
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
+    #[test]
     fn a_table_is_looked_up_by_the_numbers_as_they_are() {
         // (R299.) vpermd ymm7, ymm1, ymm8; one of these; vpermd ymm5, ymm1, ymm9;
         // vpermps ymm3, ymm1, [rsi]; and the same with the last two into YMM1
@@ -8892,10 +8962,10 @@ mod tests {
             of(&[begun[0], begun[1], &lookup(0x36, 5, Ok(9)), &[0x0f, 0x05]]) - of(&[begun[0], begun[1], &[0x0f, 0x05]])
         };
         for x in ["nop", "add rax, 1", "vmovapd ymm7, ymm1", "vmovupd ymmword ptr [rsi + 64], ymm1", "movapd xmm7, xmm1"] {
-            assert!(words(x) <= 7, "{x}: {}", words(x));
+            assert!(words(x) <= 6, "{x}: {}", words(x));
         }
         for x in ["vmovapd ymm1, ymm6", "pinsrq xmm1, rax, 1", "vinsertf128 ymm1, ymm1, xmm6, 1", "vzeroupper", "movsd xmm1, qword ptr [rsi]"] {
-            assert!(words(x) >= 16, "{x}: {}", words(x));
+            assert!(words(x) >= 13, "{x}: {}", words(x));
         }
         crate::cpu::HASWELL_HERE.with(|h| h.set(false));
     }
