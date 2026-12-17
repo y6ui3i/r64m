@@ -9250,11 +9250,13 @@ mod tests {
         // (R301.) Fifteen sums at 256 bits, more than there are registers for the
         // upper halves, so that some are read back for the look; and one element of
         // one sum that is not a number, each in its turn. The run is given up for
-        // every one of them, and for none without.
+        // every one of them, and for none without. In the second order the upper
+        // halves of YMM0 and YMM1, the first two looked at, are both read back.
         crate::cpu::HASWELL_HERE.with(|h| h.set(true));
-        for double in [true, false] {
+        let orders = [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1, 12, 13, 14]];
+        for (double, order) in [(true, orders[0]), (true, orders[1]), (false, orders[0]), (false, orders[1])] {
             let mut code = Vec::new();
-            for r in 0..15u8 {
+            for r in order {
                 code.extend(vex3(1, double as u8, true, 0x58, r, r, Ok(15)));
             }
             code.extend([0x0f, 0x05]);
