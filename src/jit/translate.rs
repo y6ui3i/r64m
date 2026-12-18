@@ -2413,13 +2413,19 @@ impl Emit<'_> {
             // The result alone: an addition to nothing has its sign and zero, and
             // neither carry nor overflow.
             REC_LOGIC => self.put(a64::arith(wide, false, true, a64::ZR, a64::ZR, REC_A, up)),
-            // The two numbers compared again (R273): the record is written only
-            // where both are numbers, and of numbers the host's comparison is
-            // UCOMIS's and COMIS's within a block.
+            // The two compared again (R273). Where either is not a number the flags
+            // are 0111, and that is asked of their bits (twice an operand with its
+            // sign off is above twice infinity), so that the host says nothing: the
+            // comparison said it, and it may have been taken back since (R304).
             REC_FLOAT => {
                 self.put(a64::fmov_to_fp(wide, V0, REC_A));
                 self.put(a64::fmov_to_fp(wide, V1, REC_B));
-                self.put(a64::fcmp(wide, V0, V1));
+                self.put(a64::movz(wide, T2, if wide { 0xffe0 } else { 0xff00 }, if wide { 48 } else { 16 }));
+                self.put(a64::lsl(wide, T0, REC_A, 1));
+                self.put(a64::lsl(wide, T1, REC_B, 1));
+                self.put(a64::arith(wide, true, true, a64::ZR, T0, T2, 0));
+                self.put(a64::ccmp(wide, T1, T2, 0b0010, Cond::Ls));
+                self.put(a64::fccmp(wide, V0, V1, 0b0111, Cond::Ls));
             }
             _ => {
                 // The first operand: as it is, or had back from the result.
@@ -4909,27 +4915,23 @@ impl Emit<'_> {
             // rule for numbers (R019).
             0x15d | 0x15f => {
                 let b = self.fsrc(ins.rm, low);
-                self.put(a64::fcmp(double, v, b));
                 // Of what is not a number x86 says it is an invalid operation, a
-                // quiet one too (R116): the interpreter's.
-                self.bail_if_unordered(at, n);
+                // quiet one too (R116), as the host's signalling comparison does;
+                // and it is the second that is taken then, as here (R304).
+                self.put(a64::fcmpe(double, v, b));
                 self.put(a64::fcsel(double, V0, v, b, if ins.op == 0x15d { Cond::Mi } else { Cond::Gt }));
                 self.merge_low(double, reg, v, V0);
             }
             // UCOMIS and COMIS (66h: doubles). The host's flags are the comparison's
-            // if both are numbers, else 0111: three instructions and no jump.
+            // if both are numbers, else 0111: two instructions and no jump. Of what
+            // is not a number UCOMIS says an invalid operation if it is a signalling
+            // one, and COMIS of any (R116): so do the host's two comparisons (R304).
             0x12e | 0x12f => {
                 written = None;
                 let double = pre == 1;
                 let b = self.fsrc(ins.rm, if double { FpSize::D } else { FpSize::S });
-                self.put(a64::fcmp(double, reg, reg));
-                self.put(a64::fccmp(double, b, b, 0b0111, Cond::Vc));
+                self.put(if ins.op == 0x12e { a64::fcmp(double, reg, b) } else { a64::fcmpe(double, reg, b) });
                 self.put(a64::fccmp(double, reg, b, 0b0111, Cond::Vc));
-                // Where one is not a number the instruction is the interpreter's:
-                // whether that is an invalid operation is x86's to say (any such for
-                // COMIS, a signalling one alone for UCOMIS; R116), and the host's
-                // quiet comparisons here do not say it so.
-                self.bail_if_unordered(at, n);
                 if !self.skip {
                     self.put(a64::fmov_from_fp(double, REC_A, reg));
                     self.put(a64::fmov_from_fp(double, REC_B, b));

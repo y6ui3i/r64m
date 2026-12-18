@@ -1701,16 +1701,23 @@ mod tests {
         // the flags begins a block every time.
         let ran: Vec<_> = jit.why.as_ref().unwrap().keys().filter(|k| k[..] != [0x0f, 0x05]).collect();
         assert!(ran.is_empty(), "the interpreter ran {ran:02x?}");
-        // With one that is not a number the comparison is the interpreter's and the
-        // flags are in RFLAGS: the block supposed a record of floats, and what
-        // asks is the interpreter's too. All as the interpreter has it; and the
-        // numbers after go on in blocks.
-        let nans: &[(f64, f64)] = &[(f64::NAN, 1.0), (1.0, f64::NAN), (f64::NAN, f64::NAN), (f64::from_bits(0x7ff4_0000_0000_0001), 1.0)];
+        // With one that is not a number too (R304): the comparison says what x86's
+        // says of it, a signalling one among them, and the flags made again are
+        // 0111, with nothing said a second time. All as the interpreter has it,
+        // MXCSR too, and no block is left.
+        let nans: &[(f64, f64)] = &[
+            (f64::NAN, 1.0),
+            (1.0, f64::NAN),
+            (f64::NAN, f64::NAN),
+            (f64::from_bits(0x7ff4_0000_0000_0001), 1.0),
+            (1.0, f64::from_bits(0xfff4_0000_0000_0001)),
+            (-f64::NAN, f64::from_bits(0x7ff4_0000_0000_0001)),
+            (f64::INFINITY, f64::NAN),
+        ];
         run(&mut jit, &mut m, nans);
-        let after = jit.stats.left_for_interpreter;
-        assert!(after > first);
+        assert_eq!(jit.stats.left_for_interpreter, first);
         run(&mut jit, &mut m, numbers);
-        assert_eq!(jit.stats.left_for_interpreter, after);
+        assert_eq!(jit.stats.left_for_interpreter, first);
         // What is not a number first: the blocks suppose no record, and with one
         // the instruction is the interpreter's. And each block checked as it is
         // made, numbers first.
@@ -1723,6 +1730,21 @@ mod tests {
         run(&mut jit, &mut m, numbers);
         run(&mut jit, &mut m, nans);
         assert!(jit.stats.checked as usize >= programs.len());
+        // What the comparison said of a signalling one is not said again where the
+        // flags are made again (R304): ucomisd xmm0, xmm1; ldmxcsr [rsi], which
+        // takes it back; jmp +0; jp taken; ... as above. Twice, so that the second
+        // block is one.
+        let code = [0x66, 0x0f, 0x2e, 0xc1, 0x0f, 0xae, 0x16, 0xeb, 0, 0x7a, 7, 0xba, 1, 0, 0, 0, 0xeb, 5, 0xba, 2, 0, 0, 0, 0x0f, 0x05];
+        let mut m = guest(&code, &0x1f80u32.to_le_bytes());
+        let mut jit = Jit::new(false, 1).unwrap();
+        for _ in 0..3 {
+            let c = both(&mut jit, &mut m, CODE, &|c: &mut Cpu| {
+                (c.xmm[0], c.xmm[2]) = (0x7ff4_0000_0000_0001, 1.0f64.to_bits());
+                c.reg[crate::cpu::RSI] = DATA;
+            });
+            assert_eq!((c.reg[RDX], c.mxcsr), (2, 0x1f80));
+        }
+        assert!(jit.stats.left_for_interpreter <= 1);
         // One jump reached from a comparison of doubles, of singles and of whole
         // numbers in turn: the block supposes the first's record.
         //   a: ucomisd xmm0, xmm1; jmp x   b: ucomiss xmm0, xmm1; jmp x   c: cmp eax, ebx; jmp x
@@ -8695,7 +8717,7 @@ mod tests {
             (vec![load(1, 0), mul(1, 8), mul(2, 8), add(1, 16)], 3, "another register's operation"),
             (vec![load(1, 0), mul(1, 8), add(1, 16), load(1, 24), mul(1, 8), add(1, 0)], 2, "two, one after the other"),
             (vec![load(1, 0), mul(1, 8), store(), add(1, 16), mul(1, 24)], 3, "a store between"),
-            (vec![load(1, 0), mul(1, 8), scalar_of_memory(0xf2, 0x5d, 1, 16), add(1, 24)], 3, "MINSD, which forgets"),
+            (vec![load(1, 0), mul(1, 8), scalar_of_memory(0xf2, 0x5d, 1, 16), add(1, 24)], 2, "MINSD, which forgets (and has no check since R304)"),
             (vec![load(1, 0), mul(1, 8), vec![0xf2, 0x0f, 0x51, 0xca], add(1, 24)], 3, "another's root"),
             (vec![load(1, 0), mul(1, 8), scalar_of_memory(0xf2, 0x51, 1, 16), add(1, 24)], 3, "memory's root"),
             (vec![load(1, 0), mul(1, 8), vec![0xf2, 0x0f, 0x51, 0xc9], vec![0xf2, 0x0f, 0x59, 0xc9]], 1, "its own root and its square"),
