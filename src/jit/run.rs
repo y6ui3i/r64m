@@ -1701,16 +1701,23 @@ mod tests {
         // the flags begins a block every time.
         let ran: Vec<_> = jit.why.as_ref().unwrap().keys().filter(|k| k[..] != [0x0f, 0x05]).collect();
         assert!(ran.is_empty(), "the interpreter ran {ran:02x?}");
-        // With one that is not a number the comparison is the interpreter's and the
-        // flags are in RFLAGS: the block supposed a record of floats, and what
-        // asks is the interpreter's too. All as the interpreter has it; and the
-        // numbers after go on in blocks.
-        let nans: &[(f64, f64)] = &[(f64::NAN, 1.0), (1.0, f64::NAN), (f64::NAN, f64::NAN), (f64::from_bits(0x7ff4_0000_0000_0001), 1.0)];
+        // With one that is not a number too (R304): the comparison says what x86's
+        // says of it, a signalling one among them, and the flags made again are
+        // 0111. All as the interpreter has it,
+        // MXCSR too, and no block is left.
+        let nans: &[(f64, f64)] = &[
+            (f64::NAN, 1.0),
+            (1.0, f64::NAN),
+            (f64::NAN, f64::NAN),
+            (f64::from_bits(0x7ff4_0000_0000_0001), 1.0),
+            (1.0, f64::from_bits(0xfff4_0000_0000_0001)),
+            (-f64::NAN, f64::from_bits(0x7ff4_0000_0000_0001)),
+            (f64::INFINITY, f64::NAN),
+        ];
         run(&mut jit, &mut m, nans);
-        let after = jit.stats.left_for_interpreter;
-        assert!(after > first);
+        assert_eq!(jit.stats.left_for_interpreter, first);
         run(&mut jit, &mut m, numbers);
-        assert_eq!(jit.stats.left_for_interpreter, after);
+        assert_eq!(jit.stats.left_for_interpreter, first);
         // What is not a number first: the blocks suppose no record, and with one
         // the instruction is the interpreter's. And each block checked as it is
         // made, numbers first.
@@ -8695,7 +8702,7 @@ mod tests {
             (vec![load(1, 0), mul(1, 8), mul(2, 8), add(1, 16)], 3, "another register's operation"),
             (vec![load(1, 0), mul(1, 8), add(1, 16), load(1, 24), mul(1, 8), add(1, 0)], 2, "two, one after the other"),
             (vec![load(1, 0), mul(1, 8), store(), add(1, 16), mul(1, 24)], 3, "a store between"),
-            (vec![load(1, 0), mul(1, 8), scalar_of_memory(0xf2, 0x5d, 1, 16), add(1, 24)], 3, "MINSD, which forgets"),
+            (vec![load(1, 0), mul(1, 8), scalar_of_memory(0xf2, 0x5d, 1, 16), add(1, 24)], 2, "MINSD, which forgets (and has no check since R304)"),
             (vec![load(1, 0), mul(1, 8), vec![0xf2, 0x0f, 0x51, 0xca], add(1, 24)], 3, "another's root"),
             (vec![load(1, 0), mul(1, 8), scalar_of_memory(0xf2, 0x51, 1, 16), add(1, 24)], 3, "memory's root"),
             (vec![load(1, 0), mul(1, 8), vec![0xf2, 0x0f, 0x51, 0xc9], vec![0xf2, 0x0f, 0x59, 0xc9]], 1, "its own root and its square"),

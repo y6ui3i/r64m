@@ -336,3 +336,4 @@ number passes the file's last, a new file is begun.
 - R301: one look for a whole run of packed operations (2026-12-17)
 - R302: data with what is not a number in it, counted (2026-12-17)
 - R303: x86's "not a number" made in place, in packed operations (2026-12-18)
+- R304: UCOMIS, COMIS and the scalar smaller and larger of what is not a number (2026-12-18)

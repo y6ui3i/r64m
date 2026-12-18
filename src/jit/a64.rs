@@ -621,6 +621,12 @@ pub fn fcmp(double: bool, rn: u8, rm: u8) -> u32 {
     0x1e20_2000 | ty(double) | r(rm) << 16 | r(rn) << 5
 }
 
+/// The same, which says an invalid operation of any operand that is not a number,
+/// where FCMP says it of a signalling one alone (FCMPE).
+pub fn fcmpe(double: bool, rn: u8, rm: u8) -> u32 {
+    fcmp(double, rn, rm) | 0x10
+}
+
 /// The same comparison if the condition holds; else the flags are `nzcv`.
 pub fn fccmp(double: bool, rn: u8, rm: u8, nzcv: u32, cond: Cond) -> u32 {
     0x1e20_0400 | ty(double) | r(rm) << 16 | (cond as u32) << 12 | r(rn) << 5 | nzcv
@@ -1204,6 +1210,7 @@ mod tests {
             (fp_mem(FpSize::D, false, 15, 20, 17), 0xfc316a8f, "str d15, [x20, x17]"),
             (fp_mem(FpSize::Q, false, 3, 20, 4), 0x3ca46a83, "str q3, [x20, x4]"),
             (ccmn_imm(false, 16, 1, 1, Cond::Vc), 0x3a417a01, "ccmn w16, #1, #1, vc"),
+            (fcmpe(true, 1, 2), 0x1e622030, "fcmpe d1, d2"),
             (ccmn_imm(true, 16, 1, 1, Cond::Vc), 0xba417a01, "ccmn x16, #1, #1, vc"),
             (vec3(V3::Add, Lane::B, 1, 1, 17), 0x4e318421, "add v1.16b, v1.16b, v17.16b"),
             (vec3(V3::Add, Lane::H, 1, 1, 2), 0x4e628421, "add v1.8h, v1.8h, v2.8h"),
@@ -1416,7 +1423,7 @@ mod tests {
         for (ours, theirs, name) in cases {
             assert_eq!(ours, theirs, "{name}: {ours:08x}, the assembler {theirs:08x}");
         }
-        assert_eq!(cases.len(), 407);
+        assert_eq!(cases.len(), 408);
     }
 
     #[test]
