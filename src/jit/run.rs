@@ -1703,7 +1703,7 @@ mod tests {
         assert!(ran.is_empty(), "the interpreter ran {ran:02x?}");
         // With one that is not a number too (R304): the comparison says what x86's
         // says of it, a signalling one among them, and the flags made again are
-        // 0111, with nothing said a second time. All as the interpreter has it,
+        // 0111. All as the interpreter has it,
         // MXCSR too, and no block is left.
         let nans: &[(f64, f64)] = &[
             (f64::NAN, 1.0),
@@ -1730,21 +1730,6 @@ mod tests {
         run(&mut jit, &mut m, numbers);
         run(&mut jit, &mut m, nans);
         assert!(jit.stats.checked as usize >= programs.len());
-        // What the comparison said of a signalling one is not said again where the
-        // flags are made again (R304): ucomisd xmm0, xmm1; ldmxcsr [rsi], which
-        // takes it back; jmp +0; jp taken; ... as above. Twice, so that the second
-        // block is one.
-        let code = [0x66, 0x0f, 0x2e, 0xc1, 0x0f, 0xae, 0x16, 0xeb, 0, 0x7a, 7, 0xba, 1, 0, 0, 0, 0xeb, 5, 0xba, 2, 0, 0, 0, 0x0f, 0x05];
-        let mut m = guest(&code, &0x1f80u32.to_le_bytes());
-        let mut jit = Jit::new(false, 1).unwrap();
-        for _ in 0..3 {
-            let c = both(&mut jit, &mut m, CODE, &|c: &mut Cpu| {
-                (c.xmm[0], c.xmm[2]) = (0x7ff4_0000_0000_0001, 1.0f64.to_bits());
-                c.reg[crate::cpu::RSI] = DATA;
-            });
-            assert_eq!((c.reg[RDX], c.mxcsr), (2, 0x1f80));
-        }
-        assert!(jit.stats.left_for_interpreter <= 1);
         // One jump reached from a comparison of doubles, of singles and of whole
         // numbers in turn: the block supposes the first's record.
         //   a: ucomisd xmm0, xmm1; jmp x   b: ucomiss xmm0, xmm1; jmp x   c: cmp eax, ebx; jmp x

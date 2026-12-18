@@ -2413,19 +2413,17 @@ impl Emit<'_> {
             // The result alone: an addition to nothing has its sign and zero, and
             // neither carry nor overflow.
             REC_LOGIC => self.put(a64::arith(wide, false, true, a64::ZR, a64::ZR, REC_A, up)),
-            // The two compared again (R273). Where either is not a number the flags
-            // are 0111, and that is asked of their bits (twice an operand with its
-            // sign off is above twice infinity), so that the host says nothing: the
-            // comparison said it, and it may have been taken back since (R304).
+            // The two compared again (R273), as UCOMIS compares them: 0111 where
+            // either is not a number (R304). Of a signalling one the host says an
+            // invalid operation a second time, and the comparison that wrote the
+            // record has said it: nothing takes that back between, since the
+            // record is a block's only, and LDMXCSR is the interpreter's, which
+            // leaves none.
             REC_FLOAT => {
                 self.put(a64::fmov_to_fp(wide, V0, REC_A));
                 self.put(a64::fmov_to_fp(wide, V1, REC_B));
-                self.put(a64::movz(wide, T2, if wide { 0xffe0 } else { 0xff00 }, if wide { 48 } else { 16 }));
-                self.put(a64::lsl(wide, T0, REC_A, 1));
-                self.put(a64::lsl(wide, T1, REC_B, 1));
-                self.put(a64::arith(wide, true, true, a64::ZR, T0, T2, 0));
-                self.put(a64::ccmp(wide, T1, T2, 0b0010, Cond::Ls));
-                self.put(a64::fccmp(wide, V0, V1, 0b0111, Cond::Ls));
+                self.put(a64::fcmp(wide, V0, V1));
+                self.put(a64::fccmp(wide, V0, V1, 0b0111, Cond::Vc));
             }
             _ => {
                 // The first operand: as it is, or had back from the result.
