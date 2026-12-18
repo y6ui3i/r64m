@@ -57,11 +57,13 @@ const KEPT: u8 = 20;
 const KEPT_MANY: u8 = 12;
 /// What may be kept in them, by its place in `Emit::kept`: the sixteen upper halves,
 /// and what a table is looked up by (R299).
-const KEPT_FOR: usize = 19;
+const KEPT_FOR: usize = 20;
 const BYTES_LOW: usize = 16;
 const BYTES_HIGH: usize = 17;
 /// The numbers 0 to 3 in the bytes of each element, which those are made with (R300).
 const BYTES_FROM: usize = 18;
+/// A register to work in, for an instruction that has the four others full (R303).
+const SPARE: usize = 19;
 
 /// Whether the host has Arm's AES instructions and its polynomial multiplication
 /// (one feature to Rust): asked once. Without them AES's four and PCLMULQDQ stay
@@ -427,13 +429,17 @@ fn shuffle_words(d: u8, a: u8, b: u8, by: u8, t: u8) -> Vec<u32> {
     }
 }
 
-/// A check of what a scalar operation made, whose jump goes to `Emit::mend` (R298):
+/// A check of what an operation made, whose jump goes to `Emit::mend` (R298; R303
+/// of every element):
 /// where the jump is, the precision, the first operand and the second.
 struct Mend {
     jump: usize,
     double: bool,
     a: Option<u8>,
     b: u8,
+    /// Of every element (R303): the register to work in, and the upper halves if
+    /// there are any, their result in VX (the lower halves' is in V0 then too).
+    packed: Option<(u8, Option<(Option<u8>, u8)>)>,
 }
 
 /// What a block knows of a vector register (`Emit::numbers`): no element of its
@@ -2863,7 +2869,7 @@ impl Emit<'_> {
     /// jump (R298). `a` is the first operand (a root has none) and `b` the second:
     /// registers that still hold what they did.
     fn mend_if_unordered(&mut self, double: bool, a: Option<u8>, b: u8) {
-        self.mends.push(Mend { jump: self.w.len(), double, a, b });
+        self.mends.push(Mend { jump: self.w.len(), double, a, b, packed: None });
         self.put(a64::b_cond(Cond::Vs, 0));
     }
 
@@ -2875,6 +2881,14 @@ impl Emit<'_> {
     /// operand too, the host said when it made V0. The sum of one that is not a
     /// number with itself is itself, made quiet.
     fn mend(&mut self, m: &Mend) {
+        if let Some((t, high)) = m.packed {
+            self.mend_packed(m.double, t, V0, m.a, m.b);
+            if let Some((a, b)) = high {
+                self.mend_packed(m.double, t, VX, a, b);
+            }
+            self.put(a64::b(m.jump as i32 + 1 - self.w.len() as i32));
+            return;
+        }
         self.put(a64::vfneg(m.double, V0, V0));
         for x in [Some(m.b), m.a].into_iter().flatten() {
             self.put(a64::fcmp(m.double, x, x));
@@ -2882,6 +2896,33 @@ impl Emit<'_> {
         }
         self.put(a64::fp_arith(m.double, Fp::Add, V0, V0, V0));
         self.put(a64::b(m.jump as i32 + 1 - self.w.len() as i32));
+    }
+
+    /// The same of every element of `d`, which the host's operation made of `a` and
+    /// `b` (R303), with `t` to work in. Every element that is not a number is given
+    /// the sign: those that are so by an invalid operation keep it. Then the second
+    /// operand's are put in where it is none, and the first's over them. The larger
+    /// of each with itself is itself, made quiet where it is not a number, and says
+    /// nothing that the operation has not said.
+    fn mend_packed(&mut self, double: bool, t: u8, d: u8, a: Option<u8>, b: u8) {
+        let lane = if double { Lane::D } else { Lane::S };
+        self.put(a64::vfcm(Fcm::Eq, double, t, d, d));
+        self.put(a64::vnot(t, t));
+        self.put(a64::vshift(VShift::Shl, lane, t, t, if double { 63 } else { 31 }));
+        self.put(a64::vlogic(VLogic::Orr, d, d, t));
+        for x in [Some(b), a].into_iter().flatten() {
+            self.put(a64::vfcm(Fcm::Eq, double, t, x, x));
+            self.put(a64::bif(d, x, t));
+        }
+        self.put(a64::vfmax(double, d, d, d));
+    }
+
+    /// A jump to that code, if an element of `of` is not a number.
+    fn mend_packed_if_unordered(&mut self, double: bool, t: u8, of: u8, low: (Option<u8>, u8), high: Option<(Option<u8>, u8)>) {
+        self.put(a64::fmax_across(double, t, of));
+        self.put(a64::fcmp(double, t, t));
+        self.mends.push(Mend { jump: self.w.len(), double, a: low.0, b: low.1, packed: Some((t, high)) });
+        self.put(a64::b_cond(Cond::Vs, 0));
     }
 
     /// The chain that begins with `first`, the instruction at `at`, if one does, of
@@ -3741,9 +3782,9 @@ impl Emit<'_> {
     }
 
     /// The packed arithmetic of floats at 256 bits (R256): R255's on each half.
-    /// Both halves are made in the host's own registers, and both are numbers in
-    /// every element, before either is written: the way out to the interpreter
-    /// leaves nothing changed.
+    /// Both halves are made in the host's own registers before either is written,
+    /// so that the operands are whole where what is not a number is made x86's
+    /// (R303); in a run they are written at once (R301).
     fn ymm_float(&mut self, ins: &Ins, at: u64, n: usize) {
         let (reg, v, double) = (ins.reg, ins.v, ins.pre == 1);
         let (b, hb) = self.ymm_operand_in(ins.rm);
@@ -3758,8 +3799,7 @@ impl Emit<'_> {
                 self.smaller_into(double, smaller, reg, v, b);
                 self.upper_put(reg);
             }
-            // The rest: the upper halves into V0, the lower into V2 (which is the
-            // operand's upper half until then, if it came from memory).
+            // The rest: the upper halves into VX, the lower into V0.
             op => {
                 let one = |d: u8, x: u8, y: u8| match op {
                     0x151 => a64::vfsqrt(double, d, y),
@@ -3776,10 +3816,22 @@ impl Emit<'_> {
                     self.mark_upper(true);
                     return;
                 }
-                self.put(one(V0, hv, hb));
-                self.put(one(V2, v, b));
-                self.both_numbers(double, VX, V0, V2, at, n);
-                self.ymm_made(double, reg, V2, V0);
+                // Outside a run what is not a number in either is made x86's beside
+                // the block (R303): the operands stay as they are until then.
+                let t = match ins.rm {
+                    Rm::Reg(_) => V1,
+                    Rm::Mem { .. } => self.keep(SPARE as u8),
+                };
+                let root = op == 0x151;
+                self.put(one(VX, hv, hb));
+                self.put(one(V0, v, b));
+                self.put(a64::vfmax(double, t, V0, VX));
+                self.mend_packed_if_unordered(double, t, t, ((!root).then_some(v), b), Some(((!root).then_some(hv), hb)));
+                self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+                let k = self.upper_out(reg);
+                self.put(a64::vlogic(VLogic::Orr, k, VX, VX));
+                self.upper_put(reg);
+                let _ = (at, n);
             }
         }
         self.mark_upper(true);
@@ -4702,9 +4754,8 @@ impl Emit<'_> {
             }
             // VPBROADCASTB, W, D and Q (R242).
             op if is_broadcast(op) => self.broadcast(ins),
-            // The packed arithmetic (R255): the host's on the whole register, where
-            // every element of what it makes is a number; the largest of them is
-            // not one if any is not.
+            // The packed arithmetic (R255): the host's on the whole register. The
+            // largest of what it makes is not a number if any element is not.
             0x151 | 0x158 | 0x159 | 0x15c | 0x15e if pre < 2 => {
                 let double = pre == 1;
                 let b = self.fsrc(ins.rm, FpSize::Q);
@@ -4717,9 +4768,9 @@ impl Emit<'_> {
                     _ => a64::vfp(double, Fp::Div, to, v, b),
                 });
                 if self.run.is_none() {
-                    self.one_of_numbers(double, V2, V0, at, n);
+                    // (R303: what is not a number is made x86's beside the block.)
+                    self.mend_packed_if_unordered(double, V2, V0, ((ins.op != 0x151).then_some(v), b), None);
                     self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
-                    self.made = Some((reg, numbers_in(double, false)));
                 }
             }
             // The packed smaller and larger (R255): where the first is smaller
