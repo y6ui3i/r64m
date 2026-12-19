@@ -916,11 +916,12 @@ fn sse_with(op: u16, pre: u8) -> bool {
 }
 
 /// Does this instruction's translation spend the host's flags without setting x86's:
-/// the arithmetic and the conversions, which test their result with them (ADR 0015,
-/// point 2), and the smaller and the larger, which are a comparison?
+/// the arithmetic and the conversion to an integer, which test their result with
+/// them (ADR 0015, point 2), and the smaller and the larger, which are a comparison?
+/// (Not the conversions between doubles and singles, which test nothing: R305.)
 /// (And a comparison of a kind that the host's does not make as x86's: R269.)
 fn sse_spends_flags(op: u16, imm: i64) -> bool {
-    matches!(op, 0x12c | 0x151 | 0x158..=0x15a | 0x15c..=0x15f | 0x17c | 0x1d0 | 0x308..=0x30b) || is_fma(op) || is_fma_packed(op) || op == 0x1c2 && !compares_as_the_hosts(imm as u8)
+    matches!(op, 0x12c | 0x151 | 0x158 | 0x159 | 0x15c..=0x15f | 0x17c | 0x1d0 | 0x308..=0x30b) || is_fma(op) || is_fma_packed(op) || op == 0x1c2 && !compares_as_the_hosts(imm as u8)
 }
 
 /// Is this kind of comparison of floats one that the host's instruction makes
@@ -4983,15 +4984,13 @@ impl Emit<'_> {
             }
             // CVTPS2PD and CVTPD2PS (R272): the two singles of the lower half
             // as doubles; the two doubles as singles in the lower half, the
-            // upper zero. Tested as the packed arithmetic is.
+            // upper zero. Not tested (R305): of what is not a number the host
+            // makes what x86 does, the sign kept, made quiet, and of what it
+            // carries the upper bits; and says of it what x86 does.
             0x15a if pre < 2 => {
                 let to_double = pre == 0;
                 let b = self.fsrc(ins.rm, if to_double { FpSize::D } else { FpSize::Q });
-                self.put(a64::vfcvt(to_double, V0, b));
-                self.put(a64::fmax_across(to_double, V2, V0));
-                self.put(a64::fcmp(to_double, V2, V2));
-                self.bail_if_unordered(at, n);
-                self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+                self.put(a64::vfcvt(to_double, reg, b));
             }
             // The roundings (R272): the host's, by the way the byte names (the
             // decoder let through those the host has), where what is made is a
@@ -5085,14 +5084,12 @@ impl Emit<'_> {
                 self.put(a64::narrow(unsigned, true, lane, V0, b));
                 self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
             }
-            // A single to a double (F3h) and a double to a single: the same test as
-            // the arithmetic's, since x86 makes what is not a number quiet its own way.
+            // A single to a double (F3h) and a double to a single. Not tested, as
+            // the packed ones are not (R305).
             0x15a => {
                 let to_double = pre == 2;
                 let b = self.fsrc(ins.rm, if to_double { FpSize::S } else { FpSize::D });
                 self.put(a64::fcvt(to_double, V0, b));
-                self.put(a64::fcmp(to_double, V0, V0));
-                self.bail_if_unordered(at, n);
                 self.merge_low(to_double, reg, v, V0);
             }
             // PABSB, PABSW, PABSD (R129): of the operand, into the register.

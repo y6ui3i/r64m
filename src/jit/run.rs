@@ -8539,6 +8539,51 @@ mod tests {
     }
 
     #[test]
+    fn what_is_not_a_number_is_made_a_single_or_a_double_without_leaving() {
+        // (R305.) cvtsd2ss, cvtpd2ps, cvtss2sd, cvtps2pd xmm1, xmm2, each before a
+        // syscall: the sign is kept, the quiet bit set, and of what it carries the
+        // upper bits; a signalling one says an invalid operation, a quiet one nothing.
+        let loud = |c: &Cpu| c.mxcsr & 1;
+        // A double and the single of it; then a single and the double of it.
+        for (narrows, double, single, invalid) in [
+            (true, 0x7ff8_0000_0000_0000u64, 0x7fc0_0000u32, 0),
+            (true, 0xfff8_0000_2000_0000, 0xffc0_0001, 0),
+            (true, 0x7ff0_0000_2000_0000, 0x7fc0_0001, 1),
+            (true, 0xfff4_0000_4000_0000, 0xffe0_0002, 1),
+            (true, 0x7ff0_0000_0000_0001, 0x7fc0_0000, 1),
+            (true, 0x7fff_ffff_ffff_ffff, 0x7fff_ffff, 0),
+            (false, 0x7ff8_0000_0000_0000, 0x7fc0_0000, 0),
+            (false, 0xfff8_0000_2000_0000, 0xffc0_0001, 0),
+            (false, 0x7ff8_0000_2000_0000, 0x7f80_0001, 1),
+            (false, 0xfffc_0000_4000_0000, 0xffa0_0002, 1),
+            (false, 0x7fff_ffff_e000_0000, 0x7fff_ffff, 0),
+        ] {
+            for pre in if narrows { [Some(0xf2u8), Some(0x66)] } else { [Some(0xf3), None] } {
+                let code: Vec<u8> = pre.into_iter().chain([0x0f, 0x5a, 0xca, 0x0f, 0x05]).collect();
+                let mut m = guest(&code, &[]);
+                let mut jit = Jit::new(true, 1).unwrap();
+                let c = both(&mut jit, &mut m, CODE, &|c| {
+                    (c.xmm[2], c.xmm[3]) = (0x1111_2222_3333_4444, 7);
+                    (c.xmm[4], c.xmm[5]) = match pre {
+                        Some(0xf2) => (double, 9),
+                        Some(0x66) => (double, 1.5f64.to_bits()),
+                        Some(0xf3) => (single as u64 | 5 << 32, 9),
+                        _ => (single as u64 | (2.5f32.to_bits() as u64) << 32, 9),
+                    };
+                });
+                let want = match pre {
+                    Some(0xf2) => (0x1111_2222_0000_0000 | single as u64, 7),
+                    Some(0x66) => (single as u64 | (1.5f32.to_bits() as u64) << 32, 0),
+                    Some(0xf3) => (double, 7),
+                    _ => (double, 2.5f64.to_bits()),
+                };
+                assert_eq!((c.xmm[2], c.xmm[3], loud(&c)), (want.0, want.1, invalid), "{pre:02x?} of {double:#x}");
+                assert_eq!((jit.stats.entered, jit.stats.checked, jit.stats.in_blocks, jit.stats.left_for_interpreter), (1, 1, 1, 0));
+            }
+        }
+    }
+
+    #[test]
     fn what_is_not_a_number_in_a_packed_result_is_made_as_x86_makes_it_without_leaving() {
         // (R303.) ADD, SUB, MUL, DIV and SQRT of every element, of doubles and of
         // singles, legacy and behind VEX at 128 bits and at 256, of registers every
@@ -10023,8 +10068,9 @@ mod tests {
     #[test]
     fn the_hosts_flags_are_not_asked_after_arithmetic_of_floats_spent_them() {
         // cmp eax, ebx; <SSE>; then every condition. A move leaves the host's flags as
-        // the compare made them; arithmetic, the smaller, and the conversions that
-        // test their result do not, and the jump reads the record.
+        // the compare made them, and so does a conversion between doubles and
+        // singles (R305); arithmetic, the smaller, and the conversions that test
+        // their result do not, and the jump reads the record.
         let list: [&[u8]; 10] = [
             &[0x39, 0xd8, 0xf2, 0x0f, 0x10, 0xca],       // movsd xmm1, xmm2
             &[0x39, 0xd8, 0xf2, 0x0f, 0x58, 0xca],       // addsd xmm1, xmm2
@@ -10045,10 +10091,10 @@ mod tests {
                 (c.xmm[2], c.xmm[4]) = (1.5f64.to_bits(), 2.5f64.to_bits());
             });
         }
-        // The jump is in the compare's block after the move, and not after the
-        // others: it is the interpreter's there, which reads the record.
+        // The jump is in the compare's block after the move and the conversion, and
+        // not after the others: it is the interpreter's there, which reads the record.
         for (i, ins) in list.into_iter().enumerate() {
-            assert_eq!(shape(&[ins, &pick(2)[..]].concat(), true).0, if i == 0 { 3 } else { 2 });
+            assert_eq!(shape(&[ins, &pick(2)[..]].concat(), true).0, if i == 0 || i == 5 { 3 } else { 2 }, "{i}");
         }
     }
 
