@@ -8539,6 +8539,81 @@ mod tests {
     }
 
     #[test]
+    fn an_fma_of_what_is_not_a_number_is_made_as_x86_makes_it_without_leaving() {
+        // (R306.) vfmadd231 xmm1, xmm2, xmm3 of every element at 128 bits and at
+        // 256, and of one number: XMM2 by XMM3 and XMM1 added. What is not a number
+        // comes out of the two multiplied before the addend, made quiet; nothing
+        // times infinity is an invalid operation with an addend that is a number,
+        // and says nothing with one that is none and quiet.
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let (one, inf) = (1.0f64.to_bits(), f64::INFINITY.to_bits());
+        let (q1, q2, q3) = (0x7ff8_0000_0000_0001u64, 0xfff8_0000_0000_0002u64, 0x7ffc_0000_0000_0003u64);
+        let (s1, s3) = (0xfff0_0000_0000_0011u64, 0x7ff0_0000_0000_0013u64);
+        for (z, x, y, want, invalid) in [
+            (q1, 0, inf, q1, 0),
+            (q1, inf, 0, q1, 0),
+            (one, 0, inf, 0xfff8_0000_0000_0000, 1),
+            (inf, inf, one | 1 << 63, 0xfff8_0000_0000_0000, 1),
+            (q1, q2, q3, q2, 0),
+            (q1, one, q3, q3, 0),
+            (q1, q2, s3, q2, 1),
+            (s1, one, one, s1 | 1 << 51, 1),
+            (s1, 0, inf, s1 | 1 << 51, 1),
+            (one, s3, q2, s3 | 1 << 51, 1),
+            (one, one, q3, q3, 0),
+            (q1, one, one, q1, 0),
+        ] {
+            for (op, long) in [(0xb8u8, false), (0xb8, true), (0xb9, false)] {
+                let mut ins = vexg(2, 1, true, op, 1, 2, Ok(3));
+                ins[2] |= (long as u8) << 2;
+                let code = [ins, vec![0x0f, 0x05]].concat();
+                // The others' turn to be what is not a number: in the upper half.
+                for upper in [false, true] {
+                    if upper && !long {
+                        continue;
+                    }
+                    let mut m = guest(&code, &[]);
+                    let mut jit = Jit::new(true, 1).unwrap();
+                    jit.given_up = no_runs(&code);
+                    let c = both(&mut jit, &mut m, CODE, &|c| {
+                        for (r, w) in [(1, z), (2, x), (3, y)] {
+                            let dull = [3.0f64, 2.0, 5.0][r - 1].to_bits();
+                            (c.xmm[2 * r], c.xmm[2 * r + 1], c.ymm[2 * r], c.ymm[2 * r + 1]) = if upper { (dull, dull, dull, w) } else { (w, dull, dull, dull) };
+                        }
+                    });
+                    let made = 13.0f64.to_bits();
+                    let all = [c.xmm[2], c.xmm[3], c.ymm[2], c.ymm[3]];
+                    let expected = match (op, long, upper) {
+                        (0xb9, _, _) => [want, 3.0f64.to_bits(), 0, 0],
+                        (_, false, _) => [want, made, 0, 0],
+                        (_, true, false) => [want, made, made, made],
+                        (_, true, true) => [made, made, made, want],
+                    };
+                    assert_eq!((all, c.mxcsr & 1), (expected, invalid), "{op:#x} {long} {upper}: {z:#x} {x:#x} {y:#x}");
+                    assert_eq!((jit.stats.entered, jit.stats.in_blocks, jit.stats.left_for_interpreter), (1, 1, 0), "{op:#x} {long}: {z:#x} {x:#x} {y:#x}");
+                }
+            }
+        }
+        // VFMADDSUB with such an addend is the interpreter's still; with one of the
+        // two multiplied, it is made in the block: vfmaddsub231pd ymm1, ymm2, ymm3.
+        for (r, left) in [(1usize, 1), (2, 0)] {
+            let mut ins = vexg(2, 1, true, 0xb6, 1, 2, Ok(3));
+            ins[2] |= 4;
+            let code = [ins, vec![0x0f, 0x05]].concat();
+            let mut m = guest(&code, &[]);
+            let mut jit = Jit::new(true, 1).unwrap();
+            jit.given_up = no_runs(&code);
+            let c = both(&mut jit, &mut m, CODE, &|c| {
+                for i in 1..4 {
+                    (c.xmm[2 * i], c.xmm[2 * i + 1], c.ymm[2 * i], c.ymm[2 * i + 1]) = (one, one, one, if i == r { q1 } else { one });
+                }
+            });
+            assert_eq!((c.ymm[3], jit.stats.left_for_interpreter), (q1, left));
+        }
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+    }
+
+    #[test]
     fn what_is_not_a_number_is_made_a_single_or_a_double_without_leaving() {
         // (R305.) cvtsd2ss, cvtpd2ps, cvtss2sd, cvtps2pd xmm1, xmm2, each before a
         // syscall: the sign is kept, the quiet bit set, and of what it carries the
@@ -9847,11 +9922,11 @@ mod tests {
 
     #[test]
     fn what_is_known_to_be_a_number_is_one_still() {
-        // (R297.) An operation that leaves numbers alone in YMM1 (or in its lower
-        // half); one of these; and an FMA with YMM1 for its addend. The FMA's
-        // check of the addend is left out where YMM1 is known to hold numbers: if
-        // it is not so, nothing times infinity beside it says an invalid operation
-        // that x86 does not say (in an element where the addend is not a number).
+        // (R297.) An operation that writes YMM1 (or its lower half); one of these;
+        // and an FMA with YMM1 for its addend. The FMA's look at the addend is left
+        // out only where YMM1 is known to hold numbers: if it is not so, nothing
+        // times infinity beside it says an invalid operation that x86 does not say
+        // (in an element where the addend is not a number).
         let between = WRITERS;
         let makers: [&[u8]; 6] = [
             &[0xc5, 0xdd, 0x58, 0xcd],       // vaddpd ymm1, ymm4, ymm5
@@ -9911,23 +9986,15 @@ mod tests {
             let x = between.iter().find(|b| b.1 == name).unwrap().0;
             checks_in(&[makers[maker], x, fmas[fma], &[0x0f, 0x05]].concat(), false) - checks_in(&[makers[maker], &[0x0f, 0x05]].concat(), false)
         };
-        // (What a sum or a root makes is not known to be numbers since R303: what is
-        // none is made in place there. What an FMA makes is.)
-        for (maker, whole, known) in [(0, true, false), (1, false, false), (2, false, false), (3, true, true), (4, false, true), (5, true, false)] {
-            for (fma, long) in [(0, true), (1, false), (2, true), (3, true), (4, true), (5, false)] {
-                if !known {
-                    for name in ["nop", "add rax, 1", "movapd xmm7, xmm1", "vmovupd ymmword ptr [rsi + 64], ymm1", "vmovapd ymm1, ymm6", "pinsrq xmm1, rax, 1"] {
-                        assert_eq!(count(maker, name, fma), 2, "{maker} {name} {fma}");
-                    }
-                    continue;
-                }
-                for name in ["nop", "add rax, 1", "movapd xmm7, xmm1", "movupd xmmword ptr [rsi + 64], xmm1", "vmovupd ymmword ptr [rsi + 64], ymm1", "movsd qword ptr [rsi + 64], xmm1", "prefetcht0 byte ptr [rsi]"] {
-                    assert_eq!(count(maker, name, fma), if long && !whole { 2 } else { 1 }, "{maker} {name} {fma}");
-                }
-                for name in ["vmovapd ymm1, ymm6", "movsd xmm1, qword ptr [rsi]", "pinsrq xmm1, rax, 1", "vbroadcastsd ymm1, qword ptr [rsi]", "vperm2f128 ymm1, ymm6, ymm6, 1"] {
+        // (What a sum or a root makes is not known to be numbers since R303, nor
+        // what an FMA makes since R306: what is none is made in place there. So
+        // the addend is looked at after any of them; what is known is what a run
+        // has looked at, R301.)
+        for maker in 0..makers.len() {
+            for fma in 0..fmas.len() {
+                for name in ["nop", "add rax, 1", "movapd xmm7, xmm1", "movupd xmmword ptr [rsi + 64], xmm1", "vmovupd ymmword ptr [rsi + 64], ymm1", "movsd qword ptr [rsi + 64], xmm1", "prefetcht0 byte ptr [rsi]", "vmovapd ymm1, ymm6", "movsd xmm1, qword ptr [rsi]", "pinsrq xmm1, rax, 1", "vbroadcastsd ymm1, qword ptr [rsi]", "vperm2f128 ymm1, ymm6, ymm6, 1", "vinsertf128 ymm1, ymm1, xmm6, 1"] {
                     assert_eq!(count(maker, name, fma), 2, "{maker} {name} {fma}");
                 }
-                assert_eq!(count(maker, "vinsertf128 ymm1, ymm1, xmm6, 1", fma), if long { 2 } else { 1 });
             }
         }
         // Numbers as doubles may be none as singles, and the other way: vaddpd
