@@ -17,9 +17,12 @@ Stages, not dates. Each step is an experiment with a card in
 
 - What an Ivy Bridge runs in user mode (R101 to R120): x86-64-v2, AES-NI,
   PCLMULQDQ, AVX's first generation, F16C, MMX, each instruction held to the real
-  machine, and CPUID says so. Of these only SSE and SSE2 are in the JIT's blocks:
-  the rest is the interpreter's, right and slow, until it is counted and made
-  fast (stage 3). `--cpu=v1` is the CPU r64m was.
+  machine, and CPUID says so. What programs choose of it is in the JIT's blocks
+  (stage 3). `--cpu=v1` is the CPU r64m was.
+- What a Haswell adds, where asked for (`R64M_CPU=haswell`; R233 to R306): BMI,
+  FMA and AVX2, held to a rented machine and translated. The second beta,
+  0.2.0-beta.2, was tagged on 2026-12-19 with the README's numbers taken again
+  (R307): numpy's work 2.8 times native's time, 2.7 as a Haswell.
 - Official images run unchanged under `docker run`: seventeen of them, from BusyBox
   and GCC to a JVM, PostgreSQL, and Ruby, PHP and Erlang with their own compilers on.
   About 130 cases are held to what a real x86-64 machine printed. The list:
