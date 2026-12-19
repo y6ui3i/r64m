@@ -339,3 +339,4 @@ number passes the file's last, a new file is begun.
 - R304: UCOMIS, COMIS and the scalar smaller and larger of what is not a number (2026-12-18)
 - R305: a double made a single, and a single a double, of what is not a number (2026-12-19)
 - R306: the FMAs of what is not a number (2026-12-19)
+- R307: the README's numbers taken again (2026-12-19)
