@@ -1,4 +1,4 @@
-"""The graph at the README's top (R093, R198, R267): docs/bench-graviton-light.svg and
+"""The graph at the README's top (R093, R198, R267, R307): docs/bench-graviton-light.svg and
 docs/bench-graviton-dark.svg, drawn from a table of medians.
 
     python3 tools/bench-graph.py docs/bench-graviton.json

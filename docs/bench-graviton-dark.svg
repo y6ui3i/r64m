@@ -18,41 +18,41 @@
 <line x1="408.0" y1="72" x2="408.0" y2="438" stroke="#c3c2b7" stroke-width="1.5" stroke-dasharray="4 3"/>
 <text x="413.0" y="70" class="s">the aim: 2×</text>
 <text x="290" y="97" class="l" text-anchor="end">NetHack built by make</text>
-<path d="M300,85 H417.3 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>NetHack built by make: 2.25×</title></path>
-<text x="427.3" y="97" class="v">2.25×</text>
+<path d="M300,85 H419.5 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>NetHack built by make: 2.29×</title></path>
+<text x="429.5" y="97" class="v">2.29×</text>
 <text x="290" y="127" class="l" text-anchor="end">one compilation (cc1 -O2)</text>
-<path d="M300,115 H400.7 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>one compilation (cc1 -O2): 1.94×</title></path>
-<text x="410.7" y="127" class="v">1.94×</text>
+<path d="M300,115 H404.1 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>one compilation (cc1 -O2): 2.00×</title></path>
+<text x="414.1" y="127" class="v">2.00×</text>
 <text x="290" y="157" class="l" text-anchor="end">gcc: a small program</text>
-<path d="M300,145 H702.9 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>gcc: a small program: 7.54×</title></path>
-<text x="712.9" y="157" class="v">7.54×</text>
+<path d="M300,145 H691.4 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>gcc: a small program: 7.32×</title></path>
+<text x="701.4" y="157" class="v">7.32×</text>
 <text x="290" y="187" class="l" text-anchor="end">python3 started and ended</text>
-<path d="M300,175 H741.5 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>python3 started and ended: 8.25×</title></path>
-<text x="751.5" y="187" class="v">8.25×</text>
+<path d="M300,175 H740.5 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>python3 started and ended: 8.23×</title></path>
+<text x="750.5" y="187" class="v">8.23×</text>
 <text x="290" y="217" class="l" text-anchor="end">SHA-256 of 64 MB (OpenSSL)</text>
-<path d="M300,205 H578.5 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>SHA-256 of 64 MB (OpenSSL): 5.23×</title></path>
-<text x="588.5" y="217" class="v">5.23×</text>
+<path d="M300,205 H549.1 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>SHA-256 of 64 MB (OpenSSL): 4.69×</title></path>
+<text x="559.1" y="217" class="v">4.69×</text>
 <text x="290" y="247" class="l" text-anchor="end">AES-256-CTR of 64 MB (OpenSSL)</text>
-<path d="M300,235 H477.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>AES-256-CTR of 64 MB (OpenSSL): 3.35×</title></path>
-<text x="487.0" y="247" class="v">3.35×</text>
+<path d="M300,235 H476.5 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>AES-256-CTR of 64 MB (OpenSSL): 3.34×</title></path>
+<text x="486.5" y="247" class="v">3.34×</text>
 <text x="290" y="277" class="l" text-anchor="end">TLS: start to first answer</text>
-<path d="M300,265 H419.6 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>TLS: start to first answer: 2.29×</title></path>
-<text x="429.6" y="277" class="v">2.29×</text>
+<path d="M300,265 H420.7 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>TLS: start to first answer: 2.31×</title></path>
+<text x="430.7" y="277" class="v">2.31×</text>
 <text x="290" y="307" class="l" text-anchor="end">TLS: new connection</text>
-<path d="M300,295 H434.1 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>TLS: new connection: 2.56×</title></path>
-<text x="444.1" y="307" class="v">2.56×</text>
+<path d="M300,295 H406.6 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>TLS: new connection: 2.05×</title></path>
+<text x="416.6" y="307" class="v">2.05×</text>
 <text x="290" y="337" class="l" text-anchor="end">TLS: kept connection</text>
-<path d="M300,325 H508.7 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>TLS: kept connection: 3.94×</title></path>
-<text x="518.7" y="337" class="v">3.94×</text>
+<path d="M300,325 H409.5 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>TLS: kept connection: 2.10×</title></path>
+<text x="419.5" y="337" class="v">2.10×</text>
 <text x="290" y="367" class="l" text-anchor="end">compression (zlib, bz2, xz)</text>
-<path d="M300,355 H390.1 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>compression (zlib, bz2, xz): 1.74×</title></path>
-<text x="400.1" y="367" class="v">1.74×</text>
+<path d="M300,355 H363.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>compression (zlib, bz2, xz): 1.24×</title></path>
+<text x="373.0" y="367" class="v">1.24×</text>
 <text x="290" y="397" class="l" text-anchor="end">cryptography (OpenSSL)</text>
-<path d="M300,385 H424.1 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>cryptography (OpenSSL): 2.37×</title></path>
-<text x="434.1" y="397" class="v">2.37×</text>
+<path d="M300,385 H401.3 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>cryptography (OpenSSL): 1.95×</title></path>
+<text x="411.3" y="397" class="v">1.95×</text>
 <text x="290" y="427" class="l" text-anchor="end">numbers (numpy)</text>
-<path d="M300,415 H577.4 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>numbers (numpy): 5.21×</title></path>
-<text x="587.4" y="427" class="v">5.21×</text>
+<path d="M300,415 H445.2 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>numbers (numpy): 2.76×</title></path>
+<text x="455.2" y="427" class="v">2.76×</text>
 <text x="24" y="496" class="t">r64m against QEMU 9.2.2 user mode: times as fast</text>
 <text x="24" y="516" class="s">QEMU's time ÷ r64m's time, the same x86-64 image. Longer is better.</text>
 <line x1="300.0" y1="540" x2="300.0" y2="900" stroke="#34332f" stroke-width="1"/>
@@ -72,40 +72,40 @@
 <line x1="480.0" y1="534" x2="480.0" y2="900" stroke="#c3c2b7" stroke-width="1.5" stroke-dasharray="4 3"/>
 <text x="485.0" y="532" class="s">the first aim: 2×</text>
 <text x="290" y="559" class="l" text-anchor="end">NetHack built by make</text>
-<path d="M300,547 H616.3 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>NetHack built by make: 3.56×</title></path>
-<text x="626.3" y="559" class="v">3.56×</text>
+<path d="M300,547 H615.3 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>NetHack built by make: 3.55×</title></path>
+<text x="625.3" y="559" class="v">3.55×</text>
 <text x="290" y="589" class="l" text-anchor="end">one compilation (cc1 -O2)</text>
-<path d="M300,577 H618.7 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>one compilation (cc1 -O2): 3.59×</title></path>
-<text x="628.7" y="589" class="v">3.59×</text>
+<path d="M300,577 H615.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>one compilation (cc1 -O2): 3.54×</title></path>
+<text x="625.0" y="589" class="v">3.54×</text>
 <text x="290" y="619" class="l" text-anchor="end">gcc: a small program</text>
-<path d="M300,607 H576.2 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>gcc: a small program: 3.11×</title></path>
-<text x="586.2" y="619" class="v">3.11×</text>
+<path d="M300,607 H562.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>gcc: a small program: 2.96×</title></path>
+<text x="572.0" y="619" class="v">2.96×</text>
 <text x="290" y="649" class="l" text-anchor="end">python3 started and ended</text>
-<path d="M300,637 H602.4 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>python3 started and ended: 3.40×</title></path>
-<text x="612.4" y="649" class="v">3.40×</text>
+<path d="M300,637 H591.2 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>python3 started and ended: 3.28×</title></path>
+<text x="601.2" y="649" class="v">3.28×</text>
 <text x="290" y="679" class="l" text-anchor="end">SHA-256 of 64 MB (OpenSSL)</text>
-<path d="M300,667 H468.4 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>SHA-256 of 64 MB (OpenSSL): 1.92×</title></path>
-<text x="478.4" y="679" class="v">1.92×</text>
+<path d="M300,667 H489.9 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>SHA-256 of 64 MB (OpenSSL): 2.15×</title></path>
+<text x="499.9" y="679" class="v">2.15×</text>
 <text x="290" y="709" class="l" text-anchor="end">AES-256-CTR of 64 MB (OpenSSL)</text>
-<path d="M300,697 H494.1 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>AES-256-CTR of 64 MB (OpenSSL): 2.20×</title></path>
-<text x="504.1" y="709" class="v">2.20×</text>
+<path d="M300,697 H490.2 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>AES-256-CTR of 64 MB (OpenSSL): 2.16×</title></path>
+<text x="500.2" y="709" class="v">2.16×</text>
 <text x="290" y="739" class="l" text-anchor="end">TLS: start to first answer</text>
-<path d="M300,727 H783.8 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>TLS: start to first answer: 5.42×</title></path>
-<text x="793.8" y="739" class="v">5.42×</text>
+<path d="M300,727 H784.5 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>TLS: start to first answer: 5.43×</title></path>
+<text x="794.5" y="739" class="v">5.43×</text>
 <text x="290" y="769" class="l" text-anchor="end">TLS: new connection</text>
-<path d="M300,757 H601.6 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>TLS: new connection: 3.40×</title></path>
-<text x="611.6" y="769" class="v">3.40×</text>
+<path d="M300,757 H659.8 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>TLS: new connection: 4.04×</title></path>
+<text x="669.8" y="769" class="v">4.04×</text>
 <text x="290" y="799" class="l" text-anchor="end">TLS: kept connection</text>
-<path d="M300,787 H477.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>TLS: kept connection: 2.01×</title></path>
-<text x="487.0" y="799" class="v">2.01×</text>
+<path d="M300,787 H679.2 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>TLS: kept connection: 4.26×</title></path>
+<text x="689.2" y="799" class="v">4.26×</text>
 <text x="290" y="829" class="l" text-anchor="end">compression (zlib, bz2, xz)</text>
-<path d="M300,817 H727.8 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>compression (zlib, bz2, xz): 4.80×</title></path>
-<text x="737.8" y="829" class="v">4.80×</text>
+<path d="M300,817 H827.8 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>compression (zlib, bz2, xz): 5.91×</title></path>
+<text x="837.8" y="829" class="v">5.91×</text>
 <text x="290" y="859" class="l" text-anchor="end">cryptography (OpenSSL)</text>
-<path d="M300,847 H613.9 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>cryptography (OpenSSL): 3.53×</title></path>
-<text x="623.9" y="859" class="v">3.53×</text>
+<path d="M300,847 H667.7 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>cryptography (OpenSSL): 4.13×</title></path>
+<text x="677.7" y="859" class="v">4.13×</text>
 <text x="290" y="889" class="l" text-anchor="end">numbers (numpy)</text>
-<path d="M300,877 H577.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>numbers (numpy): 3.12×</title></path>
-<text x="587.0" y="889" class="v">3.12×</text>
-<text x="24" y="936" class="s">AWS Graviton3 (c7g.large), 2026-12-13, R267, main at 6613bc7, no cache of translations, r64m as an Ivy Bridge. Medians; TLS: the least of three launches.</text>
+<path d="M300,877 H830.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 H300 Z" fill="#3987e5"><title>numbers (numpy): 5.93×</title></path>
+<text x="840.0" y="889" class="v">5.93×</text>
+<text x="24" y="936" class="s">AWS Graviton3 (c7g.large), 2026-12-19, R307, main at 7ef719b, no cache of translations, r64m as an Ivy Bridge. Medians; TLS: the least of three launches.</text>
 </svg>
