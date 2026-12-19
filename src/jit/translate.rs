@@ -440,6 +440,16 @@ struct Mend {
     /// Of every element (R303): the register to work in, and the upper halves if
     /// there are any, their result in VX (the lower halves' is in V0 then too).
     packed: Option<(u8, Option<(Option<u8>, u8)>)>,
+    /// Of an FMA (R306), the addend and its upper half: an operand after the two.
+    c: Option<u8>,
+    high_c: Option<u8>,
+    /// The addend was seen to be no number before the host was asked, and the FMA
+    /// is done here: of every element, whether the product is taken off, and where
+    /// the addend's sign is turned (`Emit::fma_packed`). (Of one number nothing is
+    /// done: the result is one of the three.)
+    again: Option<(bool, u8)>,
+    /// The word to come back to, if it is not the one after the jump.
+    back: Option<usize>,
 }
 
 /// What a block knows of a vector register (`Emit::numbers`): no element of its
@@ -2874,7 +2884,7 @@ impl Emit<'_> {
     /// jump (R298). `a` is the first operand (a root has none) and `b` the second:
     /// registers that still hold what they did.
     fn mend_if_unordered(&mut self, double: bool, a: Option<u8>, b: u8) {
-        self.mends.push(Mend { jump: self.w.len(), double, a, b, packed: None });
+        self.mends.push(Mend { jump: self.w.len(), double, a, b, packed: None, c: None, high_c: None, again: None, back: None });
         self.put(a64::b_cond(Cond::Vs, 0));
     }
 
@@ -2885,37 +2895,59 @@ impl Emit<'_> {
     /// signalling one goes before a quiet one there. What is invalid, a signalling
     /// operand too, the host said when it made V0. The sum of one that is not a
     /// number with itself is itself, made quiet.
+    ///
+    /// An FMA has three (R306): the two multiplied before the addend. Where its
+    /// addend was seen to be no number, the host has not been asked. Of one number
+    /// it is not asked at all: the result is the addend unless one of the others is
+    /// no number, and the comparisons say what a signalling one says. Of every
+    /// element it is asked here, with the second of the two multiplied replaced by
+    /// the addend where the addend is no number: nothing is multiplied by infinity
+    /// there, of which with such an addend the host says an invalid operation and
+    /// x86 does not (R234). What the one replaced says, if it signals, its larger
+    /// with itself says.
     fn mend(&mut self, m: &Mend) {
+        let back = m.back.unwrap_or(m.jump + 1) as i32;
         if let Some((t, high)) = m.packed {
-            self.mend_packed(m.double, t, V0, m.a, m.b);
-            if let Some((a, b)) = high {
-                self.mend_packed(m.double, t, VX, a, b);
+            let halves = [Some((V0, m.a, m.b, m.c)), high.map(|(a, b)| (VX, a, b, m.high_c))];
+            for (d, a, b, c) in halves.into_iter().flatten() {
+                if let (Some((minus, turned)), Some(x), Some(z)) = (m.again, a, c) {
+                    self.put(a64::vfmax(m.double, t, b, b));
+                    self.put(a64::vfcm(Fcm::Eq, m.double, t, z, z));
+                    self.put(a64::bsl(t, b, z));
+                    self.fma_addend(m.double, turned, d, z, d);
+                    self.put(a64::vfmla(m.double, minus, d, x, t));
+                }
+                self.mend_packed(m.double, t, d, a, b, c);
             }
-            self.put(a64::b(m.jump as i32 + 1 - self.w.len() as i32));
+            self.put(a64::b(back - self.w.len() as i32));
             return;
         }
-        self.put(a64::vfneg(m.double, V0, V0));
+        match m.c.filter(|_| m.again.is_some()) {
+            Some(z) => self.put(a64::vlogic(VLogic::Orr, V0, z, z)),
+            None => self.put(a64::vfneg(m.double, V0, V0)),
+        }
         for x in [Some(m.b), m.a].into_iter().flatten() {
             self.put(a64::fcmp(m.double, x, x));
             self.put(a64::fcsel(m.double, V0, x, V0, Cond::Vs));
         }
         self.put(a64::fp_arith(m.double, Fp::Add, V0, V0, V0));
-        self.put(a64::b(m.jump as i32 + 1 - self.w.len() as i32));
+        self.put(a64::b(back - self.w.len() as i32));
     }
 
     /// The same of every element of `d`, which the host's operation made of `a` and
     /// `b` (R303), with `t` to work in. Every element that is not a number is given
     /// the sign: those that are so by an invalid operation keep it. Then the second
-    /// operand's are put in where it is none, and the first's over them. The larger
+    /// operand's are put in where it is none, and the first's over them (under
+    /// both, an FMA's addend `c`: R306). The larger
     /// of each with itself is itself, made quiet where it is not a number, and says
     /// nothing that the operation has not said.
-    fn mend_packed(&mut self, double: bool, t: u8, d: u8, a: Option<u8>, b: u8) {
+    fn mend_packed(&mut self, double: bool, t: u8, d: u8, a: Option<u8>, b: u8, c: Option<u8>) {
         let lane = if double { Lane::D } else { Lane::S };
         self.put(a64::vfcm(Fcm::Eq, double, t, d, d));
         self.put(a64::vnot(t, t));
         self.put(a64::vshift(VShift::Shl, lane, t, t, if double { 63 } else { 31 }));
         self.put(a64::vlogic(VLogic::Orr, d, d, t));
-        for x in [Some(b), a].into_iter().flatten() {
+        for x in [c, Some(b), a].into_iter().flatten() {
             self.put(a64::vfcm(Fcm::Eq, double, t, x, x));
             self.put(a64::bif(d, x, t));
         }
@@ -2926,7 +2958,7 @@ impl Emit<'_> {
     fn mend_packed_if_unordered(&mut self, double: bool, t: u8, of: u8, low: (Option<u8>, u8), high: Option<(Option<u8>, u8)>) {
         self.put(a64::fmax_across(double, t, of));
         self.put(a64::fcmp(double, t, t));
-        self.mends.push(Mend { jump: self.w.len(), double, a: low.0, b: low.1, packed: Some((t, high)) });
+        self.mends.push(Mend { jump: self.w.len(), double, a: low.0, b: low.1, packed: Some((t, high)), c: None, high_c: None, again: None, back: None });
         self.put(a64::b_cond(Cond::Vs, 0));
     }
 
@@ -3721,14 +3753,8 @@ impl Emit<'_> {
         }
     }
 
-    /// The instruction is the interpreter's if any element of `a` or `b` is not a
-    /// number (R297: one look at both). `t` is to work in, and may be either.
-    fn both_numbers(&mut self, double: bool, t: u8, a: u8, b: u8, at: u64, n: usize) {
-        self.put(a64::vfmax(double, t, a, b));
-        self.one_of_numbers(double, t, t, at, n);
-    }
-
-    /// The same of one register.
+    /// The instruction is the interpreter's if any element of `a` is not a number,
+    /// with `t` to work in.
     fn one_of_numbers(&mut self, double: bool, t: u8, a: u8, at: u64, n: usize) {
         self.put(a64::fmax_across(double, t, a));
         self.put(a64::fcmp(double, t, t));
@@ -3758,16 +3784,6 @@ impl Emit<'_> {
         if let Some(x) = so_far {
             self.one_of_numbers(double, t, x, at, n);
         }
-    }
-
-    /// The two halves of YMM register `i`, made in the host's `low` and `high`,
-    /// written to it (R297); numbers all, as has been seen.
-    fn ymm_made(&mut self, double: bool, i: u8, low: u8, high: u8) {
-        self.put(a64::vlogic(VLogic::Orr, i, low, low));
-        let k = self.upper_out(i);
-        self.put(a64::vlogic(VLogic::Orr, k, high, high));
-        self.upper_put(i);
-        self.made = Some((i, numbers_in(double, false) | numbers_in(double, true)));
     }
 
     /// The smaller, or the larger, of each element of `a` and `b`, into `d`, which
@@ -3920,14 +3936,17 @@ impl Emit<'_> {
             if self.run.is_some() {
                 return self.fma_in_run(double, (minus, turned), reg, (of[x], of[y], of[z]));
             }
-            if !known(false) {
-                self.one_of_numbers(double, V2, of[z], at, n);
-            }
+            let seen = (!known(false)).then(|| self.fma_addend_seen(double, V2, of[z], (minus, turned), at, n)).flatten();
             self.fma_addend(double, turned, V0, of[z], V2);
             self.put(a64::vfmla(double, minus, V0, of[x], of[y]));
-            self.one_of_numbers(double, V2, V0, at, n);
+            self.put(a64::fmax_across(double, V2, V0));
+            self.put(a64::fcmp(double, V2, V2));
+            for (jump, again) in [(seen, Some((minus, turned))), (Some(self.w.len()), None)] {
+                let Some(jump) = jump else { continue };
+                self.mends.push(Mend { jump, double, a: Some(of[x]), b: of[y], packed: Some((V2, None)), c: Some(of[z]), high_c: None, again, back: Some(self.w.len() + 1) });
+            }
+            self.put(a64::b_cond(Cond::Vs, 0));
             self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
-            self.made = Some((reg, numbers_in(double, false)));
             return;
         }
         let (b, hb) = self.ymm_operand_in(ins.rm);
@@ -3940,21 +3959,55 @@ impl Emit<'_> {
             self.mark_upper(true);
             return;
         }
-        match (known(false), known(true)) {
-            (false, false) => self.both_numbers(double, VX, low[z], high[z], at, n),
-            (false, true) => self.one_of_numbers(double, VX, low[z], at, n),
-            (true, false) => self.one_of_numbers(double, VX, high[z], at, n),
-            (true, true) => {}
+        // What is to work in where anything is mended: the operands stay as they
+        // are until then (as R303's).
+        let t = match ins.rm {
+            Rm::Reg(_) => V1,
+            Rm::Mem { .. } => self.keep(SPARE as u8),
+        };
+        let seen = match (known(false), known(true)) {
+            (false, false) => {
+                self.put(a64::vfmax(double, VX, low[z], high[z]));
+                self.fma_addend_seen(double, VX, VX, (minus, turned), at, n)
+            }
+            (false, true) => self.fma_addend_seen(double, VX, low[z], (minus, turned), at, n),
+            (true, false) => self.fma_addend_seen(double, VX, high[z], (minus, turned), at, n),
+            (true, true) => None,
+        };
+        // The upper halves into VX, then the lower into V0.
+        self.fma_addend(double, turned, VX, high[z], V0);
+        self.put(a64::vfmla(double, minus, VX, high[x], high[y]));
+        self.fma_addend(double, turned, V0, low[z], t);
+        self.put(a64::vfmla(double, minus, V0, low[x], low[y]));
+        self.put(a64::vfmax(double, t, V0, VX));
+        self.put(a64::fmax_across(double, t, t));
+        self.put(a64::fcmp(double, t, t));
+        for (jump, again) in [(seen, Some((minus, turned))), (Some(self.w.len()), None)] {
+            let Some(jump) = jump else { continue };
+            self.mends.push(Mend { jump, double, a: Some(low[x]), b: low[y], packed: Some((t, Some((Some(high[x]), high[y])))), c: Some(low[z]), high_c: Some(high[z]), again, back: Some(self.w.len() + 1) });
         }
-        // The upper halves into V0, then the lower into V2 (which is the operand's
-        // upper half until then, if it came from memory).
-        self.fma_addend(double, turned, V0, high[z], VX);
-        self.put(a64::vfmla(double, minus, V0, high[x], high[y]));
-        self.fma_addend(double, turned, V2, low[z], VX);
-        self.put(a64::vfmla(double, minus, V2, low[x], low[y]));
-        self.both_numbers(double, VX, V0, V2, at, n);
-        self.ymm_made(double, reg, V2, V0);
+        self.put(a64::b_cond(Cond::Vs, 0));
+        self.put(a64::vlogic(VLogic::Orr, reg, V0, V0));
+        let k = self.upper_out(reg);
+        self.put(a64::vlogic(VLogic::Orr, k, VX, VX));
+        self.upper_put(reg);
         self.mark_upper(true);
+    }
+
+    /// The look at an FMA's addend before the host is asked (R234), `a` with `t` to
+    /// work in: where the jump is that is taken if an element is not a number, to
+    /// code beside the block that does the FMA x86's way (R306, `mend`). The two
+    /// that take the addend off in every other element have no such code: theirs
+    /// is the interpreter's then.
+    fn fma_addend_seen(&mut self, double: bool, t: u8, a: u8, (_, turned): (bool, u8), at: u64, n: usize) -> Option<usize> {
+        if !matches!(turned, 0 | 3) {
+            self.one_of_numbers(double, t, a, at, n);
+            return None;
+        }
+        self.put(a64::fmax_across(double, t, a));
+        self.put(a64::fcmp(double, t, t));
+        self.put(a64::b_cond(Cond::Vs, 0));
+        Some(self.w.len() - 1)
     }
 
     /// The blends by a register at 256 bits (R258): R249's on each half. Both
@@ -4824,15 +4877,20 @@ impl Emit<'_> {
                     0xd => (false, true),
                     _ => (true, false),
                 };
-                // An addend that is not a number is the interpreter's before the
-                // host is asked: of nothing times infinity and such an addend the
-                // host says an invalid operation, and x86 does not (R234).
+                // With an addend that is not a number the host is not asked: of
+                // nothing times infinity and such an addend it says an invalid
+                // operation, and x86 does not (R234). What x86 makes then, and of
+                // any that is not a number, is made beside the block (R306).
                 self.put(a64::fcmp(double, z, z));
-                self.bail_if_unordered(at, n);
+                let before = self.mends.len();
+                self.mends.push(Mend { jump: self.w.len(), double, a: Some(x), b: y, packed: None, c: Some(z), high_c: None, again: Some((false, 0)), back: None });
+                self.put(a64::b_cond(Cond::Vs, 0));
                 self.put(a64::fmadd(double, negated, minus, V0, x, y, z));
                 self.put(a64::fcmp(double, V0, V0));
-                self.bail_if_unordered(at, n);
+                self.mend_if_unordered(double, Some(x), y);
+                self.mends[before].back = Some(self.w.len());
                 self.merge_low(double, reg, reg, V0);
+                let _ = (at, n);
             }
             // The FMAs of every element (R258).
             op if is_fma_packed(op) => self.fma_packed(ins, at, n),
