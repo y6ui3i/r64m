@@ -2903,15 +2903,14 @@ impl Emit<'_> {
     /// element it is asked here, with the second of the two multiplied replaced by
     /// the addend where the addend is no number: nothing is multiplied by infinity
     /// there, of which with such an addend the host says an invalid operation and
-    /// x86 does not (R234). What the one replaced says, if it signals, its larger
-    /// with itself says.
+    /// x86 does not (R234). What the one replaced says, if it signals, the mending
+    /// says when it asks whether it is a number.
     fn mend(&mut self, m: &Mend) {
         let back = m.back.unwrap_or(m.jump + 1) as i32;
         if let Some((t, high)) = m.packed {
             let halves = [Some((V0, m.a, m.b, m.c)), high.map(|(a, b)| (VX, a, b, m.high_c))];
             for (d, a, b, c) in halves.into_iter().flatten() {
                 if let (Some((minus, turned)), Some(x), Some(z)) = (m.again, a, c) {
-                    self.put(a64::vfmax(m.double, t, b, b));
                     self.put(a64::vfcm(Fcm::Eq, m.double, t, z, z));
                     self.put(a64::bsl(t, b, z));
                     self.fma_addend(m.double, turned, d, z, d);
