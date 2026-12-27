@@ -8539,6 +8539,87 @@ mod tests {
     }
 
     #[test]
+    fn a_comparison_of_what_is_not_a_number_is_made_as_x86_makes_it_without_leaving() {
+        // (R308.) VCMPPD, VCMPPS, VCMPSD and VCMPSS of all 32 kinds, at 128 bits
+        // and at 256: of registers every way they can be one, of the upper eight,
+        // and with the operand in memory; over numbers, a zero, an infinity, and
+        // quiet and signalling "not a number", different in each element. Held to
+        // the interpreter (the registers whole, MXCSR), and none leaves for it.
+        let doubles = [1.0, 2.0, f64::NAN, f64::from_bits(0x7ff0_0000_0000_0001), -0.0, f64::INFINITY];
+        let singles = [1.0, 2.0, f32::NAN, f32::from_bits(0x7f80_0001), -0.0, f32::INFINITY];
+        let n = doubles.len();
+        // A register's four words with value `i` in element `at` (of four doubles,
+        // or of eight singles) and the dull number `dull` in the others.
+        let words = |double: bool, i: usize, at: usize, dull: f32| -> [u64; 4] {
+            if double {
+                [0, 1, 2, 3].map(|e| if e == at { doubles[i].to_bits() } else { (dull as f64).to_bits() })
+            } else {
+                let one = |e: usize| if e == at { singles[i].to_bits() as u64 } else { dull.to_bits() as u64 };
+                [0, 1, 2, 3].map(|e| one(2 * e + 1) << 32 | one(2 * e))
+            }
+        };
+        for double in [true, false] {
+            let mut code = Vec::new();
+            let mut programs = Vec::new();
+            for kind in 0..32u8 {
+                for (packed, long) in [(true, false), (true, true), (false, false)] {
+                    for (reg, v, rm) in [(1, 2, Ok(3)), (1, 1, Ok(3)), (1, 2, Ok(1)), (1, 2, Ok(2)), (1, 1, Ok(1)), (9, 10, Ok(11)), (1, 2, Err(8))] {
+                        programs.push(CODE + code.len() as u64);
+                        let mut ins = vexg(1, if packed { double as u8 } else { 2 + double as u8 }, false, 0xc2, reg, v, rm);
+                        ins[2] |= (long as u8) << 2;
+                        code.extend(ins);
+                        code.extend([kind, 0x0f, 0x05]);
+                    }
+                }
+            }
+            let places = if double { 4 } else { 8 };
+            let mut m = guest(&code, &[0; 48]);
+            let mut jit = Jit::new(false, 1).unwrap();
+            let mut checking = Jit::new(true, 1).unwrap();
+            for (a, b) in (0..n).flat_map(|a| (0..n).map(move |b| (a, b))) {
+                // Each element in turn, the first operand's and the second's; and
+                // with the checks, the two in the same one and in neighbours.
+                for (at_a, at_b) in (0..places).flat_map(|x| (0..places).map(move |y| (x, y))) {
+                    let (first, second) = (words(double, a, at_a, 1.5), words(double, b, at_b, 2.5));
+                    for (k, w) in second.iter().enumerate() {
+                        m.write_bytes(DATA + 8 + 8 * k as u64, &w.to_le_bytes()).unwrap();
+                    }
+                    let near = at_a == at_b || at_a + 1 == at_b;
+                    for jit in [Some(&mut jit), near.then_some(&mut checking)].into_iter().flatten() {
+                        for &rip in &programs {
+                            both(jit, &mut m, rip, &|cpu| {
+                                for (r, w) in [(1, first), (2, second), (3, first), (9, second), (10, first), (11, second)] {
+                                    (cpu.xmm[2 * r], cpu.xmm[2 * r + 1], cpu.ymm[2 * r], cpu.ymm[2 * r + 1]) = (w[0], w[1], w[2], w[3]);
+                                }
+                                cpu.reg[RSI] = DATA;
+                            });
+                        }
+                    }
+                }
+            }
+            for jit in [&jit, &checking] {
+                assert!(jit.stats.entered as usize >= programs.len(), "{} of {}", jit.stats.entered, programs.len());
+                assert_eq!(jit.stats.left_for_interpreter, 0);
+            }
+        }
+        // Said outright, of vcmppd xmm1, xmm2, xmm3: less, quietly (17), of a number
+        // and a quiet one is no and says nothing; not less, quietly (21), is yes;
+        // equal with the signal (16) is no and says an invalid operation; and of a
+        // signalling one the quiet kind says it too.
+        let (q, s) = (f64::NAN.to_bits(), 0x7ff0_0000_0000_0001u64);
+        for (kind, y, want, invalid) in [(17u8, q, 0, 0), (21, q, u64::MAX, 0), (16, q, 0, 1), (17, s, 0, 1), (8, q, u64::MAX, 0), (31, q, u64::MAX, 1)] {
+            let code = [vexg(1, 1, false, 0xc2, 1, 2, Ok(3)), vec![kind, 0x0f, 0x05]].concat();
+            let (c, _) = checked(&code, &[], &|c| {
+                (c.xmm[4], c.xmm[5]) = (1.0f64.to_bits(), 1.0f64.to_bits());
+                (c.xmm[6], c.xmm[7]) = (y, 2.0f64.to_bits());
+            });
+            // (The upper element: one and two.)
+            let of_numbers = if matches!(kind, 17 | 31) { u64::MAX } else { 0 };
+            assert_eq!((c.xmm[2], c.xmm[3], c.mxcsr & 1), (want, of_numbers, invalid), "{kind}");
+        }
+    }
+
+    #[test]
     fn an_fma_of_what_is_not_a_number_is_made_as_x86_makes_it_without_leaving() {
         // (R306.) vfmadd231 xmm1, xmm2, xmm3 of every element at 128 bits and at
         // 256, and of one number: XMM2 by XMM3 and XMM1 added. What is not a number
@@ -9800,12 +9881,13 @@ mod tests {
     }
 
     #[test]
-    fn what_a_comparison_has_looked_at_is_looked_at_once() {
+    fn what_a_comparison_has_looked_at_is_looked_at_again() {
         // (R300.) A comparison of a kind that asks for numbers, with YMM1 (or its
         // lower half) first, second or both; one of these; and another such, or an
         // FMA with YMM1 for its addend. What is not a number comes into YMM1 by what
-        // is between, or is there from the start, in one element or in all; the
-        // second look is left out only where nothing has written what was looked at.
+        // is between, or is there from the start, in one element or in all. (R308:
+        // the first look says nothing to the second any more, for what is not a
+        // number goes on from it; each looks, whatever is between.)
         crate::cpu::HASWELL_HERE.with(|h| h.set(true));
         // vcmppd (or vcmpps) reg, v, rm, kind.
         let cmp = |pre: u8, long: bool, reg: u8, v: u8, rm: Result<u8, u8>, kind: u8| [vex3(1, pre, long, 0xc2, reg, v, rm), vec![kind]].concat();
@@ -9857,7 +9939,7 @@ mod tests {
         // How many looks there are.
         let looks = |code: &[&[u8]]| checks_in(&[&code.concat()[..], &[0x0f, 0x05]].concat(), false);
         let of = |x: &str| WRITERS.iter().find(|w| w.1 == x).unwrap().0;
-        for (name, whole, low) in [("nop", 1, 2), ("vmovapd ymm7, ymm1", 1, 2), ("vmovapd ymm1, ymm6", 2, 2), ("pinsrq xmm1, rax, 1", 2, 2), ("vinsertf128 ymm1, ymm1, xmm6, 1", 2, 2)] {
+        for (name, whole, low) in [("nop", 2, 2), ("vmovapd ymm7, ymm1", 2, 2), ("vmovapd ymm1, ymm6", 2, 2), ("pinsrq xmm1, rax, 1", 2, 2), ("vinsertf128 ymm1, ymm1, xmm6, 1", 2, 2)] {
             assert_eq!(looks(&[&firsts[0], of(name), &seconds[0]]), whole, "{name}");
             assert_eq!(looks(&[&firsts[1], of(name), &seconds[0]]), low, "{name}");
         }
