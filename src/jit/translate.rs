@@ -3818,20 +3818,30 @@ impl Emit<'_> {
     /// invalid operation of a quiet one, where the host's comparison would not,
     /// has a comparison of the two as they are before that, for what it says. V0
     /// and the register of the look (V2, or VX of 256 bits) are worked in.
+    ///
+    /// Of one number there is nothing to ask: the two are not in order, the answer
+    /// is yes or no, and the look has said what there is to say.
     fn compare_beside(&mut self, m: &Asked) {
-        let fcm = if m.packed { a64::vfcm } else { a64::fcm };
-        let (t, u) = (if m.halves[1].is_some() { VX } else { V2 }, if m.packed { V0 } else { VX });
+        let yes = matches!(m.kind & 15, 3 | 4 | 5 | 6 | 8 | 9 | 10 | 15);
+        let (t, u) = (if m.halves[1].is_some() { VX } else { V2 }, V0);
         for (d, a, b) in m.halves.into_iter().flatten() {
-            if signals_of_any(m.kind) {
-                self.put(fcm(Fcm::Ge, m.double, u, a, b));
+            if !m.packed {
+                self.put(a64::vlogic(VLogic::Eor, d, d, d));
+                if yes {
+                    self.put(a64::vnot(d, d));
+                }
+                continue;
             }
-            self.put(fcm(Fcm::Eq, m.double, t, a, a));
-            self.put(fcm(Fcm::Eq, m.double, u, b, b));
+            if signals_of_any(m.kind) {
+                self.put(a64::vfcm(Fcm::Ge, m.double, u, a, b));
+            }
+            self.put(a64::vfcm(Fcm::Eq, m.double, t, a, a));
+            self.put(a64::vfcm(Fcm::Eq, m.double, u, b, b));
             self.put(a64::vlogic(VLogic::And, t, t, u));
             self.put(a64::vlogic(VLogic::And, u, a, t));
             self.put(a64::vlogic(VLogic::And, d, b, t));
-            self.compare_into(m.packed, m.double, d, t, u, d, m.kind);
-            if matches!(m.kind & 15, 3 | 4 | 5 | 6 | 8 | 9 | 10 | 15) {
+            self.compare_into(true, m.double, d, t, u, d, m.kind);
+            if yes {
                 self.put(a64::vnot(t, t));
                 self.put(a64::vlogic(VLogic::Orr, d, d, t));
             } else {
@@ -4994,7 +5004,10 @@ impl Emit<'_> {
                     self.compare_into(true, double, reg, V2, v, b, kind);
                 } else {
                     if !compares_as_the_hosts(kind) {
-                        self.put(a64::fcmp(double, v, b));
+                        // The look says what x86 says of what is not a number:
+                        // of a signalling one, or with the kind's signal of any.
+                        let look = if signals_of_any(kind) { a64::fcmpe } else { a64::fcmp };
+                        self.put(look(double, v, b));
                         self.asked.push(Asked { jump: self.w.len(), back: 0, packed: false, double, kind, halves: [Some((V0, v, b)), None] });
                         self.put(a64::b_cond(Cond::Vs, 0));
                         beside = Some(self.asked.len() - 1);

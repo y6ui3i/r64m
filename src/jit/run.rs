@@ -8548,7 +8548,16 @@ mod tests {
         let doubles = [1.0, 2.0, f64::NAN, f64::from_bits(0x7ff0_0000_0000_0001), -0.0, f64::INFINITY];
         let singles = [1.0, 2.0, f32::NAN, f32::from_bits(0x7f80_0001), -0.0, f32::INFINITY];
         let n = doubles.len();
-        let word = |double: bool, i: usize| if double { doubles[i % n].to_bits() } else { (singles[(i + 3) % n].to_bits() as u64) << 32 | singles[i % n].to_bits() as u64 };
+        // A register's four words with value `i` in element `at` (of four doubles,
+        // or of eight singles) and the dull number `dull` in the others.
+        let words = |double: bool, i: usize, at: usize, dull: f32| -> [u64; 4] {
+            if double {
+                [0, 1, 2, 3].map(|e| if e == at { doubles[i].to_bits() } else { (dull as f64).to_bits() })
+            } else {
+                let one = |e: usize| if e == at { singles[i].to_bits() as u64 } else { dull.to_bits() as u64 };
+                [0, 1, 2, 3].map(|e| one(2 * e + 1) << 32 | one(2 * e))
+            }
+        };
         for double in [true, false] {
             let mut code = Vec::new();
             let mut programs = Vec::new();
@@ -8563,25 +8572,32 @@ mod tests {
                     }
                 }
             }
-            for check in [true, false] {
-                let mut m = guest(&code, &[0; 48]);
-                let mut jit = Jit::new(check, 1).unwrap();
-                for a in 0..n {
-                    for b in 0..n {
-                        for k in 0..4 {
-                            m.write_bytes(DATA + 8 + 8 * k as u64, &word(double, b + 2 * k).to_le_bytes()).unwrap();
-                        }
+            let places = if double { 4 } else { 8 };
+            let mut m = guest(&code, &[0; 48]);
+            let mut jit = Jit::new(false, 1).unwrap();
+            let mut checking = Jit::new(true, 1).unwrap();
+            for (a, b) in (0..n).flat_map(|a| (0..n).map(move |b| (a, b))) {
+                // Each element in turn, the first operand's and the second's; and
+                // with the checks, the two in the same one and in neighbours.
+                for (at_a, at_b) in (0..places).flat_map(|x| (0..places).map(move |y| (x, y))) {
+                    let (first, second) = (words(double, a, at_a, 1.5), words(double, b, at_b, 2.5));
+                    for (k, w) in second.iter().enumerate() {
+                        m.write_bytes(DATA + 8 + 8 * k as u64, &w.to_le_bytes()).unwrap();
+                    }
+                    let near = at_a == at_b || at_a + 1 == at_b;
+                    for jit in [Some(&mut jit), near.then_some(&mut checking)].into_iter().flatten() {
                         for &rip in &programs {
-                            both(&mut jit, &mut m, rip, &|cpu| {
-                                for (r, i) in [(1, a), (2, b), (3, b + 1), (9, a), (10, b), (11, a + 3)] {
-                                    (cpu.xmm[2 * r], cpu.xmm[2 * r + 1]) = (word(double, i), word(double, i + 1));
-                                    (cpu.ymm[2 * r], cpu.ymm[2 * r + 1]) = (word(double, i + 2), word(double, i + 4));
+                            both(jit, &mut m, rip, &|cpu| {
+                                for (r, w) in [(1, first), (2, second), (3, first), (9, second), (10, first), (11, second)] {
+                                    (cpu.xmm[2 * r], cpu.xmm[2 * r + 1], cpu.ymm[2 * r], cpu.ymm[2 * r + 1]) = (w[0], w[1], w[2], w[3]);
                                 }
                                 cpu.reg[RSI] = DATA;
                             });
                         }
                     }
                 }
+            }
+            for jit in [&jit, &checking] {
                 assert!(jit.stats.entered as usize >= programs.len(), "{} of {}", jit.stats.entered, programs.len());
                 assert_eq!(jit.stats.left_for_interpreter, 0);
             }
