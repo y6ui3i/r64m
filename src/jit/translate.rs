@@ -4345,8 +4345,10 @@ impl Emit<'_> {
     ///   is not a number if either is not, and says an invalid operation of a
     ///   signalling one alone, as x86 does for every kind; and FCMEQ is as quiet.
     ///   The larger is the first where the first is not less, the smaller where it
-    ///   is not greater: that is GE and LE, in order; and LT is in order (the
-    ///   larger is itself) and not GE. Their opposites are the same turned.
+    ///   is not greater: that is GE and LE, in order. LT is that the larger is the
+    ///   second and the two are not equal (which does not wait for the larger: 1%
+    ///   of `a < b` over asking whether the larger is itself). Their opposites are
+    ///   the same turned.
     /// - Equal or not in order, and not equal and in order: FCMEQ, and whether the
     ///   larger is itself.
     /// - Those that signal of any that is not a number, where FCMEQ would not: the
@@ -4381,9 +4383,9 @@ impl Emit<'_> {
                     self.put(fcm(Fcm::Eq, double, d, t, a));
                     not = matches!(kind, 22 | 25);
                 } else {
-                    self.put(fcm(Fcm::Eq, double, u, t, a));
-                    self.put(fcm(Fcm::Eq, double, t, t, t));
-                    self.put(if matches!(kind, 17 | 30) { a64::vlogic(VLogic::Bic, d, t, u) } else { a64::vlogic(VLogic::Orn, d, u, t) });
+                    self.put(fcm(Fcm::Eq, double, u, t, b));
+                    self.put(fcm(Fcm::Eq, double, t, a, b));
+                    self.put(if matches!(kind, 17 | 30) { a64::vlogic(VLogic::Bic, d, u, t) } else { a64::vlogic(VLogic::Orn, d, t, u) });
                 }
             }
             // Equal or not in order; not equal and in order.
