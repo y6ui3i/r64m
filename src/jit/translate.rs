@@ -452,19 +452,6 @@ struct Mend {
     back: Option<usize>,
 }
 
-/// A look at the operands of a comparison of floats of a kind that is not the
-/// host's, whose jump goes to `Emit::compare_beside` (R308): where the jump is and
-/// the word to come back to, of every element or of one, the precision, the kind,
-/// and for each half the register written, the first operand and the second.
-struct Asked {
-    jump: usize,
-    back: usize,
-    packed: bool,
-    double: bool,
-    kind: u8,
-    halves: [Option<(u8, u8, u8)>; 2],
-}
-
 /// What a block knows of a vector register (`Emit::numbers`): no element of its
 /// lower half, or of its upper, is other than a number, read as doubles or as
 /// singles.
@@ -951,17 +938,10 @@ fn sse_spends_flags(op: u16, imm: i64) -> bool {
 /// with x86's signal (R269)? The first eight are: equality and the two of
 /// order say nothing of what is quietly not a number, the two of less do. And
 /// the four of greater that signal. The rest signal where the host's would not,
-/// or not where it would: those are done here only of numbers.
+/// or not where it would: those are made of what the host has that does
+/// (`Emit::compare_into`: R309).
 fn compares_as_the_hosts(kind: u8) -> bool {
     matches!(kind, 0..=7 | 9 | 10 | 13 | 14)
-}
-
-/// Does a comparison of this kind, one of those that are not the host's, say an
-/// invalid operation of anything that is not a number, a quiet one too? The
-/// eight that are equal, not equal, in order, not in order, never and always, of
-/// the upper sixteen (the lower sixteen's are quiet).
-fn signals_of_any(kind: u8) -> bool {
-    kind >= 16 && matches!(kind & 3, 0 | 3)
 }
 
 /// Reads the instruction at `rip` from its bytes, if it is one of those translated.
@@ -2089,8 +2069,6 @@ struct Emit<'a> {
     bails: Vec<(usize, u64, usize)>,
     /// The checks whose jump goes to `mend` (R298).
     mends: Vec<Mend>,
-    /// The looks whose jump goes to `compare_beside` (R308).
-    asked: Vec<Asked>,
     /// The instruction being translated: where it is, and how many of the block
     /// came before it (for a way out to the interpreter from inside it).
     now: (u64, usize),
@@ -3783,74 +3761,6 @@ impl Emit<'_> {
         self.bail_if_unordered(at, n);
     }
 
-    /// A jump, if any element of any of `of` is not a number, to code beside the
-    /// block that makes the comparison of `kind`, one that is not the host's, as
-    /// x86 makes it of those (R308). `of` is registers of the host's, each with the
-    /// guest's register it is the lower half of, or the upper, if it is one: one
-    /// look at all that are not known to be numbers already (R300), and nothing
-    /// more is known of them after it. `halves` is what is compared. Whoever asks
-    /// writes the host's comparisons of numbers next and then sets the word to
-    /// come back to, past them. `t` is to work in. Nothing, if all are known.
-    fn numbers_or_beside(&mut self, double: bool, kind: u8, t: u8, of: &[(u8, Option<(u8, bool)>)], halves: [Option<(u8, u8, u8)>; 2]) -> Option<usize> {
-        let mut so_far = None;
-        for &(x, guest) in of {
-            if guest.is_some_and(|(i, upper)| self.numbers[i as usize] & numbers_in(double, upper) != 0) {
-                continue;
-            }
-            if let Some(had) = so_far.replace(x) {
-                self.put(a64::vfmax(double, t, had, x));
-                so_far = Some(t);
-            }
-        }
-        let x = so_far?;
-        self.put(a64::fmax_across(double, t, x));
-        self.put(a64::fcmp(double, t, t));
-        self.asked.push(Asked { jump: self.w.len(), back: 0, packed: true, double, kind, halves });
-        self.put(a64::b_cond(Cond::Vs, 0));
-        Some(self.asked.len() - 1)
-    }
-
-    /// That code (R308). Where both elements are numbers they are asked of each
-    /// (quietly: a signalling one says an invalid operation, as it does to x86
-    /// whatever the kind), and where they are not both are made nothing, so that
-    /// the host's comparison says nothing of them; then what x86's kind says of two
-    /// that are not in order is put there: yes or no. A kind that x86 has say an
-    /// invalid operation of a quiet one, where the host's comparison would not,
-    /// has a comparison of the two as they are before that, for what it says. V0
-    /// and the register of the look (V2, or VX of 256 bits) are worked in.
-    ///
-    /// Of one number there is nothing to ask: the two are not in order, the answer
-    /// is yes or no, and the look has said what there is to say.
-    fn compare_beside(&mut self, m: &Asked) {
-        let yes = matches!(m.kind & 15, 3 | 4 | 5 | 6 | 8 | 9 | 10 | 15);
-        let (t, u) = (if m.halves[1].is_some() { VX } else { V2 }, V0);
-        for (d, a, b) in m.halves.into_iter().flatten() {
-            if !m.packed {
-                self.put(a64::vlogic(VLogic::Eor, d, d, d));
-                if yes {
-                    self.put(a64::vnot(d, d));
-                }
-                continue;
-            }
-            if signals_of_any(m.kind) {
-                self.put(a64::vfcm(Fcm::Ge, m.double, u, a, b));
-            }
-            self.put(a64::vfcm(Fcm::Eq, m.double, t, a, a));
-            self.put(a64::vfcm(Fcm::Eq, m.double, u, b, b));
-            self.put(a64::vlogic(VLogic::And, t, t, u));
-            self.put(a64::vlogic(VLogic::And, u, a, t));
-            self.put(a64::vlogic(VLogic::And, d, b, t));
-            self.compare_into(true, m.double, d, t, u, d, m.kind);
-            if yes {
-                self.put(a64::vnot(t, t));
-                self.put(a64::vlogic(VLogic::Orr, d, d, t));
-            } else {
-                self.put(a64::vlogic(VLogic::And, d, d, t));
-            }
-        }
-        self.put(a64::b(m.back as i32 - self.w.len() as i32));
-    }
-
     /// The smaller, or the larger, of each element of `a` and `b`, into `d`, which
     /// may be either (R255, R300): `a`'s where it is the smaller (larger), else
     /// `b`'s, x86's rule for zeros and for what is not a number. The comparison
@@ -4423,36 +4333,88 @@ impl Emit<'_> {
     }
 
     /// A comparison of floats into `d`, all ones where it holds (R255; R269: all
-    /// 32 kinds, which are sixteen, each with and without the signal that is not
-    /// kept here). `a` is the first source and `b` the second, and `d` may be
-    /// either; `t` is another register.
+    /// 32 kinds, which are sixteen, each with and without a signal). `a` is the
+    /// first source and `b` the second, and `d` may be either; `t` and `u` are two
+    /// more registers, worked in by the kinds that are not the host's.
     ///
-    /// A kind that is not the host's (`compares_as_the_hosts`) is made here for
-    /// numbers alone, and whoever asks for it has seen to what is not one
-    /// (`compare_beside`: R308); of numbers it is the one of the sixteen it is
-    /// named after, and nothing is signalled.
-    fn compare_into(&mut self, packed: bool, double: bool, d: u8, t: u8, a: u8, b: u8, kind: u8) {
+    /// Those twenty (`compares_as_the_hosts`) are made of what the host has that
+    /// says what x86 says of what is not a number, with no look at the operands
+    /// and no jump (R309; R308 made them beside the block):
+    ///
+    /// - The orders that are quiet. The larger of the two (FMAX), or the smaller,
+    ///   is not a number if either is not, and says an invalid operation of a
+    ///   signalling one alone, as x86 does for every kind; and FCMEQ is as quiet.
+    ///   The larger is the first where the first is not less, the smaller where it
+    ///   is not greater: that is GE and LE, in order; and LT is in order (the
+    ///   larger is itself) and not GE. Their opposites are the same turned.
+    /// - Equal or not in order, and not equal and in order: FCMEQ, and whether the
+    ///   larger is itself.
+    /// - Those that signal of any that is not a number, where FCMEQ would not: the
+    ///   host's orders both ways, which signal so, or one for the signal alone.
+    /// - Never and always: the signal alone.
+    fn compare_into(&mut self, packed: bool, double: bool, d: u8, t: u8, u: u8, a: u8, b: u8, kind: u8) {
         let fcm = if packed { a64::vfcm } else { a64::fcm };
-        let ordered = !compares_as_the_hosts(kind);
-        let kind = kind & 15;
+        let mut not = false;
         match kind {
-            0 | 4 | 8 | 12 => self.put(fcm(Fcm::Eq, double, d, a, b)),
-            1 | 5 => self.put(fcm(Fcm::Gt, double, d, b, a)),
-            2 | 6 => self.put(fcm(Fcm::Ge, double, d, b, a)),
-            9 | 13 => self.put(fcm(Fcm::Ge, double, d, a, b)),
-            10 | 14 => self.put(fcm(Fcm::Gt, double, d, a, b)),
-            // ORD: each is equal to itself.
-            3 | 7 if !ordered && a == b => self.put(fcm(Fcm::Eq, double, d, a, a)),
-            3 | 7 if !ordered => {
-                self.put(fcm(Fcm::Eq, double, t, a, a));
-                self.put(fcm(Fcm::Eq, double, d, b, b));
-                self.put(a64::vlogic(VLogic::And, d, d, t));
+            _ if compares_as_the_hosts(kind) => {
+                let kind = kind & 15;
+                match kind {
+                    0 | 4 => self.put(fcm(Fcm::Eq, double, d, a, b)),
+                    1 | 5 => self.put(fcm(Fcm::Gt, double, d, b, a)),
+                    2 | 6 => self.put(fcm(Fcm::Ge, double, d, b, a)),
+                    9 | 13 => self.put(fcm(Fcm::Ge, double, d, a, b)),
+                    10 | 14 => self.put(fcm(Fcm::Gt, double, d, a, b)),
+                    // ORD: each is equal to itself.
+                    _ if a == b => self.put(fcm(Fcm::Eq, double, d, a, a)),
+                    _ => {
+                        self.put(fcm(Fcm::Eq, double, t, a, a));
+                        self.put(fcm(Fcm::Eq, double, d, b, b));
+                        self.put(a64::vlogic(VLogic::And, d, d, t));
+                    }
+                }
+                not = matches!(kind, 3 | 4 | 5 | 6 | 9 | 10);
             }
-            // Never (and of numbers, never without order); always.
-            _ => self.put(a64::vlogic(VLogic::Eor, d, d, d)),
+            // LT, LE, GE and GT in order, and their opposites.
+            17 | 18 | 21 | 22 | 25 | 26 | 29 | 30 => {
+                self.put(a64::extreme(matches!(kind, 17 | 21 | 25 | 29), packed, double, t, a, b));
+                if matches!(kind, 18 | 22 | 25 | 29) {
+                    self.put(fcm(Fcm::Eq, double, d, t, a));
+                    not = matches!(kind, 22 | 25);
+                } else {
+                    self.put(fcm(Fcm::Eq, double, u, t, a));
+                    self.put(fcm(Fcm::Eq, double, t, t, t));
+                    self.put(if matches!(kind, 17 | 30) { a64::vlogic(VLogic::Bic, d, t, u) } else { a64::vlogic(VLogic::Orn, d, u, t) });
+                }
+            }
+            // Equal or not in order; not equal and in order.
+            8 | 12 => {
+                self.put(a64::extreme(true, packed, double, t, a, b));
+                self.put(fcm(Fcm::Eq, double, u, a, b));
+                self.put(fcm(Fcm::Eq, double, t, t, t));
+                self.put(if kind == 8 { a64::vlogic(VLogic::Orn, d, u, t) } else { a64::vlogic(VLogic::Bic, d, t, u) });
+            }
+            // Equal, and not equal, with the signal.
+            16 | 20 => {
+                self.put(fcm(Fcm::Ge, double, u, a, b));
+                self.put(fcm(Fcm::Eq, double, d, a, b));
+                not = kind == 20;
+            }
+            // Greater or less (not equal and in order; its opposite is equal or not
+            // in order), and either not less (in order; its opposite is not).
+            19 | 23 | 24 | 28 => {
+                let op = || if matches!(kind, 24 | 28) { Fcm::Gt } else { Fcm::Ge };
+                self.put(fcm(op(), double, u, a, b));
+                self.put(fcm(op(), double, t, b, a));
+                self.put(a64::vlogic(VLogic::Orr, d, u, t));
+                not = matches!(kind, 19 | 24);
+            }
+            // Never and always.
+            _ => {
+                self.put(if kind >= 16 { fcm(Fcm::Ge, double, u, a, b) } else { a64::extreme(true, packed, double, u, a, b) });
+                self.put(a64::vlogic(VLogic::Eor, d, d, d));
+                not = kind & 15 == 15;
+            }
         }
-        // (Of numbers, ORD is always and UNORD never.)
-        let not = if ordered { matches!(kind, 4 | 5 | 6 | 7 | 9 | 10 | 12 | 15) } else { matches!(kind, 3 | 4 | 5 | 6 | 9 | 10) };
         if not {
             self.put(a64::vnot(d, d));
         }
@@ -4515,20 +4477,8 @@ impl Emit<'_> {
         if ins.op == 0x1c2 {
             let kind = ins.imm as u8;
             let high = self.upper_out(reg);
-            let mut beside = None;
-            if !compares_as_the_hosts(kind) {
-                let of = |upper: bool| match ins.rm {
-                    Rm::Reg(s) => Some((s, upper)),
-                    Rm::Mem { .. } => None,
-                };
-                let halves = [Some((high, hv, hb)), Some((reg, v, b))];
-                beside = self.numbers_or_beside(double, kind, VX, &[(v, Some((v, false))), (hv, Some((v, true))), (b, of(false)), (hb, of(true))], halves);
-            }
-            self.compare_into(true, double, high, VX, hv, hb, kind);
-            self.compare_into(true, double, reg, VX, v, b, kind);
-            if let Some(i) = beside {
-                self.asked[i].back = self.w.len();
-            }
+            self.compare_into(true, double, high, VX, V0, hv, hb, kind);
+            self.compare_into(true, double, reg, VX, V0, v, b, kind);
             self.upper_put(reg);
         } else {
             let byte = ins.imm as u8;
@@ -4992,30 +4942,10 @@ impl Emit<'_> {
                 let double = if packed { pre == 1 } else { double };
                 let b = self.fsrc(ins.rm, if packed { FpSize::Q } else { low });
                 let kind = ins.imm as u8;
-                let mut beside = None;
                 if packed {
-                    if !compares_as_the_hosts(kind) {
-                        let of = match ins.rm {
-                            Rm::Reg(s) => Some((s, false)),
-                            Rm::Mem { .. } => None,
-                        };
-                        beside = self.numbers_or_beside(double, kind, V2, &[(v, Some((v, false))), (b, of)], [Some((reg, v, b)), None]);
-                    }
-                    self.compare_into(true, double, reg, V2, v, b, kind);
+                    self.compare_into(true, double, reg, V2, V0, v, b, kind);
                 } else {
-                    if !compares_as_the_hosts(kind) {
-                        // The look says what x86 says of what is not a number:
-                        // of a signalling one, or with the kind's signal of any.
-                        let look = if signals_of_any(kind) { a64::fcmpe } else { a64::fcmp };
-                        self.put(look(double, v, b));
-                        self.asked.push(Asked { jump: self.w.len(), back: 0, packed: false, double, kind, halves: [Some((V0, v, b)), None] });
-                        self.put(a64::b_cond(Cond::Vs, 0));
-                        beside = Some(self.asked.len() - 1);
-                    }
-                    self.compare_into(false, double, V0, V2, v, b, kind);
-                }
-                if let Some(i) = beside {
-                    self.asked[i].back = self.w.len();
+                    self.compare_into(false, double, V0, V2, VX, v, b, kind);
                 }
                 if !packed {
                     self.merge_low(double, reg, v, V0);
@@ -5818,7 +5748,6 @@ pub struct Spare {
     lookups: Vec<u32>,
     bails: Vec<(usize, u64, usize)>,
     mends: Vec<Mend>,
-    asked: Vec<Asked>,
     checks: Vec<(usize, usize)>,
     outs: Vec<(usize, u64, bool)>,
     takens: Vec<(usize, usize)>,
@@ -5846,7 +5775,7 @@ fn emptied<T>(v: &mut Vec<T>) -> Vec<T> {
 /// than one thread: every load and store of the guest's memory keeps x86's order
 /// between threads.
 pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &Refused, given_up: &Refused, spare: &mut Spare) -> Option<Built> {
-    let mut e = Emit { w: emptied(&mut spare.words), marked: false, kept: [None; KEPT_FOR], indexed: None, keep_next: 0, nothing: 0, numbers: [0; 16], made: None, held: 0, ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), mends: emptied(&mut spare.mends), asked: emptied(&mut spare.asked), now: (0, 0), run: None, runs: Vec::new(), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, strict: strict(), plain: false, refused: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new), idle: Vec::new(), leaves: None };
+    let mut e = Emit { w: emptied(&mut spare.words), marked: false, kept: [None; KEPT_FOR], indexed: None, keep_next: 0, nothing: 0, numbers: [0; 16], made: None, held: 0, ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), mends: emptied(&mut spare.mends), now: (0, 0), run: None, runs: Vec::new(), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, strict: strict(), plain: false, refused: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new), idle: Vec::new(), leaves: None };
     let mut starts = emptied(&mut spare.starts);
     let mut taken: Vec<Taken> = Vec::new();
     let mut sse = false;
@@ -6844,7 +6773,6 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
             e.lookups.retain(|&at| (at as usize) < before);
             e.bails.retain(|&(jump, _, _)| jump < before);
             e.mends.retain(|m| m.jump < before);
-            e.asked.retain(|m| m.jump < before);
             e.moves.retain(|&(start, _, _)| start < before);
             e.idle.retain(|&word| word < before);
             e.due = due_before;
@@ -6921,12 +6849,6 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
         e.w[m.jump] |= ((e.w.len() - m.jump) as u32 & 0x7_ffff) << 5;
         e.put(a64::nop());
     }
-    let mut asked = std::mem::take(&mut e.asked);
-    let near_asked = e.w.len();
-    for m in &asked {
-        e.w[m.jump] |= ((e.w.len() - m.jump) as u32 & 0x7_ffff) << 5;
-        e.put(a64::nop());
-    }
     // And the checks' ways out (R149): a load from an address no host has, which
     // names the instruction; the handler of faults keeps the address.
     let mut checks = std::mem::take(&mut e.checks);
@@ -6949,11 +6871,6 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
         e.mend(&m);
     }
     spare.mends = mends;
-    for (i, m) in asked.drain(..).enumerate() {
-        e.w[near_asked + i] = a64::b((e.w.len() - near_asked - i) as i32);
-        e.compare_beside(&m);
-    }
-    spare.asked = asked;
     // And what the ways out to constant addresses go to until they are joined.
     let mut outs = std::mem::take(&mut e.outs);
     for (branch, rip, on) in outs.drain(..) {

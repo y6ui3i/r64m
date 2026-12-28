@@ -563,6 +563,19 @@ pub fn vfmax(double: bool, rd: u8, rn: u8, rm: u8) -> u32 {
     0x4e20_f400 | ty(double) | r(rm) << 16 | r(rn) << 5 | r(rd)
 }
 
+/// The larger of each two elements (FMAX) or the smaller (FMIN), or of the lowest
+/// two alone: not a number if either is not, and an invalid operation of a
+/// signalling one alone (R309).
+pub fn extreme(larger: bool, packed: bool, double: bool, rd: u8, rn: u8, rm: u8) -> u32 {
+    let op = match (packed, larger) {
+        (true, true) => 0x4e20_f400,
+        (true, false) => 0x4ea0_f400,
+        (false, true) => 0x1e20_4800,
+        (false, false) => 0x1e20_5800,
+    };
+    op | ty(double) | r(rm) << 16 | r(rn) << 5 | r(rd)
+}
+
 /// Four 32-bit integers as singles (SCVTF), rounded as the host is set to; and
 /// four singles as integers, cut off toward zero (FCVTZS): what does not fit is the
 /// largest or the smallest integer and what is not a number is zero, as of one
@@ -685,6 +698,8 @@ pub enum VLogic {
     And = 0x4e20_1c00,
     Bic = 0x4e60_1c00,
     Orr = 0x4ea0_1c00,
+    /// The first, or what the second is not (ORN; R309).
+    Orn = 0x4ee0_1c00,
     Eor = 0x6e20_1c00,
 }
 
