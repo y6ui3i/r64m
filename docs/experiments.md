@@ -345,3 +345,4 @@ number passes the file's last, a new file is begun.
 - R310: what a short process pays at its start, since R267 (2026-12-30)
 - R311: how often an address is arrived at before its block is made, again (2026-12-30)
 - R312: the processor is told of new code only what it asks to be told (2026-12-30)
+- R313: a start of Python on Graviton3, by the line (2026-12-30)
