@@ -9881,13 +9881,13 @@ mod tests {
     }
 
     #[test]
-    fn what_a_comparison_has_looked_at_is_looked_at_again() {
+    fn a_comparison_looks_at_nothing_and_says_nothing_of_its_operands() {
         // (R300.) A comparison of a kind that asks for numbers, with YMM1 (or its
         // lower half) first, second or both; one of these; and another such, or an
         // FMA with YMM1 for its addend. What is not a number comes into YMM1 by what
-        // is between, or is there from the start, in one element or in all. (R308:
-        // the first look says nothing to the second any more, for what is not a
-        // number goes on from it; each looks, whatever is between.)
+        // is between, or is there from the start, in one element or in all. (R309:
+        // a comparison looks at nothing, so nothing is known of its operands after
+        // it, and the FMA looks at its addend whatever came before.)
         crate::cpu::HASWELL_HERE.with(|h| h.set(true));
         // vcmppd (or vcmpps) reg, v, rm, kind.
         let cmp = |pre: u8, long: bool, reg: u8, v: u8, rm: Result<u8, u8>, kind: u8| [vex3(1, pre, long, 0xc2, reg, v, rm), vec![kind]].concat();
@@ -9936,18 +9936,19 @@ mod tests {
             }
         }
         assert!(jit.stats.entered as usize >= programs.len());
-        // How many looks there are.
-        let looks = |code: &[&[u8]]| checks_in(&[&code.concat()[..], &[0x0f, 0x05]].concat(), false);
-        let of = |x: &str| WRITERS.iter().find(|w| w.1 == x).unwrap().0;
-        for (name, whole, low) in [("nop", 2, 2), ("vmovapd ymm7, ymm1", 2, 2), ("vmovapd ymm1, ymm6", 2, 2), ("pinsrq xmm1, rax, 1", 2, 2), ("vinsertf128 ymm1, ymm1, xmm6, 1", 2, 2)] {
-            assert_eq!(looks(&[&firsts[0], of(name), &seconds[0]]), whole, "{name}");
-            assert_eq!(looks(&[&firsts[1], of(name), &seconds[0]]), low, "{name}");
+        // No kind has a look or a jump, of registers or of memory; and what the two
+        // that numpy's code for AVX2 asks for take over a kind that is the host's
+        // (one word for each half): LT_OQ three more for each half, LE_OQ one.
+        let whole = |code: &[&[u8]]| [&code.concat()[..], &[0x0f, 0x05]].concat();
+        for kind in 0..32 {
+            assert_eq!(checks_in(&whole(&[&cmp(1, true, 7, 1, Ok(2), kind), &cmp(0, false, 5, 1, Err(96), kind)]), false), 0, "{kind}");
         }
-        // Singles are not doubles; memory is looked at each time; and a kind that is
-        // the host's looks at nothing.
-        assert_eq!(looks(&[&firsts[0], &seconds[4]]), 2);
-        assert_eq!(looks(&[&seconds[1], &seconds[1]]), 2);
-        assert_eq!(looks(&[&cmp(1, true, 7, 1, Ok(2), 13)]), 0);
+        let words = |kind: u8| {
+            let code = whole(&[&cmp(1, true, 7, 1, Ok(2), kind)]);
+            translate::translate_with(&guest(&code, &[]), CODE, false, false, &Default::default(), &no_runs(&code), &mut Default::default()).unwrap().words.len()
+        };
+        assert_eq!(words(17) - words(13), 6);
+        assert_eq!(words(18) - words(13), 2);
         crate::cpu::HASWELL_HERE.with(|h| h.set(false));
     }
 

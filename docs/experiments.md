@@ -341,3 +341,4 @@ number passes the file's last, a new file is begun.
 - R306: the FMAs of what is not a number (2026-12-19)
 - R307: the README's numbers taken again (2026-12-19)
 - R308: the compares of floats whose kind is not the host's, of what is not a number (2026-12-28)
+- R309: the compares of floats whose kind is not the host's, with no look and no jump (2026-12-28)
