@@ -974,11 +974,7 @@ impl Read {
     fn once(&mut self, m: &Mem, at: u64) -> Option<Ins> {
         let (code, have) = m.code_at(at);
         let bytes = unsafe { std::slice::from_raw_parts(code, have) };
-        // (No bytes at all are not an instruction, and no slot is of none: an
-        // empty slot says it had none.)
-        if have == 0 {
-            return None;
-        }
+        // (An empty slot is of no bytes at address zero, which are no instruction.)
         let key = if have == 15 {
             [u64::from_le_bytes(bytes[..8].try_into().unwrap()), u64::from_le_bytes(bytes[7..].try_into().unwrap())]
         } else {
