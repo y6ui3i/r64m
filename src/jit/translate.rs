@@ -614,7 +614,7 @@ enum Rm {
 }
 
 /// One instruction as read: enough of it to translate, or it is not read at all.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Ins {
     /// The opcode; one behind 0Fh has 100h added.
     op: u16,
@@ -942,6 +942,57 @@ fn sse_spends_flags(op: u16, imm: i64) -> bool {
 /// (`Emit::compare_into`: R309).
 fn compares_as_the_hosts(kind: u8) -> bool {
     matches!(kind, 0..=7 | 9 | 10 | 13 | 14)
+}
+
+/// What has been read (R310): the instruction that some bytes at an address are,
+/// or that they are none that is translated. The reading on for dead flags reads
+/// what the block's own instructions are, and what the readings on of the blocks
+/// before it have read, several times each: a sixth of a short process's time was
+/// the reading. An instruction is what its bytes and its address make it (and the
+/// CPU that r64m is), so a slot is good for as long as the bytes are the same,
+/// whatever was written to the guest's code between.
+pub struct Read {
+    slots: Box<[Slot; READ_SLOTS]>,
+}
+
+/// The address, how many bytes there were and which CPU r64m is, the bytes (the
+/// first eight and the last eight of fifteen), and what they were read as.
+type Slot = (u64, u8, [u64; 2], Option<Ins>);
+
+const READ_SLOTS: usize = 1024;
+
+impl Default for Read {
+    fn default() -> Read {
+        // (Not built on the stack and moved: it is a hundred thousand bytes.)
+        let slots: Box<[Slot]> = vec![(0, 0, [0; 2], None); READ_SLOTS].into_boxed_slice();
+        Read { slots: slots.try_into().ok().unwrap() }
+    }
+}
+
+impl Read {
+    /// The instruction at `at` in the guest's memory (`read`).
+    fn once(&mut self, m: &Mem, at: u64) -> Option<Ins> {
+        let (code, have) = m.code_at(at);
+        let bytes = unsafe { std::slice::from_raw_parts(code, have) };
+        // (No bytes at all are not an instruction, and no slot is of none: an
+        // empty slot says it had none.)
+        if have == 0 {
+            return None;
+        }
+        let key = if have == 15 {
+            [u64::from_le_bytes(bytes[..8].try_into().unwrap()), u64::from_le_bytes(bytes[7..].try_into().unwrap())]
+        } else {
+            let mut all = [0u8; 15];
+            all[..have].copy_from_slice(bytes);
+            [u64::from_le_bytes(all[..8].try_into().unwrap()), u64::from_le_bytes(all[7..].try_into().unwrap())]
+        };
+        let which = have as u8 | (crate::cpu::haswell() as u8) << 4 | (crate::cpu::v1() as u8) << 5;
+        let slot = &mut self.slots[at as usize % READ_SLOTS];
+        if (slot.0, slot.1, slot.2) != (at, which, key) {
+            *slot = (at, which, key, read(bytes, at));
+        }
+        slot.3
+    }
 }
 
 /// Reads the instruction at `rip` from its bytes, if it is one of those translated.
@@ -1629,6 +1680,8 @@ struct Scan<'a, 'b> {
     /// Each instruction read, from and to, noted where a cache of translations is in
     /// use (R084): with none, nothing is noted, and nothing is allocated (R086).
     reads: Option<&'b mut Vec<(u64, u64)>>,
+    /// What has been read before (R310).
+    memo: &'b mut Read,
     /// A conditional jump of the block was passed that the host's flags answer: the
     /// flags are dead as a record, but the host's are asked for.
     asked: bool,
@@ -1658,8 +1711,7 @@ impl Scan<'_, '_> {
                 return false;
             }
             self.budget -= 1;
-            let (code, have) = self.m.code_at(at);
-            let Some(ins) = read(unsafe { std::slice::from_raw_parts(code, have) }, at) else {
+            let Some(ins) = self.memo.once(self.m, at) else {
                 return false;
             };
             let next = at.wrapping_add(ins.len as u64);
@@ -2011,6 +2063,8 @@ fn run_vector(ins: &Ins) -> bool {
 
 struct Emit<'a> {
     w: Vec<u32>,
+    /// What has been read before (R310).
+    memo: &'a mut Read,
     /// The instruction being translated is behind VEX: its operand in memory may be
     /// at any address (R123).
     vex: bool,
@@ -2133,7 +2187,7 @@ impl Emit<'_> {
         // back off it if the answer is not used (R086).
         let noted = self.read.len();
         let reads = (super::cache::on() || cfg!(test)).then_some(&mut self.read);
-        let mut scan = Scan { m: self.m, budget: 48, span: (at, at), reads, asked: false, block: self.rip, goes_on: !self.exact, within: self.exact };
+        let mut scan = Scan { m: self.m, budget: 48, span: (at, at), reads, memo: &mut *self.memo, asked: false, block: self.rip, goes_on: !self.exact, within: self.exact };
         let dead = scan.dead(at, host, room, 2);
         let (asked, (lo, hi)) = (scan.asked, scan.span);
         if !dead {
@@ -5753,6 +5807,7 @@ pub struct Spare {
     checks: Vec<(usize, usize)>,
     outs: Vec<(usize, u64, bool)>,
     takens: Vec<(usize, usize)>,
+    read_before: Read,
     /// The first word of the record of the flags as it is where the block is to
     /// begin (R203), or zero: what a block that begins with a conditional jump
     /// supposes the record to be.
@@ -5777,7 +5832,7 @@ fn emptied<T>(v: &mut Vec<T>) -> Vec<T> {
 /// than one thread: every load and store of the guest's memory keeps x86's order
 /// between threads.
 pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &Refused, given_up: &Refused, spare: &mut Spare) -> Option<Built> {
-    let mut e = Emit { w: emptied(&mut spare.words), marked: false, kept: [None; KEPT_FOR], indexed: None, keep_next: 0, nothing: 0, numbers: [0; 16], made: None, held: 0, ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), mends: emptied(&mut spare.mends), now: (0, 0), run: None, runs: Vec::new(), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, strict: strict(), plain: false, refused: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new), idle: Vec::new(), leaves: None };
+    let mut e = Emit { w: emptied(&mut spare.words), memo: &mut spare.read_before, marked: false, kept: [None; KEPT_FOR], indexed: None, keep_next: 0, nothing: 0, numbers: [0; 16], made: None, held: 0, ordered, seg: 0, flags: None, m, rip, exact, skip: false, seen: None, read: emptied(&mut spare.read), later: None, host: true, bails: emptied(&mut spare.bails), mends: emptied(&mut spare.mends), now: (0, 0), run: None, runs: Vec::new(), ins_start: 0, checks: emptied(&mut spare.checks), checked: [None; 16], due: false, strict: strict(), plain: false, refused: false, moves: Vec::new(), addr_from: None, vex: false, pads: emptied(&mut spare.pads), outs: emptied(&mut spare.outs), lookups: emptied(&mut spare.lookups), exits: COUNTING.load(std::sync::atomic::Ordering::Relaxed).then(Vec::new), idle: Vec::new(), leaves: None };
     let mut starts = emptied(&mut spare.starts);
     let mut taken: Vec<Taken> = Vec::new();
     let mut sse = false;
@@ -5832,9 +5887,7 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
         } else if let Some(end) = resume.take() {
             at = end;
         }
-        let (code, have) = m.code_at(at);
-        let bytes = unsafe { std::slice::from_raw_parts(code, have) };
-        let ins = if starts.len() < MOST { read(bytes, at) } else { None };
+        let ins = if starts.len() < MOST { e.memo.once(m, at) } else { None };
         // An instruction that names RSP as a register in a way not translated with
         // RSP's register holding the host's address is the interpreter's (R214).
         let stack = ins.as_ref().map_or(Stack::No, stack_use);
@@ -5909,8 +5962,7 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
         let later = e.later.take();
         if !e.exact && !e.skip && room > 0 {
             if let (Some(l), Some(host)) = (later_of(&ins), host_flags_of(&ins)) {
-                let (code, have) = m.code_at(next);
-                let jump = read(unsafe { std::slice::from_raw_parts(code, have) }, next);
+                let jump = e.memo.once(m, next);
                 let answered = jump.is_some_and(|j| {
                     matches!(j.op, 0x70..=0x7f | 0x180..=0x18f) && condition(j.op as u8 & 15, host).is_some()
                 });
@@ -7348,5 +7400,63 @@ mod tests {
         }
         // With REX, register 4 as a byte is SPL: read.
         assert!(read(&[0x40, 0x0f, 0xb6, 0xc4], 0).is_some());
+    }
+
+    /// R310: what was read before is given again only for the same bytes at the
+    /// same address, read as the same CPU.
+    #[test]
+    fn an_instruction_read_before_is_read_again_when_its_bytes_are_others() {
+        use super::{Ins, Read, read};
+        use crate::mem::{Mem, R, W, X};
+        const CODE: u64 = 0x40_0000;
+        let mut m = Mem::reserve().unwrap();
+        m.map(CODE, 8192, R | W | X).unwrap();
+        let mut memo = Read::default();
+        let mut reads = |m: &mut Mem, at: u64, bytes: &[u8]| -> Option<Ins> {
+            m.write_bytes(at, bytes).unwrap();
+            let (code, have) = m.code_at(at);
+            let plain = read(unsafe { std::slice::from_raw_parts(code, have) }, at);
+            assert_eq!(memo.once(m, at), plain, "{bytes:02x?} at {at:#x}");
+            assert_eq!(memo.once(m, at), plain, "{bytes:02x?} at {at:#x}, a second time");
+            plain
+        };
+        // mov eax, ebx; then add eax, ebx where it was.
+        let mov = reads(&mut m, CODE, &[0x89, 0xd8]).unwrap();
+        let add = reads(&mut m, CODE, &[0x01, 0xd8]).unwrap();
+        assert_eq!((mov.op, add.op), (0x89, 0x01));
+        // The same bytes at an address that falls in the same slot: relative to
+        // RIP, another address.
+        let near = reads(&mut m, CODE, &[0x8b, 0x05, 0x10, 0, 0, 0]).unwrap();
+        let far = reads(&mut m, CODE + super::READ_SLOTS as u64, &[0x8b, 0x05, 0x10, 0, 0, 0]).unwrap();
+        assert_ne!(near.rm, far.rm);
+        assert_eq!(reads(&mut m, CODE, &[0x8b, 0x05, 0x10, 0, 0, 0]), Some(near));
+        // Fifteen bytes that differ in the last alone: add dword [rsp + d], i
+        // behind four prefixes that do nothing.
+        let mut long = [0x2e, 0x2e, 0x2e, 0x2e, 0x81, 0x84, 0x24, 0x10, 0x20, 0, 0, 1, 2, 3, 4];
+        let one = reads(&mut m, CODE, &long).unwrap();
+        long[14] = 5;
+        let other = reads(&mut m, CODE, &long).unwrap();
+        assert_eq!(one.len, 15);
+        assert_ne!(one.imm, other.imm);
+        // In the eighth byte alone.
+        long[7] = 0x11;
+        assert_ne!(reads(&mut m, CODE, &long).unwrap().rm, other.rm);
+        // At a page's end with nothing after it: the bytes there are, and one
+        // fewer of them is another instruction or none.
+        let end = CODE + 8192;
+        assert_eq!(reads(&mut m, end - 2, &[0x89, 0xd8]).map(|i| i.op), Some(0x89));
+        assert_eq!(reads(&mut m, end - 1, &[0x89]), None);
+        assert_eq!(reads(&mut m, end - 1, &[0x90]).map(|i| i.len), Some(1));
+        // VFMADD231PD is a Haswell's: none as an Ivy Bridge, one as a Haswell, and
+        // none again.
+        let fma = [0xc4, 0xe2, 0xf1, 0xb8, 0xc2];
+        assert_eq!(reads(&mut m, CODE, &fma), None);
+        crate::cpu::HASWELL_HERE.with(|h| h.set(true));
+        let as_a_haswell = reads(&mut m, CODE, &fma);
+        crate::cpu::HASWELL_HERE.with(|h| h.set(false));
+        assert!(as_a_haswell.is_some());
+        assert_eq!(reads(&mut m, CODE, &fma), None);
+        // Where nothing is mapped there is nothing to read.
+        assert_eq!(memo.once(&m, end), None);
     }
 }
