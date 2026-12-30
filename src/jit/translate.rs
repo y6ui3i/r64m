@@ -7443,6 +7443,11 @@ mod tests {
         assert_eq!(reads(&mut m, end - 2, &[0x89, 0xd8]).map(|i| i.op), Some(0x89));
         assert_eq!(reads(&mut m, end - 1, &[0x89]), None);
         assert_eq!(reads(&mut m, end - 1, &[0x90]).map(|i| i.len), Some(1));
+        // One byte at a page's end, and then the page after it is there, of
+        // zeros: the same bytes with nothing after them were none.
+        assert_eq!(reads(&mut m, end - 1, &[0x89]), None);
+        m.map(end, 4096, R | W | X).unwrap();
+        assert_eq!(reads(&mut m, end - 1, &[0x89]).map(|i| i.len), Some(2));
         // VFMADD231PD is a Haswell's: none as an Ivy Bridge, one as a Haswell, and
         // none again.
         let fma = [0xc4, 0xe2, 0xf1, 0xb8, 0xc2];
@@ -7453,6 +7458,6 @@ mod tests {
         assert!(as_a_haswell.is_some());
         assert_eq!(reads(&mut m, CODE, &fma), None);
         // Where nothing is mapped there is nothing to read.
-        assert_eq!(memo.once(&m, end), None);
+        assert_eq!(memo.once(&m, end + 4096), None);
     }
 }
