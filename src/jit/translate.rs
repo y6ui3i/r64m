@@ -5854,6 +5854,59 @@ fn emptied<T>(v: &mut Vec<T>) -> Vec<T> {
     v
 }
 
+/// The x87 instruction at `at`, if one is there that a block calls for (ADR 0027):
+/// how long it is, and what is read of it here for `cpu::x87_once`. Not those that
+/// read or write the flags, which a block keeps as a record; and none with a
+/// prefix but the two segments', 66h and REX.
+fn x87_read(m: &Mem, at: u64) -> Option<(u64, u64)> {
+    let (p, have) = m.code_at(at);
+    let b = unsafe { std::slice::from_raw_parts(p, have) };
+    let mut i = 0;
+    let (mut read, mut rex) = (0u64, 0u64);
+    while let Some(&prefix) = b.get(i) {
+        // REX counts only where the opcode is next.
+        match prefix {
+            0x64 => (read, rex) = (read & !(3 << 17) | 1 << 17, 0),
+            0x65 => (read, rex) = (read & !(3 << 17) | 2 << 17, 0),
+            0x66 => (read, rex) = (read | 1 << 16, 0),
+            0x40..=0x4f => rex = prefix as u64,
+            _ => break,
+        }
+        i += 1;
+    }
+    let op = *b.get(i)?;
+    if !(0xd8..=0xdf).contains(&op) {
+        return None;
+    }
+    let modrm = *b.get(i + 1)?;
+    read |= op as u64 | rex << 8 | (i as u64 + 1) << 20 | (have as u64) << 24;
+    i += 2;
+    let (md, rm) = (modrm >> 6, modrm & 7);
+    if md == 3 {
+        // FCMOV; FCOMI, FUCOMI and their popping forms.
+        if matches!(op, 0xda | 0xdb) && modrm < 0xe0 || matches!(op, 0xdb | 0xdf) && (0xe8..=0xf7).contains(&modrm) {
+            return None;
+        }
+    } else {
+        if rm == 4 {
+            let sib = *b.get(i)?;
+            i += 1;
+            if md == 0 && sib & 7 == 5 {
+                i += 4;
+            }
+        }
+        match (md, rm) {
+            (1, _) => i += 1,
+            (2, _) | (0, 5) => i += 4,
+            _ => {}
+        }
+    }
+    (i <= have).then_some((i as u64, read))
+}
+
+/// How many x87 instructions a block of them has at most (ADR 0027).
+const MOST_X87: usize = 8;
+
 /// The same, with the vectors of `spare`; with `ordered`, for a process that has more
 /// than one thread: every load and store of the guest's memory keeps x86's order
 /// between threads.
@@ -5921,7 +5974,24 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
         // Not translated, or enough: the block ends before it.
         let Some(ins) = ins else {
             if starts.is_empty() {
-                return None;
+                // x87 instructions in a row, each called for (ADR 0027): a block of
+                // their own, which the blocks before and after are joined to.
+                while starts.len() < MOST_X87 && let Some((len, read)) = x87_read(m, at) {
+                    let n = starts.len();
+                    starts.push((e.w.len() as u32, at));
+                    e.begin(at, n);
+                    e.constant(T1, at);
+                    e.constant(T0, read);
+                    e.put(a64::mem_imm(Size::X, Op::Load, T2, CPU, offset_of!(Cpu, x87_call) as u32));
+                    e.put(a64::blr(T2));
+                    // Not finished: the interpreter's.
+                    e.bails.push((e.w.len(), at, n));
+                    e.put(a64::cbz(true, true, T0, 0));
+                    at += len;
+                }
+                if starts.is_empty() {
+                    return None;
+                }
             }
             e.settle(at, starts.len());
             e.leave(at, starts.len());

@@ -715,6 +715,7 @@ impl Jit {
         let expected = if self.check && alone { self.interpreted(id, c, m) } else { None };
         let start = self.timed.then(std::time::Instant::now);
         c.no_table = self.none.as_ptr() as u64;
+        (c.mem_now, c.x87_call) = (m as *mut Mem as u64, super::x87_call as *const () as u64);
         // (Nothing but the way out writes it while generated code runs.)
         let mxcsr = c.mxcsr;
         let reason = unsafe { enter(c, self.blocks[id].code, m.base(), self.table.as_ptr()) };
@@ -1349,6 +1350,14 @@ fn differs(want: &Cpu, got: &Cpu, written: &[(u64, Vec<u8>)], m: &Mem) -> Option
     if want.mxcsr & !DENORMAL != got.mxcsr & !DENORMAL {
         said.push(format!("MXCSR {:#x} -> {:#x}", want.mxcsr, got.mxcsr));
     }
+    // The x87 (ADR 0027), and whether it is in use. (Not the other parts: a block
+    // that loads the XMM registers marks them whatever it then does, R114.)
+    if want.x87.fx_get() != got.x87.fx_get() {
+        said.push(format!("the x87 {:x?} -> {:x?}", want.x87.fx_get(), got.x87.fx_get()));
+    }
+    if want.in_use & 1 != got.in_use & 1 {
+        said.push(format!("the x87 in use {} -> {}", want.in_use & 1, got.in_use & 1));
+    }
     // What the interpreter left at each place it wrote: the last write to a byte is
     // the one that stands, so they are laid over one another in their order.
     let mut bytes: HashMap<u64, u8> = HashMap::new();
@@ -1396,7 +1405,7 @@ mod tests {
         let mut alone = Cpu::new(rip, DATA + 4096);
         set(&mut alone);
         m.log_writes();
-        while cpu::step(&mut alone, m).expect("the interpreter runs it") != Step::Syscall {}
+        while cpu::step(&mut alone, m).unwrap_or_else(|stop| panic!("the interpreter runs it: {stop:?} at {:#x}", alone.rip)) != Step::Syscall {}
         let wrote = m.undo_writes();
 
         let mut c = Cpu::new(rip, DATA + 4096);
@@ -10825,6 +10834,202 @@ mod tests {
         for code in [&[0x0fu8, 0xa3, 0x1e][..], &[0x0f, 0xba, 0x2e, 1], &[0x0f, 0xba, 0x36, 1], &[0x0f, 0xba, 0x3e, 1], &[0x66, 0x0f, 0xba, 0x26, 1], &[0x0f, 0xba, 0xc0, 1]] {
             assert!(translate(&guest(code, &[]), CODE, false).is_none(), "{code:02x?}");
         }
+    }
+
+    /// ADR 0027: which x87 instructions a block calls for.
+    #[test]
+    fn x87_instructions_in_a_row_are_a_block_of_their_own() {
+        let block_at = |code: &[u8]| translate(&guest(code, &[]), CODE, false).map(|b| b.starts.len());
+        assert_eq!(block_at(&[0xd9, 0xe8, 0xd9, 0xeb, 0xde, 0xc1, 0x0f, 0x05]), Some(3)); // fld1; fldpi; faddp
+        assert_eq!(block_at(&[0xdf, 0xe0, 0x0f, 0x05]), Some(1)); // fnstsw ax
+        assert_eq!(block_at(&[0x66, 0xd9, 0x36, 0x0f, 0x05]), Some(1)); // fnstenv [rsi], the 16-bit layout
+        assert_eq!(block_at(&[0x64, 0x41, 0xdd, 0x06, 0x0f, 0x05]), Some(1)); // fld qword fs:[r14]
+        // An ordinary instruction is not theirs.
+        assert_eq!(block_at(&[0xd9, 0xe8, 0x83, 0xc0, 0x01, 0x0f, 0x05]), Some(1));
+        // Eight at most.
+        assert_eq!(block_at(&[[0xd9u8, 0xe8].repeat(9), vec![0x0f, 0x05]].concat()), Some(8));
+        // Those that read or write the flags are the interpreter's: FCOMI, FUCOMIP,
+        // FCMOVB, FCMOVNE.
+        assert_eq!(block_at(&[0xd9, 0xe8, 0xdb, 0xf1, 0x0f, 0x05]), Some(1));
+        for flags in [[0xdb, 0xf1], [0xdf, 0xe9], [0xda, 0xc1], [0xdb, 0xc9]] {
+            assert_eq!(block_at(&[&flags[..], &[0x0f, 0x05]].concat()), None, "{flags:02x?}");
+        }
+        // And those with a prefix that is not read: 67h, LOCK, a REX that another
+        // prefix follows counts for nothing.
+        assert_eq!(block_at(&[0x67, 0xd9, 0x06, 0x0f, 0x05]), None);
+        assert_eq!(block_at(&[0xf0, 0xd9, 0x06, 0x0f, 0x05]), None);
+    }
+
+    /// ADR 0027: every opcode of the x87 with every ModRM, from three states of the
+    /// stack, by blocks each checked and by blocks joined, held to the interpreter.
+    #[test]
+    fn every_x87_instruction_called_for_from_a_block_is_the_interpreters() {
+        // fninit; and fldpi, fld1, fld qword [rdi], fld tbyte [rdi+10h]; and eight
+        // pushed, which is full.
+        let some = [0xdb, 0xe3, 0xd9, 0xeb, 0xd9, 0xe8, 0xdd, 0x07, 0xdb, 0x6f, 0x10];
+        let full = [&[0xdb, 0xe3][..], &[0xd9, 0xe8, 0xd9, 0xeb].repeat(4)].concat();
+        let preludes: [&[u8]; 3] = [&[0xdb, 0xe3], &some, &full];
+        // fnstsw ax; fstp tbyte [rdi+300h]; syscall.
+        let tail = [0xdf, 0xe0, 0xdb, 0xbf, 0x00, 0x03, 0x00, 0x00, 0x0f, 0x05];
+        let mut code: Vec<u8> = Vec::new();
+        let mut programs = Vec::new();
+        for prelude in preludes {
+            for op in 0xd8..=0xdfu8 {
+                let mut forms: Vec<Vec<u8>> = (0xc0..=0xffu8).map(|modrm| vec![op, modrm]).collect();
+                for r in 0..8u8 {
+                    let r = r << 3;
+                    forms.push(vec![op, r | 0x06]); // [rsi]
+                    forms.push(vec![op, r | 0x46, 0x08]); // [rsi+8]
+                    forms.push(vec![op, r | 0x86, 0x80, 0x00, 0x00, 0x00]); // [rsi+80h]
+                    forms.push(vec![op, r | 0x44, 0x9e, 0x04]); // [rsi+rbx*4+4]
+                    forms.push(vec![op, r | 0x04, 0x9d, 0x00, 0x01, 0x60, 0x00]); // [rbx*4+600100h], no base
+                    forms.push(vec![op, r | 0x05]); // [rip+...], filled in below
+                    forms.push(vec![0x41, op, r | 0x06]); // [r14]
+                    forms.push(vec![0x66, op, r | 0x06]); // [rsi], the 16-bit layouts
+                    forms.push(vec![0x64, op, r | 0x06]); // fs:[rsi]
+                }
+                for mut form in forms {
+                    programs.push(CODE + code.len() as u64);
+                    code.extend(prelude);
+                    if form.len() == 2 && form[1] & 0xc7 == 0x05 {
+                        let next = CODE + (code.len() + 6) as u64;
+                        form.extend(((DATA + 0x100 - next) as u32).to_le_bytes());
+                    }
+                    code.extend(&form);
+                    code.extend(tail);
+                }
+            }
+        }
+        // What the operands are: doubles; and words a control word can be.
+        let doubles: Vec<u8> = (0..512).flat_map(|i| (1.5f64 * (i as f64 - 40.0)).to_le_bytes()).collect();
+        let mut words: Vec<u8> = (0..4096).map(|i| (i * 7 + 3) as u8).collect();
+        for at in (0x100..0x200).step_by(0x40) {
+            words[at..at + 4].copy_from_slice(&[0x7f, 0x03, 0x00, 0x00]);
+        }
+        let set = |c: &mut Cpu| {
+            c.reg = [DATA + 0x100; 16];
+            (c.reg[RBX], c.reg[crate::cpu::RDI], c.reg[crate::cpu::RSP], c.reg[14], c.fs_base) = (1, DATA + 0x200, DATA + 4096, DATA + 0x180, 0x40);
+        };
+        for data in [&doubles, &words] {
+            for check in [true, false] {
+                let mut m = guest(&code, data);
+                let mut jit = Jit::new(check, 1).unwrap();
+                let (mut ran, mut left) = (0, 0);
+                for &rip in &programs {
+                    // What the interpreter does not run to its end is not compared: an
+                    // opcode not written, an exception unmasked by what was loaded.
+                    let mut alone = Cpu::new(rip, DATA + 4096);
+                    set(&mut alone);
+                    m.log_writes();
+                    let whole = loop {
+                        match cpu::step(&mut alone, &mut m) {
+                            Ok(Step::Syscall) => break true,
+                            Ok(_) => {}
+                            Err(_) => break false,
+                        }
+                    };
+                    m.undo_writes();
+                    if !whole {
+                        left += 1;
+                        continue;
+                    }
+                    both(&mut jit, &mut m, rip, &set);
+                    ran += 1;
+                }
+                // Most are run, and in blocks: more of their instructions than two
+                // to a program.
+                assert!(ran > 2000 && left > 0, "{ran} run, {left} left");
+                assert!(jit.stats.in_blocks > 3 * ran, "{} in blocks of {ran} programs", jit.stats.in_blocks);
+            }
+        }
+    }
+
+    /// ADR 0027, point 4: an x87 instruction that is not finished is left for the
+    /// interpreter with nothing changed, and stops as the interpreter's does.
+    #[test]
+    fn an_x87_instruction_in_a_block_that_is_not_finished_is_the_interpreters() {
+        let programs: [(&[u8], &str); 4] = [
+            // fld1; fstp qword [rdx], RDX nowhere; syscall.
+            (&[0xd9, 0xe8, 0xdd, 0x1a, 0x0f, 0x05], "a store that faults"),
+            // fld1; fadd qword [rdx]; syscall.
+            (&[0xd9, 0xe8, 0xdc, 0x02, 0x0f, 0x05], "a load that faults"),
+            // fld1; fnsave [rdx+rsi-90_0000h+fa0h]: 108 bytes, the page's last 96 there.
+            (&[0xd9, 0xe8, 0xdd, 0xb4, 0x32, 0xa0, 0x0f, 0x70, 0xff, 0x0f, 0x05], "a store that faults part of the way"),
+            // fninit; fldcw [rsi] (the invalid operation unmasked); fstp st(0) of an
+            // empty stack; fld1, which waits; syscall.
+            (&[0xdb, 0xe3, 0xd9, 0x2e, 0xdd, 0xd8, 0xd9, 0xe8, 0x0f, 0x05], "an exception unmasked"),
+        ];
+        for (code, what) in programs {
+            for check in [true, false] {
+                let set = |c: &mut Cpu| (c.reg[RDX], c.reg[RSI]) = (0x90_0000, DATA);
+                let mut m = guest(code, &[0x7e, 0x03]);
+                let mut alone = Cpu::new(CODE, DATA + 4096);
+                set(&mut alone);
+                m.log_writes();
+                let stopped = loop {
+                    match cpu::step(&mut alone, &mut m) {
+                        Ok(Step::Next) => {}
+                        Ok(_) => panic!("{what}: the interpreter ran it all"),
+                        Err(stop) => break stop,
+                    }
+                };
+                let wrote = m.undo_writes();
+                let mut jit = Jit::new(check, 1).unwrap();
+                let mut c = Cpu::new(CODE, DATA + 4096);
+                set(&mut c);
+                let Event::Stop(stop) = jit.run(&mut c, &mut m) else { panic!("{what}: it went on") };
+                assert_eq!(stop, stopped, "{what}");
+                assert_eq!(differs(&alone, &c, &wrote, &m), None, "{what}");
+                assert!(jit.stats.in_blocks >= 1, "{what}: no block ran");
+            }
+        }
+    }
+
+    /// ADR 0027, point 6: `--jit-check` sees the x87.
+    #[test]
+    fn the_check_of_a_block_compares_the_x87() {
+        // fld1; syscall.
+        let mut m = guest(&[0xd9, 0xe8, 0x0f, 0x05], &[]);
+        let before = Cpu::new(CODE, DATA + 4096);
+        let mut after = before.clone();
+        cpu::step(&mut after, &mut m).unwrap();
+        (after.rip, after.steps) = (before.rip, before.steps);
+        let said = differs(&before, &after, &[], &m).expect("they differ");
+        assert!(said.contains("the x87 (") && said.contains("the x87 in use 0 -> 1"), "{said}");
+        after.in_use = 0;
+        assert!(differs(&before, &after, &[], &m).is_some_and(|said| !said.contains("in use")));
+        assert_eq!(differs(&after, &after, &[], &m), None);
+    }
+
+    /// ADR 0027, point 2: the XMM registers a block has loaded, and what the blocks'
+    /// arithmetic has raised in the host's flags, are as they were after the call.
+    #[test]
+    fn an_x87_instruction_called_for_keeps_the_xmm_registers_and_the_hosts_flags() {
+        // mov ecx, 3; again: addsd xmm1, xmm2; fldpi; fsqrt; fsin; fld qword [rsi];
+        // fdivp; divsd xmm3, xmm1 (not exact); fstp tbyte [rdi]; movaps xmm9, xmm15;
+        // sub ecx, 1; jne again; syscall.
+        let code = [
+            0xb9, 3, 0, 0, 0, 0xf2, 0x0f, 0x58, 0xca, 0xd9, 0xeb, 0xd9, 0xfa, 0xd9, 0xfe, 0xdd, 0x06, 0xde, 0xf9, 0xf2, 0x0f, 0x5e, 0xd9, 0xdb, 0x3f, 0x45, 0x0f, 0x28, 0xcf, 0x83,
+            0xe9, 0x01, 0x75, 0xe3, 0x0f, 0x05,
+        ];
+        let data = 3.0f64.to_le_bytes();
+        let set = |c: &mut Cpu| {
+            (c.reg[RSI], c.reg[crate::cpu::RDI]) = (DATA, DATA + 0x100);
+            for i in 0..16 {
+                (c.xmm[2 * i], c.xmm[2 * i + 1]) = ((1.25 + i as f64).to_bits(), 0x1111_1111_1111_1111 * i as u64);
+            }
+        };
+        let (c, _) = checked(&code, &data, &set);
+        // The division's result is not exact, and nothing else of SSE's raised
+        // anything: the x87's square root, in the host's floats, is not MXCSR's.
+        assert_eq!(c.mxcsr & 0x3f, 0x20);
+        assert_eq!((c.xmm[18], c.xmm[19], c.xmm[31]), ((1.25 + 15.0f64).to_bits(), 0x1111_1111_1111_1111 * 15, 0x1111_1111_1111_1111 * 15));
+        // With nothing of SSE's that is not exact, MXCSR has no flag: what the x87
+        // raised in the host's flags between two of SSE's instructions is not kept.
+        let mut exact = code;
+        exact[19..23].copy_from_slice(&[0xf2, 0x0f, 0x58, 0xd9]); // addsd xmm3, xmm1
+        let (c, _) = checked(&exact, &data, &set);
+        assert_eq!(c.mxcsr & 0x3f, 0);
     }
 
     /// R318: BT of memory by a constant, which is taken by the operand's width.

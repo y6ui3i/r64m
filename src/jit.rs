@@ -71,6 +71,102 @@ pub const LEFT_BY_FAULT: u64 = 1;
 /// there, it is the interpreter's this time.
 pub const LEFT_FOR_THE_INTERPRETER: u64 = 2;
 
+/// Runs the one x87 instruction at `at` for generated code (ADR 0027): `read` is
+/// what was read of it when its block was made (`cpu::x87_once`). Zero if it was
+/// run; otherwise the instruction is the interpreter's to run.
+extern "C" fn x87_for_a_block(cpu: *mut Cpu, at: u64, read: u64) -> u64 {
+    // The thread's own, which nothing else touches while its generated code runs.
+    let c = unsafe { &mut *cpu };
+    let m = unsafe { &mut *(c.mem_now as *mut crate::mem::Mem) };
+    !crate::cpu::x87_once(c, m, at, read) as u64
+}
+
+/// What generated code calls for an x87 instruction (ADR 0027), the instruction's
+/// address in x17 and what was read of it in x16: the guest's registers are stored
+/// in the `Cpu` as the way out stores them, the instruction is run, the registers
+/// are loaded again. What `x87_for_a_block` said is in x16 when it comes back.
+///
+/// If a block has loaded the XMM registers they are stored and loaded too, and the
+/// host's flags of exceptions, which are the blocks' then (R116), are kept: the
+/// x87's arithmetic uses the host's floats in places.
+///
+/// A signal that came meanwhile is looked for as the way in looks; from the look
+/// to the return the host's handler tells it by x27 and x28 (`runs_blocks`).
+///
+/// # Safety
+/// Only from generated code gone into by `enter`, whose frame is above.
+#[unsafe(naked)]
+pub unsafe extern "C" fn x87_call() {
+    core::arch::naked_asm!(
+        "stp x29, x30, [sp, #-32]!",
+        "sub x4, x4, x20",
+        "stp x0, x1, [x19, #{reg}]",
+        "stp x2, x3, [x19, #{reg} + 16]",
+        "stp x4, x5, [x19, #{reg} + 32]",
+        "stp x6, x7, [x19, #{reg} + 48]",
+        "stp x8, x9, [x19, #{reg} + 64]",
+        "stp x10, x11, [x19, #{reg} + 80]",
+        "stp x12, x13, [x19, #{reg} + 96]",
+        "stp x14, x15, [x19, #{reg} + 112]",
+        "mov x1, x17",
+        "mov x2, x16",
+        "ldr x17, [sp, #{loaded} + 32]",
+        "cbz x17, 1f",
+        "mrs x17, fpsr",
+        "str x17, [sp, #16]",
+        "add x17, x19, #{xmm}",
+        "stp q0, q1, [x17]",
+        "stp q2, q3, [x17, #32]",
+        "stp q4, q5, [x17, #64]",
+        "stp q6, q7, [x17, #96]",
+        "stp q8, q9, [x17, #128]",
+        "stp q10, q11, [x17, #160]",
+        "stp q12, q13, [x17, #192]",
+        "stp q14, q15, [x17, #224]",
+        "1:",
+        "mov x0, x19",
+        "bl {step}",
+        "mov x16, x0",
+        "ldr x17, [sp, #{loaded} + 32]",
+        "cbz x17, 2f",
+        "ldr x17, [sp, #16]",
+        "msr fpsr, x17",
+        "add x17, x19, #{xmm}",
+        "ldp q0, q1, [x17]",
+        "ldp q2, q3, [x17, #32]",
+        "ldp q4, q5, [x17, #64]",
+        "ldp q6, q7, [x17, #96]",
+        "ldp q8, q9, [x17, #128]",
+        "ldp q10, q11, [x17, #160]",
+        "ldp q12, q13, [x17, #192]",
+        "ldp q14, q15, [x17, #224]",
+        "2:",
+        "ldp x0, x1, [x19, #{reg}]",
+        "ldp x2, x3, [x19, #{reg} + 16]",
+        "ldp x4, x5, [x19, #{reg} + 32]",
+        "add x4, x4, x20",
+        "ldp x6, x7, [x19, #{reg} + 48]",
+        "ldp x8, x9, [x19, #{reg} + 64]",
+        "ldp x10, x11, [x19, #{reg} + 80]",
+        "ldp x12, x13, [x19, #{reg} + 96]",
+        "ldp x14, x15, [x19, #{reg} + 112]",
+        // The look (the one `orr` of x27 here is what `find_window` looks for).
+        "ldr w17, [x19, #{kick}]",
+        "cbz w17, 3f",
+        "orr x27, x27, #0x8000000000000000",
+        "ldr x28, [x19, #{none}]",
+        "3:",
+        "ldp x29, x30, [sp], #32",
+        "ret",
+        reg = const offset_of!(Cpu, reg),
+        xmm = const offset_of!(Cpu, xmm),
+        kick = const offset_of!(Cpu, kick),
+        none = const offset_of!(Cpu, no_table),
+        loaded = const XMM_LOADED,
+        step = sym x87_for_a_block,
+    )
+}
+
 /// Goes into generated code at `code` with the guest's registers loaded from `cpu`,
 /// and comes back when that code jumps to the way out (the address in x24), with the
 /// registers stored again and the reason it put in x16.
@@ -214,6 +310,10 @@ static PIECES: [[AtomicUsize; 2]; 1024] = [const { [const { AtomicUsize::new(0) 
 /// reading the way in's own instructions (the two that bound it are there once).
 static WINDOW: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
+/// And the stretch of `x87_call` from after its look for a signal to after its
+/// return (ADR 0027), found the same way.
+static WINDOW_OF_THE_CALL: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
 fn find_window() {
     const CLEARS_THE_COUNT: u32 = 0xd280_001b; // mov x27, #0
     const JUMPS_IN: u32 = 0xd61f_0220; // br x17
@@ -223,6 +323,15 @@ fn find_window() {
     let jumps = (clears..clears + 8).find(|&i| word(i) == JUMPS_IN).expect("and jumps soon after");
     WINDOW[0].store(code as usize + 4 * (clears + 1), Ordering::Release);
     WINDOW[1].store(code as usize + 4 * (jumps + 1), Ordering::Release);
+    const SETS_THE_BIT: u32 = 0xb241_037b; // orr x27, x27, #0x8000000000000000
+    const RETURNS: u32 = 0xd65f_03c0; // ret
+    let code = x87_call as *const u32;
+    let word = |i: usize| unsafe { code.add(i).read() };
+    let sets = (0..96).find(|&i| word(i) == SETS_THE_BIT).expect("the call sets the bit");
+    let returns = (sets..sets + 8).find(|&i| word(i) == RETURNS).expect("and returns soon after");
+    // From the branch over the setting, which is after the look.
+    WINDOW_OF_THE_CALL[0].store(code as usize + 4 * (sets - 1), Ordering::Release);
+    WINDOW_OF_THE_CALL[1].store(code as usize + 4 * (returns + 1), Ordering::Release);
 }
 
 /// Was a thread interrupted at this address running generated code, or about to (in
@@ -231,7 +340,8 @@ fn find_window() {
 /// thread's word alone.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn runs_blocks(at: usize) -> bool {
-    is_generated(at) || (at >= WINDOW[0].load(Ordering::Acquire) && at < WINDOW[1].load(Ordering::Acquire))
+    let within = |w: &[AtomicUsize; 2]| at >= w[0].load(Ordering::Acquire) && at < w[1].load(Ordering::Acquire);
+    is_generated(at) || within(&WINDOW) || within(&WINDOW_OF_THE_CALL)
 }
 
 /// Is this address of the host's in generated code? (For the profile.)
@@ -595,6 +705,48 @@ mod tests {
         let way_in = enter as *const () as usize;
         assert!(begin > way_in && end < way_in + 400);
         assert!(runs_blocks(begin) && runs_blocks(end - 4) && !runs_blocks(end) && !runs_blocks(way_in));
+    }
+
+    #[test]
+    fn the_call_for_an_x87_instruction_tells_the_block_of_a_signal_that_came() {
+        // ADR 0027. A block that takes the count's top bit off, calls for the FNOP
+        // at the guest's 1000h, and is left with 9 if the bit is set after, with 7
+        // if not, and with 5 if the instruction was not run.
+        find_window();
+        let mut m = Mem::reserve().unwrap();
+        m.map(0x1000, 4096, crate::mem::R | crate::mem::W | crate::mem::X).unwrap();
+        m.write_bytes(0x1000, &[0xd9, 0xd0]).unwrap();
+        let mut code = Code::new(1 << 16).unwrap();
+        // and x27, x27, #0x7fffffffffffffff
+        let mut block = vec![0x9240_fb7b];
+        block.push(a64::movz(true, 17, 0x1000, 0));
+        // What was read of it: the opcode, one byte before ModRM, two that can be run.
+        block.push(a64::movz(true, 16, 0xd9, 0));
+        block.push(a64::movk(true, 16, 0x0210, 16));
+        block.push(a64::mem_imm(Size::X, Op::Load, 25, CPU, offset_of!(Cpu, x87_call) as u32));
+        block.push(a64::blr(25));
+        block.push(a64::cbz(true, true, 16, 8));
+        block.push(a64::tbnz_top(RAN, 4));
+        block.extend(leave(7));
+        block.extend(leave(9));
+        block.extend(leave(5));
+        let none = [[0u64; 2]; 1];
+        for kick in [0, 1] {
+            let mut c = cpu();
+            (c.mem_now, c.x87_call, c.no_table) = (&mut m as *mut Mem as u64, x87_call as *const () as u64, none.as_ptr() as u64);
+            let before = c.reg;
+            c.kick = kick;
+            assert_eq!(run(&mut code, &block, &mut c, &m), [7, 9][kick as usize]);
+            // The registers are as they were, and the x87 is in use.
+            assert_eq!((c.reg, c.in_use & 1), (before, 1));
+        }
+        // The stretch the host's handler knows: from the branch after the look to
+        // the return, five instructions.
+        let (begin, end) = (WINDOW_OF_THE_CALL[0].load(Ordering::Acquire), WINDOW_OF_THE_CALL[1].load(Ordering::Acquire));
+        assert_eq!(end - begin, 20);
+        let call = x87_call as *const () as usize;
+        assert!(begin > call && end < call + 400);
+        assert!(runs_blocks(begin) && runs_blocks(end - 4) && !runs_blocks(end) && !runs_blocks(begin - 4) && !runs_blocks(call));
     }
 
     #[test]

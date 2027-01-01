@@ -101,6 +101,11 @@ pub struct Cpu {
     /// is its table while a signal waits (R224): every lookup then goes out to r64m.
     /// Written before generated code is gone into; zero where there is no table.
     pub no_table: u64,
+    /// The guest's memory, as an address, while generated code runs, and the address
+    /// of the piece of assembly that code calls for an x87 instruction (ADR 0027;
+    /// `jit::x87_call`). Written before generated code is gone into.
+    pub mem_now: u64,
+    pub x87_call: u64,
     /// Which parts of the state have been touched since they were last made new, as
     /// the CPU keeps it and XSAVE says it (XSTATE_BV): bit 0 the x87, bit 1 the XMM
     /// registers and MXCSR, bit 2 the upper halves. What sets and clears each is as
@@ -162,6 +167,8 @@ impl Cpu {
             rep_whole: false,
             kick: 0,
             no_table: 0,
+            mem_now: 0,
+            x87_call: 0,
             ymm: [0; 32],
             aside: [0; 64],
             aside_reg: [0; 16],
@@ -847,6 +854,43 @@ pub fn step(c: &mut Cpu, m: &mut Mem) -> R<Step> {
             }
         }
     }
+}
+
+/// Runs the x87 instruction at `at` for a block (ADR 0027), whose prefixes and
+/// opcode were read when the block was made: `read` is the opcode, REX in the
+/// second byte, the 66h prefix in bit 16, the segment in bits 17 and 18, how many
+/// bytes come before ModRM in bits 20 to 23 and how many bytes can be run there in
+/// bits 24 to 27 (`translate::x87_read`). False if it was not finished: nothing
+/// has changed then but what the interpreter changes too before it stops, and the
+/// instruction is the interpreter's. The count of instructions is the block's.
+pub fn x87_once(c: &mut Cpu, m: &mut Mem, at: u64, read: u64) -> bool {
+    // (The block was made of these bytes, which can be run.)
+    let code = unsafe { m.base().add(at as usize) } as *const u8;
+    c.rip = at;
+    c.in_use |= 1;
+    let mut run = Run {
+        c: &mut *c,
+        m: &mut *m,
+        code,
+        have: (read >> 24 & 15) as usize,
+        ip: at + (read >> 20 & 15),
+        rex: (read >> 8) as u8,
+        osz: 32,
+        p66: read >> 16 & 1 != 0,
+        asz32: false,
+        rep: 0,
+        seg: (read >> 17 & 3) as u8,
+        md: 0,
+        reg: 0,
+        rm: 0,
+        off: 0,
+        ea: 0,
+        lock: false,
+        align: 0,
+        held: Cell::new((u64::MAX, 0)),
+        kept: None,
+    };
+    run.x87(read as u8).is_ok()
 }
 
 impl Run<'_> {
