@@ -10887,6 +10887,7 @@ mod tests {
                     forms.push(vec![0x41, op, r | 0x06]); // [r14]
                     forms.push(vec![0x66, op, r | 0x06]); // [rsi], the 16-bit layouts
                     forms.push(vec![0x64, op, r | 0x06]); // fs:[rsi]
+                    forms.push(vec![0x41, 0x66, op, r | 0x06]); // [rsi]: a REX that a prefix follows is none
                 }
                 for mut form in forms {
                     programs.push(CODE + code.len() as u64);
