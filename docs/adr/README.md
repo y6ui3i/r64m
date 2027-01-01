@@ -38,3 +38,4 @@ Each file has: **Status** (accepted, or replaced by which), **Context**, **Decis
 | [0024](0024-the-checks-of-addresses-are-asked-for.md) | The checks of addresses are asked for (`--strict-memory`), not given |
 | [0025](0025-the-translator-only.md) | This repository is the translator, and only that: what stands on r64m (another system's programs, a screen, sound, a GPU) is another repository's |
 | [0026](0026-the-aim-is-twice-native.md) | The aim is twice native's time: a work takes no more than twice what it takes built for arm64; twice QEMU's speed, the first aim, is kept as a floor |
+| [0027](0027-x87-called-for-from-blocks.md) | An x87 instruction is called for from generated code: the arithmetic stays the interpreter's, the instruction is read once, and what is not finished is the interpreter's |

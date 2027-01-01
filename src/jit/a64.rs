@@ -347,6 +347,11 @@ pub fn tbnz(rt: u8, bit: u32, words: i32) -> u32 {
     tbz(rt, bit, words) | 1 << 24
 }
 
+/// A call through a register: the address after in x30.
+pub fn blr(rn: u8) -> u32 {
+    0xd63f_0000 | r(rn) << 5
+}
+
 pub fn br(rn: u8) -> u32 {
     0xd61f_0000 | r(rn) << 5
 }
