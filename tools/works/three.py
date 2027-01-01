@@ -71,9 +71,9 @@ elif work == "compress":
         ("lzma 1", lambda b: lzma.compress(b, preset=1), lzma.decompress),
         ("lzma 6", lambda b: lzma.compress(b, preset=6), lzma.decompress),
     ):
-        made = there(data)
-        out(name, made, str(len(made)))
-        assert back(made) == data, name
+        packed = there(data)
+        out(name, packed, str(len(packed)))
+        assert back(packed) == data, name
     out("crc32", zlib.crc32(data).to_bytes(4, "big"))
     out("adler32", zlib.adler32(data).to_bytes(4, "big"))
 
