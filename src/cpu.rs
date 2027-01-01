@@ -860,7 +860,8 @@ pub fn step(c: &mut Cpu, m: &mut Mem) -> R<Step> {
 /// opcode were read when the block was made: `read` is the opcode, REX in the
 /// second byte, the 66h prefix in bit 16, the segment in bits 17 and 18, how many
 /// bytes come before ModRM in bits 20 to 23 and how many bytes can be run there in
-/// bits 24 to 27 (`translate::x87_read`). False if it was not finished: nothing
+/// bits 24 to 27, whether it reads the flags in bit 28 and whether it writes them
+/// in bit 29 (`translate::x87_read`). False if it was not finished: nothing
 /// has changed then but what the interpreter changes too before it stops, and the
 /// instruction is the interpreter's. The count of instructions is the block's.
 pub fn x87_once(c: &mut Cpu, m: &mut Mem, at: u64, read: u64) -> bool {
@@ -868,6 +869,11 @@ pub fn x87_once(c: &mut Cpu, m: &mut Mem, at: u64, read: u64) -> bool {
     let code = unsafe { m.base().add(at as usize) } as *const u8;
     c.rip = at;
     c.in_use |= 1;
+    // FCMOVcc reads the flags: RFLAGS is to have them (the call has stored the
+    // blocks' record, and loads it after: "as RFLAGS has them").
+    if read >> 28 & 1 != 0 {
+        settle(c);
+    }
     let mut run = Run {
         c: &mut *c,
         m: &mut *m,
@@ -890,7 +896,20 @@ pub fn x87_once(c: &mut Cpu, m: &mut Mem, at: u64, read: u64) -> bool {
         held: Cell::new((u64::MAX, 0)),
         kept: None,
     };
-    run.x87(read as u8).is_ok()
+    let done = run.x87(read as u8).is_ok();
+    // FCOMI and its three wrote ZF, PF and CF and cleared the rest: the blocks'
+    // record is a comparison of two doubles that has the same (R322), which a jump
+    // in a block is answered from. The one that is not a number is a quiet one.
+    if done && read >> 29 & 1 != 0 {
+        let (a, b): (f64, f64) = match c.rflags & (ZF | PF | CF) {
+            0 => (1.0, 0.0),
+            CF => (0.0, 1.0),
+            ZF => (0.0, 0.0),
+            _ => (f64::NAN, 0.0),
+        };
+        c.flag_rec = [REC_FLOAT << 8 | 64, a.to_bits(), b.to_bits()];
+    }
+    done
 }
 
 impl Run<'_> {

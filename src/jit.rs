@@ -85,6 +85,9 @@ extern "C" fn x87_for_a_block(cpu: *mut Cpu, at: u64, read: u64) -> u64 {
 /// address in x17 and what was read of it in x16: the guest's registers are stored
 /// in the `Cpu` as the way out stores them, the instruction is run, the registers
 /// are loaded again. What `x87_for_a_block` said is in x16 when it comes back.
+/// The record of the flags is stored and loaded with them: an instruction that
+/// reads the flags has them settled from it, and one that writes them leaves a
+/// record of its own (R322).
 ///
 /// If a block has loaded the XMM registers they are stored and loaded too, and the
 /// host's flags of exceptions, which are the blocks' then (R116), are kept: the
@@ -108,6 +111,8 @@ pub unsafe extern "C" fn x87_call() {
         "stp x10, x11, [x19, #{reg} + 80]",
         "stp x12, x13, [x19, #{reg} + 96]",
         "stp x14, x15, [x19, #{reg} + 112]",
+        "stp x21, x22, [x19, #{rec}]",
+        "str x23, [x19, #{rec} + 16]",
         "mov x1, x17",
         "mov x2, x16",
         "ldr x17, [sp, #{loaded} + 32]",
@@ -150,6 +155,8 @@ pub unsafe extern "C" fn x87_call() {
         "ldp x10, x11, [x19, #{reg} + 80]",
         "ldp x12, x13, [x19, #{reg} + 96]",
         "ldp x14, x15, [x19, #{reg} + 112]",
+        "ldp x21, x22, [x19, #{rec}]",
+        "ldr x23, [x19, #{rec} + 16]",
         // The look (the one `orr` of x27 here is what `find_window` looks for).
         "ldr w17, [x19, #{kick}]",
         "cbz w17, 3f",
@@ -159,6 +166,7 @@ pub unsafe extern "C" fn x87_call() {
         "ldp x29, x30, [sp], #32",
         "ret",
         reg = const offset_of!(Cpu, reg),
+        rec = const offset_of!(Cpu, flag_rec),
         xmm = const offset_of!(Cpu, xmm),
         kick = const offset_of!(Cpu, kick),
         none = const offset_of!(Cpu, no_table),

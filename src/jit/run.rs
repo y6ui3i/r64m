@@ -10848,11 +10848,11 @@ mod tests {
         assert_eq!(block_at(&[0xd9, 0xe8, 0x83, 0xc0, 0x01, 0x0f, 0x05]), Some(1));
         // Eight at most.
         assert_eq!(block_at(&[[0xd9u8, 0xe8].repeat(9), vec![0x0f, 0x05]].concat()), Some(8));
-        // Those that read or write the flags are the interpreter's: FCOMI, FUCOMIP,
-        // FCMOVB, FCMOVNE.
-        assert_eq!(block_at(&[0xd9, 0xe8, 0xdb, 0xf1, 0x0f, 0x05]), Some(1));
+        // Those that read or write the flags are theirs too (R322): FCOMI,
+        // FUCOMIP, FCMOVB, FCMOVNE.
+        assert_eq!(block_at(&[0xd9, 0xe8, 0xdb, 0xf1, 0x0f, 0x05]), Some(2));
         for flags in [[0xdb, 0xf1], [0xdf, 0xe9], [0xda, 0xc1], [0xdb, 0xc9]] {
-            assert_eq!(block_at(&[&flags[..], &[0x0f, 0x05]].concat()), None, "{flags:02x?}");
+            assert_eq!(block_at(&[&flags[..], &[0x0f, 0x05]].concat()), Some(1), "{flags:02x?}");
         }
         // And those with a prefix that is not read: 67h, LOCK, a REX that another
         // prefix follows counts for nothing.
@@ -10942,6 +10942,45 @@ mod tests {
                 assert!(ran > 2000 && left > 0, "{ran} run, {left} left");
                 assert!(jit.stats.in_blocks > 3 * ran, "{} in blocks of {ran} programs", jit.stats.in_blocks);
             }
+        }
+    }
+
+    /// R322: the flags across the call. A comparison leaves a record that the jump
+    /// after it is answered from, in a block; a conditional move reads the flags the
+    /// blocks before it left as a record.
+    #[test]
+    fn the_x87_instructions_that_write_or_read_the_flags_are_called_for() {
+        let set = |c: &mut Cpu| {
+            (c.reg[RSI], c.reg[crate::cpu::RDI]) = (DATA, DATA + 0x100);
+            c.rflags |= 0x8c4;
+        };
+        // fninit; fld qword [rsi+8]; fld qword [rsi]; and FUCOMI, FCOMI, FUCOMIP,
+        // FCOMIP of ST(0) and ST(1): below, above, equal, and not numbers.
+        let load = [0xdb, 0xe3, 0xdd, 0x46, 0x08, 0xdd, 0x06];
+        let compares: Vec<Vec<u8>> = [[0xdb, 0xe9], [0xdb, 0xf1], [0xdf, 0xe9], [0xdf, 0xf1]].iter().map(|c| [&load[..], c].concat()).collect();
+        let compares: Vec<&[u8]> = compares.iter().map(|c| &c[..]).collect();
+        for (a, b) in [(1.0f64, 2.0f64), (2.0, 1.0), (3.5, 3.5), (f64::NAN, 1.0), (1.0, f64::NAN), (-0.0, 0.0)] {
+            under_every_condition(&compares, &[a.to_le_bytes(), b.to_le_bytes()].concat(), &set);
+        }
+        // The jump after the comparison is a block's: fninit; fld1; fldz; fucomi;
+        // jp; ja; syscall, which nothing leaves for the interpreter.
+        let mut m = guest(&[0xdb, 0xe3, 0xd9, 0xe8, 0xd9, 0xee, 0xdb, 0xe9, 0x7a, 0x02, 0x77, 0x00, 0x0f, 0x05], &[]);
+        let mut jit = Jit::new(false, 1).unwrap();
+        both(&mut jit, &mut m, CODE, &set);
+        assert_eq!((jit.stats.left_for_interpreter, jit.stats.in_blocks), (0, 6));
+        // cmp rax, rbx; fninit; fld1; fldz; and each FCMOVcc of ST(0) from ST(1);
+        // fstp tbyte [rdi]: under every condition after it, the record being then
+        // "as RFLAGS has them".
+        let moves: Vec<Vec<u8>> = [0xdau8, 0xdb]
+            .iter()
+            .flat_map(|&op| (0..4u8).map(move |cc| vec![0x48, 0x39, 0xd8, 0xdb, 0xe3, 0xd9, 0xe8, 0xd9, 0xee, op, 0xc1 | cc << 3, 0xdb, 0x3f]))
+            .collect();
+        let moves: Vec<&[u8]> = moves.iter().map(|c| &c[..]).collect();
+        for (a, b) in [(1u64, 2u64), (2, 1), (5, 5), (3, 0x1_0000_0003), (1 << 63, 1), (0xf0, 0x0f)] {
+            under_every_condition(&moves, &[], &|c| {
+                set(c);
+                (c.reg[RAX], c.reg[RBX]) = (a, b);
+            });
         }
     }
 

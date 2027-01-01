@@ -5883,9 +5883,13 @@ fn x87_read(m: &Mem, at: u64) -> Option<(u64, u64)> {
     i += 2;
     let (md, rm) = (modrm >> 6, modrm & 7);
     if md == 3 {
-        // FCMOV; FCOMI, FUCOMI and their popping forms.
-        if matches!(op, 0xda | 0xdb) && modrm < 0xe0 || matches!(op, 0xdb | 0xdf) && (0xe8..=0xf7).contains(&modrm) {
-            return None;
+        // FCMOVcc reads the flags; FCOMI, FUCOMI and their popping forms write
+        // them (R322).
+        if matches!(op, 0xda | 0xdb) && modrm < 0xe0 {
+            read |= 1 << 28;
+        }
+        if matches!(op, 0xdb | 0xdf) && (0xe8..=0xf7).contains(&modrm) {
+            read |= 1 << 29;
         }
     } else {
         if rm == 4 {
