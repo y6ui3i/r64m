@@ -2543,9 +2543,10 @@ impl Emit<'_> {
     /// host's flags do not say it. If the record says its carry was given (by INC, DEC
     /// or a bit test: the top of a loop whose carry came round through a DEC and a
     /// jump), that; if there is no record, RFLAGS has it; if the record is of an
-    /// addition of 64 bits (a long run of code cut in two between an ADD and its
-    /// ADC), the two added again; with any other record the instruction is the
-    /// interpreter's. Nothing of the instruction is done yet when this is asked. The
+    /// addition or a subtraction of 32 or 64 bits (a long run of code cut in two
+    /// between an ADD and its ADC; a DEC after a compare in another block), the two
+    /// added or compared again; of a logical operation, none (R319); with any
+    /// other record the instruction is the interpreter's. Nothing of the instruction is done yet when this is asked. The
     /// host's flags are spent.
     fn given_carry(&mut self) {
         let given = REC_CARRY_GIVEN.trailing_zeros();
@@ -2554,15 +2555,42 @@ impl Emit<'_> {
         self.put(a64::nop());
         let to_none = self.w.len();
         self.put(a64::nop());
-        self.put(a64::arith_imm(true, true, true, a64::ZR, REC_KIND, (REC_ADD << 8 | 64) as u32, false));
+        // (R319.) A record of a logical operation, of any width: no carry. What is
+        // left of the record's first word with that kind taken off is the width.
+        self.put(a64::arith_imm(true, true, false, T4, REC_KIND, (REC_LOGIC << 8) as u32, false));
+        self.put(a64::arith_imm(true, true, true, a64::ZR, T4, 64, false));
+        let not_logic = self.w.len();
+        self.put(a64::b_cond(Cond::Hi, 0));
+        self.put(a64::movz(false, T4, 0, 0));
+        let over_logic = self.w.len();
+        self.put(a64::nop());
+        self.w[not_logic] = a64::b_cond(Cond::Hi, (self.w.len() - not_logic) as i32);
+        // Of an addition or a subtraction, of 32 bits or 64: the two added or
+        // compared again. (Of 64 bits since R043; the others since R319.) Each
+        // jumps on to its own, and the last to the way out.
+        let mut to = [0; 3];
+        for (i, (kind, bits)) in [(REC_ADD, 64), (REC_ADD, 32), (REC_SUB, 64)].into_iter().enumerate() {
+            self.put(a64::arith_imm(true, true, true, a64::ZR, REC_KIND, (kind << 8 | bits) as u32, false));
+            to[i] = self.w.len();
+            self.put(a64::b_cond(Cond::Eq, 0));
+        }
+        self.put(a64::arith_imm(true, true, true, a64::ZR, REC_KIND, (REC_SUB << 8 | 32) as u32, false));
         let j = self.w.len();
         self.put(a64::b_cond(Cond::Ne, 0));
         let (at, n) = self.now;
         self.bail(&[j], at, n);
-        self.put(a64::arith(true, false, true, a64::ZR, REC_A, REC_B, 0));
-        self.put(a64::cset(false, T4, Cond::Hs));
-        let over_one = self.w.len();
+        // A subtraction of 32 bits: a borrow where the first is below the second.
+        self.put(a64::arith(false, true, true, a64::ZR, REC_A, REC_B, 0));
+        self.put(a64::cset(false, T4, Cond::Lo));
+        let mut overs = vec![over_logic, self.w.len()];
         self.put(a64::nop());
+        for (i, (wide, sub)) in [(true, false), (false, false), (true, true)].into_iter().enumerate() {
+            self.w[to[i]] = a64::b_cond(Cond::Eq, (self.w.len() - to[i]) as i32);
+            self.put(a64::arith(wide, sub, true, a64::ZR, REC_A, REC_B, 0));
+            self.put(a64::cset(false, T4, if sub { Cond::Lo } else { Cond::Hs }));
+            overs.push(self.w.len());
+            self.put(a64::nop());
+        }
         self.w[to_none] = a64::cbz(true, false, REC_KIND, (self.w.len() - to_none) as i32);
         self.put(a64::mem_imm(Size::X, Op::Load, T4, CPU, offset_of!(Cpu, rflags) as u32));
         self.put(a64::ubfx(T4, T4, 0, 1));
@@ -2570,7 +2598,7 @@ impl Emit<'_> {
         self.put(a64::nop());
         self.w[to_given] = a64::cbz(true, true, T4, (self.w.len() - to_given) as i32);
         self.put(a64::ubfx(T4, REC_KIND, given + 1, 1));
-        for over in [over_one, over_two] {
+        for over in overs.into_iter().chain([over_two]) {
             self.w[over] = a64::b((self.w.len() - over) as i32);
         }
     }
