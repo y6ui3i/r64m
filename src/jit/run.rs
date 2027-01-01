@@ -425,14 +425,16 @@ impl Jit {
             // ADC that could not be told its carry, in code written without jumps).
             let mut left_inside = false;
             if arrived {
+                // (Asked once, R316: for the count and for what is done.)
+                let place = self.places.get(&c.rip).copied();
                 if self.from != 0 {
-                    match self.places.get(&c.rip) {
+                    match place {
                         Some(Place::Block(_)) => self.stats.unjoined_to_block += 1,
                         Some(Place::StoodIn) => self.stats.unjoined_to_stood_in += 1,
                         _ => self.stats.unjoined_to_cold += 1,
                     }
                 }
-                match self.places.get(&c.rip).copied() {
+                match place {
                     // A block is begun only with RSP within the guest's memory (R208);
                     // else the instruction is the interpreter's.
                     Some(Place::Block(_)) if c.reg[4] >= m.size() => stands_in = true,
