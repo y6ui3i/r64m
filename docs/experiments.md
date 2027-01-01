@@ -354,3 +354,4 @@ number passes the file's last, a new file is begun.
 - R319: the carry told by more of the records: 7.6% of awk formatting floats (2027-01-01)
 - R320: an x87 instruction read once and called for from a block, a trial: 20%, the owner's to say (2027-01-01)
 - R321: x87 instructions called for from blocks of their own: 22% of awk formatting floats (2027-01-02)
+- R322: the x87 instructions that write or read the flags, called for too (2027-01-02)
