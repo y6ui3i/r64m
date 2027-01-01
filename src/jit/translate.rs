@@ -1484,7 +1484,9 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
             // The bit tests of a register only (of memory the bit may lie outside
             // the operand); of the group, the four that are bit tests.
             0x1a3 | 0x1ab | 0x1b3 | 0x1bb => !register,
-            0x1ba => !register || field < 4,
+            // (And BT of memory by a constant, which is taken by the operand's
+            // width and so names a bit of the operand: R318.)
+            0x1ba => field < 4 || !register && field != 4,
             // Of FFh: INC and DEC at 32 and 64 bits, CALL and JMP through the operand,
             // PUSH.
             0xff => !(matches!(field, 2 | 4) || field < 2 && !small || field == 6 && !small),
@@ -6100,9 +6102,19 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
                 // anything reads the record, the record is told that its carry was
                 // given since (R031: before, the instruction was the interpreter's
                 // wherever that could not be shown, and `cc1` is full of them).
-                let Rm::Reg(d) = ins.rm else { unreachable!() };
                 let by_constant = ins.op == 0x1ba;
                 let what = if by_constant { field & 3 } else { (ins.op >> 3 & 3) as u8 };
+                // (Of memory, BT by a constant only, R318: the operand in T0,
+                // which is where the bit is put.)
+                let d = match ins.rm {
+                    Rm::Reg(d) => d,
+                    Rm::Mem { base, index, disp } => {
+                        debug_assert!(by_constant && what == 0);
+                        let at = e.place(base, index, disp, size(bits) as u32);
+                        e.mem_at(size(bits), Op::Load, T0, at);
+                        T0
+                    }
+                };
                 let dead = !e.exact && e.dead(next, Some(HostFlags::Bit), room);
                 // The bit, alone, in T0; and for the three that change it, a one at
                 // its place in T1.
