@@ -346,7 +346,7 @@ number passes the file's last, a new file is begun.
 - R311: how often an address is arrived at before its block is made, again (2026-12-30)
 - R312: the processor is told of new code only what it asks to be told (2026-12-30)
 - R313: a start of Python on Graviton3, by the line (2026-12-30)
-- R314: why compression's native seconds were 18% more (2027-01-01)
+- R314: why compression's native seconds were 18% more: the day (2027-01-01, the result 2027-01-02)
 - R315: what the x87 costs where it is used (2027-01-01)
 - R316: the way out for one instruction and back, made shorter (2027-01-01)
 - R317: an x87 instruction called for from a block, a trial: 7%, not in (2027-01-01)
