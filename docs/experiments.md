@@ -349,3 +349,4 @@ number passes the file's last, a new file is begun.
 - R314: why compression's native seconds were 18% more (2027-01-01)
 - R315: what the x87 costs where it is used (2027-01-01)
 - R316: the way out for one instruction and back, made shorter (2027-01-01)
+- [R317](experiments/R301-R350.md#r317-an-x87-instruction-run-from-inside-generated-code-a-trial): an x87 instruction run from inside generated code (a trial).
