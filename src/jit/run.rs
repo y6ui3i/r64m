@@ -10820,9 +10820,81 @@ mod tests {
                 }
             }
         }
-        // Not read: of memory, and the rest of the group.
-        for code in [&[0x0fu8, 0xa3, 0x1e][..], &[0x0f, 0xba, 0x26, 1], &[0x0f, 0xba, 0xc0, 1]] {
+        // Not read: of memory by a register, of memory where the bit is changed,
+        // and the rest of the group.
+        for code in [&[0x0fu8, 0xa3, 0x1e][..], &[0x0f, 0xba, 0x2e, 1], &[0x0f, 0xba, 0x36, 1], &[0x0f, 0xba, 0x3e, 1], &[0x66, 0x0f, 0xba, 0x26, 1], &[0x0f, 0xba, 0xc0, 1]] {
             assert!(translate(&guest(code, &[]), CODE, false).is_none(), "{code:02x?}");
+        }
+    }
+
+    /// R318: BT of memory by a constant, which is taken by the operand's width.
+    #[test]
+    fn a_bit_of_memory_tested_by_a_constant() {
+        // bt dword/qword [rsi], n; [rsi+8], n; [rsi+rbx*4+4], n; [rsp+10h], n.
+        let mut tests: Vec<Vec<u8>> = Vec::new();
+        for rex in [&[][..], &[0x48][..]] {
+            for n in [0u8, 5, 12, 31, 32, 63, 200] {
+                tests.push([rex, &[0x0f, 0xba, 0x26, n]].concat());
+                tests.push([rex, &[0x0f, 0xba, 0x66, 0x08, n]].concat());
+                tests.push([rex, &[0x0f, 0xba, 0x64, 0x9e, 0x04, n]].concat());
+                tests.push([rex, &[0x0f, 0xba, 0x64, 0x24, 0x10, n]].concat());
+            }
+        }
+        // And the last four bytes of the page, with nothing mapped after: no more
+        // than the operand is read.
+        assert!(guest(&[0x90], &[]).read_u8(DATA + 4096).is_err());
+        let edge: Vec<Vec<u8>> = [0u8, 31, 40].iter().map(|&n| vec![0x0f, 0xba, 0xa6, 0xfc, 0x0f, 0x00, 0x00, n]).collect();
+        let words = [0u64, u64::MAX, 0x8000_0000_0000_0020, 0x1_0000_1000, 0x7fff_ffff_ffff_efdf];
+        let data = |case: usize| (0..8).flat_map(|i| words[(case + i) % words.len()].to_le_bytes()).collect::<Vec<u8>>();
+        let set = |case: usize, c: &mut Cpu| {
+            (c.reg[RSI], c.reg[RBX], c.reg[RDX]) = (DATA, 1, 0x100);
+            // The words on the stack too.
+            c.reg[crate::cpu::RSP] = DATA + 0x10;
+            c.reg[RAX] = case as u64;
+            // Flags that a bit test leaves and the instruction after writes over.
+            c.rflags |= 0x8c4;
+        };
+        // Read by setc and by adc, then all written over: in one block, checked.
+        let mut list = Vec::new();
+        for t in tests.iter().chain(&edge) {
+            list.push(([&t[..], &[0x0f, 0x92, 0xc1, 0x83, 0xc2, 0x05]].concat(), 3));
+            list.push(([&t[..], &[0x83, 0xd2, 0x00]].concat(), 2));
+        }
+        let n = sse(&list, words.len(), &data, &set);
+        assert_eq!(n as usize, list.len() * words.len());
+        // Read by a jump on the carry (jc over; add edx, 1; over: add edx, 2), and
+        // by every condition where nothing writes the flags again, after a compare.
+        for t in &tests {
+            let code = [&t[..], &[0x72, 0x03, 0x83, 0xc2, 0x01, 0x83, 0xc2, 0x02, 0x0f, 0x05]].concat();
+            assert_eq!(shape(&code, false).0, 4, "{t:02x?}");
+            let mut m = guest(&code, &[]);
+            let mut jit = Jit::new(false, 1).unwrap();
+            let mut taken = 0;
+            for case in 0..words.len() {
+                m.write_bytes(DATA, &data(case)).unwrap();
+                let c = both(&mut jit, &mut m, CODE, &|c| set(case, c));
+                taken += (c.reg[RDX] == 0x102) as usize;
+            }
+            assert!(taken > 0 && taken < words.len(), "{t:02x?}: both ways");
+        }
+        // (At the page's end the host does not fault, which would be put right by
+        // the interpreter and seen by nothing else.)
+        for t in &edge {
+            let mut m = guest(&[&t[..], &[0x0f, 0x05]].concat(), &[]);
+            let mut jit = Jit::new(false, 1).unwrap();
+            both(&mut jit, &mut m, CODE, &|c| set(0, c));
+            assert_eq!((jit.stats.faults, jit.stats.in_blocks), (0, 1), "{t:02x?}");
+        }
+        let after: Vec<Vec<u8>> = tests.iter().step_by(3).map(|t| [&[0x39, 0xd1][..], t].concat()).collect();
+        let after: Vec<&[u8]> = after.iter().map(|t| &t[..]).collect();
+        for case in 0..words.len() {
+            for (x, y) in [(1u64, 2u64), (2, 1), (5, 5), (0x8000_0000, 1)] {
+                under_every_condition(&after, &data(case), &|c| {
+                    (c.reg[RSI], c.reg[RBX], c.reg[crate::cpu::RCX], c.reg[RDX]) = (DATA, 1, x, y);
+                    c.reg[crate::cpu::RSP] = DATA + 0x10;
+                    c.rflags |= 0x8c4;
+                });
+            }
         }
     }
 
