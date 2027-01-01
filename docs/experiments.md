@@ -353,3 +353,4 @@ number passes the file's last, a new file is begun.
 - R318: a bit of memory tested by a constant, in a block: 28% of awk formatting floats (2027-01-01)
 - R319: the carry told by more of the records: 7.6% of awk formatting floats (2027-01-01)
 - R320: an x87 instruction read once and called for from a block, a trial: 20%, the owner's to say (2027-01-01)
+- R321: x87 instructions called for from blocks of their own (2027-01-02)

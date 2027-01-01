@@ -116,6 +116,9 @@ decision changes neither; both are named under "Not yet".
    of its own. **x87 is not put in blocks**: it is 80 bits by soft arithmetic in the
    interpreter, the host has nothing like it, and x86-64 code uses it for `long double`
    only (p_ldbl is the one primitive).
+   (Since [0027](0027-x87-called-for-from-blocks.md), 2027-01-02: still not
+   translated, but called for from generated code. musl's `printf` is all
+   `long double`.)
 
 ## Not yet
 
