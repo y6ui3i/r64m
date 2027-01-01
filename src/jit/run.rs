@@ -11185,22 +11185,52 @@ mod tests {
         // add rax, rbx; jmp +0; adc rdx, 0; add esi, 1; syscall: the ADC begins a
         // block and finds the addition's record. All of it is in blocks.
         let wide = [0x48, 0x01, 0xd8, 0xeb, 0x00, 0x48, 0x83, 0xd2, 0x00, 0x83, 0xc6, 0x01, 0x0f, 0x05];
-        // The same with an addition of 32 bits, whose record the ADC is not told the
-        // carry by: it is the interpreter's, and the instruction after it is in a
-        // block again (before R043 the interpreter went on to the next jump).
-        let narrow = [0x01, 0xd8, 0xeb, 0x00, 0x48, 0x83, 0xd2, 0x00, 0x83, 0xc6, 0x01, 0x0f, 0x05];
-        for (code, interpreted) in [(&wide[..], 1), (&narrow[..], 2)] {
-            for (a, b) in [(u64::MAX, 1u64), (5, 6), (0xffff_ffff, 1), (1 << 63, 1 << 63)] {
+        // The same after an addition of 32 bits, a subtraction or a compare of 32
+        // or 64, and a logical operation of any width: the record tells the carry
+        // (R319; before it these were the interpreter's, and the instruction after
+        // in a block again: before R043 the interpreter went on to the next jump).
+        // After what the record does not tell it by (an addition of 8 bits, a
+        // subtraction of 16, a shift), the ADC is the interpreter's.
+        let firsts: [(&[u8], u64); 14] = [
+            (&[0x01, 0xd8], 1),
+            (&[0x48, 0x29, 0xd8], 1),
+            (&[0x29, 0xd8], 1),
+            (&[0x48, 0x39, 0xd8], 1),
+            (&[0x39, 0xd8], 1),
+            (&[0x48, 0x21, 0xd8], 1),
+            (&[0x31, 0xd8], 1),
+            (&[0x84, 0xd8], 1),
+            (&[0x66, 0x85, 0xd8], 1),
+            (&[0x08, 0xd8], 1),
+            (&[0x00, 0xd8], 2),
+            (&[0x66, 0x29, 0xd8], 2),
+            (&[0x38, 0xd8], 2),
+            (&[0x48, 0xc1, 0xe0, 0x03], 2),
+        ];
+        // And what takes the carry: adc rdx, 0; sbb edx, 0; dec edx and then every
+        // flag read (pushfq; pop rdi), which is where a DEC needs it.
+        let takers: [&[u8]; 3] = [&[0x48, 0x83, 0xd2, 0x00], &[0x83, 0xda, 0x00], &[0xff, 0xca, 0x9c, 0x5f]];
+        let mut list: Vec<(Vec<u8>, u64)> = vec![(wide.to_vec(), 1)];
+        for (first, interpreted) in firsts {
+            for (k, taker) in takers.iter().enumerate() {
+                // (PUSHFQ is the interpreter's too.)
+                list.push(([first, &[0xeb, 0x00], taker, &[0x83, 0xc6, 0x01, 0x0f, 0x05]].concat(), interpreted + (k == 2) as u64));
+            }
+        }
+        for (code, interpreted) in &list {
+            for (a, b) in [(u64::MAX, 1u64), (5, 6), (6, 5), (0xffff_ffff, 1), (1 << 63, 1 << 63), (0x1_0000_0000, 0xffff_ffff), (0x80, 0x180), (0, 0)] {
                 let set = |c: &mut Cpu| (c.reg[RAX], c.reg[RBX], c.reg[RDX], c.reg[RSI]) = (a, b, 10, 0);
                 let (c, _) = checked(code, &[], &set);
-                let carry = if code.len() == wide.len() { a.checked_add(b).is_none() } else { (a as u32).checked_add(b as u32).is_none() };
-                assert_eq!((c.reg[RDX], c.reg[RSI]), (10 + carry as u64, 1));
+                assert_eq!(c.reg[RSI], 1);
+                if code.len() == wide.len() && code[0] == 0x48 && code[1] == 0x01 {
+                    assert_eq!(c.reg[RDX], 10 + a.checked_add(b).is_none() as u64);
+                }
                 let mut m = guest(code, &[]);
                 let mut jit = Jit::new(false, 1).unwrap();
                 let mut c = Cpu::new(CODE, DATA + 4096);
                 set(&mut c);
                 assert!(matches!(jit.run(&mut c, &mut m), Event::Syscall));
-                assert_eq!(jit.stats.in_blocks, c.steps - interpreted);
+                assert_eq!(jit.stats.in_blocks, c.steps - interpreted, "{code:02x?} of {a:x} and {b:x}");
             }
         }
     }
