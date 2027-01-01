@@ -351,4 +351,4 @@ number passes the file's last, a new file is begun.
 - R316: the way out for one instruction and back, made shorter (2027-01-01)
 - R317: an x87 instruction called for from a block, a trial: 7%, not in (2027-01-01)
 - R318: a bit of memory tested by a constant, in a block: 28% of awk formatting floats (2027-01-01)
-- R319: the carry told by more of the records (2027-01-01)
+- R319: the carry told by more of the records: 7.6% of awk formatting floats (2027-01-01)

@@ -11191,7 +11191,7 @@ mod tests {
         // in a block again: before R043 the interpreter went on to the next jump).
         // After what the record does not tell it by (an addition of 8 bits, a
         // subtraction of 16, a shift), the ADC is the interpreter's.
-        let firsts: [(&[u8], u64); 14] = [
+        let firsts: [(&[u8], u64); 16] = [
             (&[0x01, 0xd8], 1),
             (&[0x48, 0x29, 0xd8], 1),
             (&[0x29, 0xd8], 1),
@@ -11206,6 +11206,9 @@ mod tests {
             (&[0x66, 0x29, 0xd8], 2),
             (&[0x38, 0xd8], 2),
             (&[0x48, 0xc1, 0xe0, 0x03], 2),
+            // (Multiplications, whose carry is that the upper half is not empty.)
+            (&[0x0f, 0xaf, 0xc3], 2),
+            (&[0xf7, 0xe3], 2),
         ];
         // And what takes the carry: adc rdx, 0; sbb edx, 0; dec edx and then every
         // flag read (pushfq; pop rdi), which is where a DEC needs it.
@@ -11218,7 +11221,7 @@ mod tests {
             }
         }
         for (code, interpreted) in &list {
-            for (a, b) in [(u64::MAX, 1u64), (5, 6), (6, 5), (0xffff_ffff, 1), (1 << 63, 1 << 63), (0x1_0000_0000, 0xffff_ffff), (0x80, 0x180), (0, 0)] {
+            for (a, b) in [(u64::MAX, 1u64), (5, 6), (6, 5), (0xffff_ffff, 1), (1 << 63, 1 << 63), (0x1_0000_0000, 0xffff_ffff), (0x80, 0x180), (0, 0), (0x1_0000, 0x1_0000)] {
                 let set = |c: &mut Cpu| (c.reg[RAX], c.reg[RBX], c.reg[RDX], c.reg[RSI]) = (a, b, 10, 0);
                 let (c, _) = checked(code, &[], &set);
                 assert_eq!(c.reg[RSI], 1);
