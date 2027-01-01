@@ -10840,6 +10840,10 @@ mod tests {
                 tests.push([rex, &[0x0f, 0xba, 0x64, 0x24, 0x10, n]].concat());
             }
         }
+        // And the last four bytes of the page, with nothing mapped after: no more
+        // than the operand is read.
+        assert!(guest(&[0x90], &[]).read_u8(DATA + 4096).is_err());
+        let edge: Vec<Vec<u8>> = [0u8, 31, 40].iter().map(|&n| vec![0x0f, 0xba, 0xa6, 0xfc, 0x0f, 0x00, 0x00, n]).collect();
         let words = [0u64, u64::MAX, 0x8000_0000_0000_0020, 0x1_0000_1000, 0x7fff_ffff_ffff_efdf];
         let data = |case: usize| (0..8).flat_map(|i| words[(case + i) % words.len()].to_le_bytes()).collect::<Vec<u8>>();
         let set = |case: usize, c: &mut Cpu| {
@@ -10852,7 +10856,7 @@ mod tests {
         };
         // Read by setc and by adc, then all written over: in one block, checked.
         let mut list = Vec::new();
-        for t in &tests {
+        for t in tests.iter().chain(&edge) {
             list.push(([&t[..], &[0x0f, 0x92, 0xc1, 0x83, 0xc2, 0x05]].concat(), 3));
             list.push(([&t[..], &[0x83, 0xd2, 0x00]].concat(), 2));
         }
@@ -10872,6 +10876,14 @@ mod tests {
                 taken += (c.reg[RDX] == 0x102) as usize;
             }
             assert!(taken > 0 && taken < words.len(), "{t:02x?}: both ways");
+        }
+        // (At the page's end the host does not fault, which would be put right by
+        // the interpreter and seen by nothing else.)
+        for t in &edge {
+            let mut m = guest(&[&t[..], &[0x0f, 0x05]].concat(), &[]);
+            let mut jit = Jit::new(false, 1).unwrap();
+            both(&mut jit, &mut m, CODE, &|c| set(0, c));
+            assert_eq!((jit.stats.faults, jit.stats.in_blocks), (0, 1), "{t:02x?}");
         }
         let after: Vec<Vec<u8>> = tests.iter().step_by(3).map(|t| [&[0x39, 0xd1][..], t].concat()).collect();
         let after: Vec<&[u8]> = after.iter().map(|t| &t[..]).collect();
