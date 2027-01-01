@@ -347,3 +347,4 @@ number passes the file's last, a new file is begun.
 - R312: the processor is told of new code only what it asks to be told (2026-12-30)
 - R313: a start of Python on Graviton3, by the line (2026-12-30)
 - R314: why compression's native seconds were 18% more (2027-01-01)
+- R315: what the x87 costs where it is used (2027-01-01)
