@@ -10954,13 +10954,19 @@ mod tests {
             (c.reg[RSI], c.reg[crate::cpu::RDI]) = (DATA, DATA + 0x100);
             c.rflags |= 0x8c4;
         };
-        // fninit; fld qword [rsi+8]; fld qword [rsi]; and FUCOMI, FCOMI, FUCOMIP,
-        // FCOMIP of ST(0) and ST(1): below, above, equal, and not numbers.
-        let load = [0xdb, 0xe3, 0xdd, 0x46, 0x08, 0xdd, 0x06];
+        // cmp rax, rbx, whose record the comparison's is instead of; fninit;
+        // fld qword [rsi+8]; fld qword [rsi]; and FUCOMI, FCOMI, FUCOMIP, FCOMIP of
+        // ST(0) and ST(1): below, above, equal, and not numbers.
+        let load = [0x48, 0x39, 0xd8, 0xdb, 0xe3, 0xdd, 0x46, 0x08, 0xdd, 0x06];
         let compares: Vec<Vec<u8>> = [[0xdb, 0xe9], [0xdb, 0xf1], [0xdf, 0xe9], [0xdf, 0xf1]].iter().map(|c| [&load[..], c].concat()).collect();
         let compares: Vec<&[u8]> = compares.iter().map(|c| &c[..]).collect();
         for (a, b) in [(1.0f64, 2.0f64), (2.0, 1.0), (3.5, 3.5), (f64::NAN, 1.0), (1.0, f64::NAN), (-0.0, 0.0)] {
-            under_every_condition(&compares, &[a.to_le_bytes(), b.to_le_bytes()].concat(), &set);
+            for (x, y) in [(1u64, 2u64), (1 << 63, 1)] {
+                under_every_condition(&compares, &[a.to_le_bytes(), b.to_le_bytes()].concat(), &|c| {
+                    set(c);
+                    (c.reg[RAX], c.reg[RBX]) = (x, y);
+                });
+            }
         }
         // The jump after the comparison is a block's: fninit; fld1; fldz; fucomi;
         // jp; ja; syscall, which nothing leaves for the interpreter.
@@ -10982,13 +10988,32 @@ mod tests {
                 (c.reg[RAX], c.reg[RBX]) = (a, b);
             });
         }
+        // And from blocks joined, where the record is in the registers alone:
+        // mov ecx, 6; again: cmp rax, rbx; fninit; fld1; fldz; fcmovb st, st(1);
+        // fstp tbyte [rdi]; xchg rax, rbx; lea ecx, [rcx-1]; jrcxz end; jmp again;
+        // end: syscall. Below, and not, in turn.
+        let turns = [
+            0xb9, 6, 0, 0, 0, 0x48, 0x39, 0xd8, 0xdb, 0xe3, 0xd9, 0xe8, 0xd9, 0xee, 0xda, 0xc1, 0xdb, 0x3f, 0x48, 0x93, 0x8d, 0x49, 0xff, 0xe3, 0x02, 0xeb, 0xea, 0x0f,
+            0x05,
+        ];
+        for (a, b) in [(1u64, 2u64), (2, 1)] {
+            let (_, m) = checked(&turns, &[], &|c| {
+                set(c);
+                (c.reg[RAX], c.reg[RBX]) = (a, b);
+            });
+            // The last turn compared them the other way round from how they were
+            // given: what it stored is the one only if it moved.
+            let mut stored = [0u8; 10];
+            m.read_bytes(DATA + 0x100, &mut stored).unwrap();
+            assert_eq!(stored == [0u8; 10], a < b, "{a} and {b}");
+        }
     }
 
     /// ADR 0027, point 4: an x87 instruction that is not finished is left for the
     /// interpreter with nothing changed, and stops as the interpreter's does.
     #[test]
     fn an_x87_instruction_in_a_block_that_is_not_finished_is_the_interpreters() {
-        let programs: [(&[u8], &str); 4] = [
+        let programs: [(&[u8], &str); 5] = [
             // fld1; fstp qword [rdx], RDX nowhere; syscall.
             (&[0xd9, 0xe8, 0xdd, 0x1a, 0x0f, 0x05], "a store that faults"),
             // fld1; fadd qword [rdx]; syscall.
@@ -10998,6 +11023,9 @@ mod tests {
             // fninit; fldcw [rsi] (the invalid operation unmasked); fstp st(0) of an
             // empty stack; fld1, which waits; syscall.
             (&[0xdb, 0xe3, 0xd9, 0x2e, 0xdd, 0xd8, 0xd9, 0xe8, 0x0f, 0x05], "an exception unmasked"),
+            // or eax, -1; and the same with FUCOMI waiting: the flags are OR's still
+            // (R322).
+            (&[0x83, 0xc8, 0xff, 0xdb, 0xe3, 0xd9, 0x2e, 0xdd, 0xd8, 0xdb, 0xe9, 0x0f, 0x05], "a comparison that an exception unmasked stops"),
         ];
         for (code, what) in programs {
             for check in [true, false] {
