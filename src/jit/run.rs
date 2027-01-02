@@ -11611,6 +11611,12 @@ mod tests {
         // What it leaves: lock sub [rsi], ebx; lock or qword [rsi+8], 40h; syscall.
         let (_, m) = checked(&[0xf0, 0x29, 0x1e, 0xf0, 0x48, 0x83, 0x4e, 0x08, 0x40, 0x0f, 0x05], &[7, 0, 0, 0, 0xaa, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x80], &|c| (c.reg[RBX], c.reg[RSI]) = (9, DATA));
         assert_eq!((m.read_u64(DATA).unwrap(), m.read_u64(DATA + 8).unwrap()), (0xaa_ffff_fffe, 0x8000_0000_0000_0041));
+        // Of 32 bits, the four bytes after are left, by a carry out and by the
+        // register's upper half: lock add [rsi], ebx; lock or [rsi+8], ebx;
+        // lock xor [rsi+16], ebx; syscall.
+        let data = [0xff, 0xff, 0xff, 0xff, 0x55, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let (_, m) = checked(&[0xf0, 0x01, 0x1e, 0xf0, 0x09, 0x5e, 0x08, 0xf0, 0x31, 0x5e, 0x10, 0x0f, 0x05], &data, &|c| (c.reg[RBX], c.reg[RSI]) = (0xffff_ffff_0000_0001, DATA));
+        assert_eq!((m.read_u64(DATA).unwrap(), m.read_u64(DATA + 8).unwrap(), m.read_u64(DATA + 16).unwrap()), (0x55_0000_0000, 3, 1));
     }
 
     /// R323: MOVS and STOS with no count are one turn of the repeated one's loop;
