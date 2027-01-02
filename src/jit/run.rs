@@ -10945,6 +10945,84 @@ mod tests {
         }
     }
 
+    /// R325: the operand's place is read when the block is made. Every form of
+    /// address, with every register another number, a load and a store at each, by
+    /// blocks each checked and by blocks joined, held to the interpreter.
+    #[test]
+    fn the_address_of_an_x87_operand_is_the_interpreters_in_every_form() {
+        let mut forms: Vec<Vec<u8>> = Vec::new();
+        let with = |prefix: &[u8], rex: u8, rest: &[u8]| -> Vec<u8> {
+            let rex: &[u8] = if rex == 0x40 { &[] } else { &[rex] };
+            [prefix, rex, &[0xdd][..], rest].concat()
+        };
+        let at = (DATA as u32).to_le_bytes();
+        for base in 0..16u8 {
+            let (rex, low) = (0x40 | base >> 3, base & 7);
+            // A base that is RSP's or R12's number is named by SIB.
+            let sib: &[u8] = if low == 4 { &[0x24] } else { &[] };
+            // [base + DATA]; fs:[base + 8] and fs:[base - 8]; gs:[base].
+            forms.push(with(&[], rex, &[&[0x80 | low][..], sib, &at].concat()));
+            for near in [0x08, 0xf8] {
+                forms.push(with(&[0x64], rex, &[&[0x40 | low][..], sib, &[near]].concat()));
+            }
+            if low != 5 {
+                forms.push(with(&[0x65], rex, &[&[low][..], sib].concat()));
+            }
+        }
+        for index in (0..16u8).filter(|&i| i != 4) {
+            for scale in 0..4u8 {
+                // [base + index * scale + DATA], the base RAX and R9; [index * scale + DATA].
+                for base in [0u8, 9] {
+                    let rex = 0x40 | (index >> 3) << 1 | base >> 3;
+                    forms.push(with(&[], rex, &[&[0x84, scale << 6 | (index & 7) << 3 | base & 7][..], &at].concat()));
+                }
+                forms.push(with(&[], 0x40 | (index >> 3) << 1, &[&[0x04, scale << 6 | (index & 7) << 3 | 5][..], &at].concat()));
+            }
+        }
+        // [rip + ...] behind REX and behind 66h, which make it longer: filled in below.
+        forms.push(vec![0x41, 0xdd, 0x05]);
+        forms.push(vec![0x66, 0xdd, 0x05]);
+        let mut code: Vec<u8> = Vec::new();
+        let mut programs = Vec::new();
+        for form in &forms {
+            // fld qword [...]; syscall. And fld1; fstp qword [...]; syscall.
+            for store in [false, true] {
+                programs.push(CODE + code.len() as u64);
+                let mut form = form.clone();
+                if store {
+                    code.extend([0xd9, 0xe8]);
+                    let modrm = form.iter().position(|&b| b == 0xdd).unwrap() + 1;
+                    form[modrm] |= 3 << 3;
+                }
+                if form.len() == 3 && form[2] & 0xc7 == 0x05 {
+                    let next = CODE + (code.len() + 7) as u64;
+                    form.extend(((DATA + 0x300 - next) as u32).to_le_bytes());
+                }
+                code.extend(&form);
+                code.extend([0x0f, 0x05]);
+            }
+        }
+        let doubles: Vec<u8> = (0..512).flat_map(|i| (i as f64).to_le_bytes()).collect();
+        let set = |c: &mut Cpu| {
+            for (i, reg) in c.reg.iter_mut().enumerate() {
+                *reg = 0x10 * (i as u64 + 1);
+            }
+            (c.fs_base, c.gs_base) = (DATA + 0x20, DATA + 0x800);
+        };
+        for check in [true, false] {
+            let mut m = guest(&code, &doubles);
+            let mut jit = Jit::new(check, 1).unwrap();
+            for &rip in &programs {
+                both(&mut jit, &mut m, rip, &set);
+            }
+            assert!(jit.stats.in_blocks >= programs.len() as u64 * 3 / 2, "{} in blocks of {} programs", jit.stats.in_blocks, programs.len());
+        }
+        // What one leaves: fld qword [rbx*8 + DATA], RBX 5, is the fifth double;
+        // fstp qword [rdi]; syscall.
+        let (_, m) = checked(&[0xdd, 0x04, 0xdd, at[0], at[1], at[2], at[3], 0xdd, 0x1f, 0x0f, 0x05], &doubles, &|c| (c.reg[RBX], c.reg[crate::cpu::RDI]) = (5, DATA + 0x400));
+        assert_eq!(f64::from_bits(m.read_u64(DATA + 0x400).unwrap()), 5.0);
+    }
+
     /// R322: the flags across the call. A comparison leaves a record that the jump
     /// after it is answered from, in a block; a conditional move reads the flags the
     /// blocks before it left as a record.

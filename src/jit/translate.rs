@@ -5921,10 +5921,10 @@ fn emptied<T>(v: &mut Vec<T>) -> Vec<T> {
 }
 
 /// The x87 instruction at `at`, if one is there that a block calls for (ADR 0027):
-/// how long it is, and what is read of it here for `cpu::x87_once`. Not those that
-/// read or write the flags, which a block keeps as a record; and none with a
-/// prefix but the two segments', 66h and REX.
-fn x87_read(m: &Mem, at: u64) -> Option<(u64, u64)> {
+/// how long it is, and what is read of it here for `cpu::x87_once`, in two words:
+/// the instruction, and its operand's place (R325). None with a prefix but the two
+/// segments', 66h and REX.
+fn x87_read(m: &Mem, at: u64) -> Option<(u64, u64, u64)> {
     let (p, have) = m.code_at(at);
     let b = unsafe { std::slice::from_raw_parts(p, have) };
     let mut i = 0;
@@ -5945,9 +5945,11 @@ fn x87_read(m: &Mem, at: u64) -> Option<(u64, u64)> {
         return None;
     }
     let modrm = *b.get(i + 1)?;
-    read |= op as u64 | rex << 8 | (i as u64 + 1) << 20 | (have as u64) << 24;
+    read |= op as u64;
     i += 2;
-    let (md, rm) = (modrm >> 6, modrm & 7);
+    let (md, rm) = (modrm >> 6, modrm as u64 & 7);
+    // No register is 16; the instruction's end, as a base, is 17.
+    let (mut base, mut index, mut scale, mut disp) = (16u64, 16u64, 0u64, 0u64);
     if md == 3 {
         // FCMOVcc reads the flags; FCOMI, FUCOMI and their popping forms write
         // them (R322).
@@ -5958,20 +5960,35 @@ fn x87_read(m: &Mem, at: u64) -> Option<(u64, u64)> {
             read |= 1 << 29;
         }
     } else {
+        let mut wide = md == 2;
         if rm == 4 {
-            let sib = *b.get(i)?;
+            let sib = *b.get(i)? as u64;
             i += 1;
-            if md == 0 && sib & 7 == 5 {
-                i += 4;
+            index = sib >> 3 & 7 | (rex & 2) << 2;
+            if index == 4 {
+                index = 16;
             }
+            scale = sib >> 6;
+            if md == 0 && sib & 7 == 5 {
+                wide = true;
+            } else {
+                base = sib & 7 | (rex & 1) << 3;
+            }
+        } else if md == 0 && rm == 5 {
+            (base, wide) = (17, true);
+        } else {
+            base = rm | (rex & 1) << 3;
         }
-        match (md, rm) {
-            (1, _) => i += 1,
-            (2, _) | (0, 5) => i += 4,
-            _ => {}
+        if wide {
+            disp = u32::from_le_bytes(b.get(i..i + 4)?.try_into().unwrap()) as u64;
+            i += 4;
+        } else if md == 1 {
+            disp = *b.get(i)? as i8 as u32 as u64;
+            i += 1;
         }
     }
-    (i <= have).then_some((i as u64, read))
+    read |= (i as u64) << 20;
+    Some((i as u64, read, disp | base << 32 | index << 37 | scale << 42 | (modrm as u64) << 44))
 }
 
 /// How many x87 instructions a block of them has at most (ADR 0027).
@@ -6046,14 +6063,15 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
             if starts.is_empty() {
                 // x87 instructions in a row, each called for (ADR 0027): a block of
                 // their own, which the blocks before and after are joined to.
-                while starts.len() < MOST_X87 && let Some((len, read)) = x87_read(m, at) {
+                while starts.len() < MOST_X87 && let Some((len, read, place)) = x87_read(m, at) {
                     let n = starts.len();
                     starts.push((e.w.len() as u32, at));
                     e.begin(at, n);
                     e.constant(T1, at);
                     e.constant(T0, read);
-                    e.put(a64::mem_imm(Size::X, Op::Load, T2, CPU, offset_of!(Cpu, x87_call) as u32));
-                    e.put(a64::blr(T2));
+                    e.constant(T2, place);
+                    e.put(a64::mem_imm(Size::X, Op::Load, T3, CPU, offset_of!(Cpu, x87_call) as u32));
+                    e.put(a64::blr(T3));
                     // Not finished: the interpreter's.
                     e.bails.push((e.w.len(), at, n));
                     e.put(a64::cbz(true, true, T0, 0));
