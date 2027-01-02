@@ -43,10 +43,14 @@ in blocks. R320 read the instruction once, when the block is made: 20%.
    division (`LEFT_FOR_THE_INTERPRETER`), and the interpreter does what it does
    today, the signal included.
 
-5. **The instructions that read or write RFLAGS stay the interpreter's** (FCMOV;
-   FCOMI, FUCOMI and their popping forms): a block keeps the flags as a record in
-   registers, which the called code does not see. (FNSTSW AX is called for: AX is
-   in the `Cpu` across the call.)
+5. **The instructions that read or write RFLAGS are called for too, with the
+   blocks' record of the flags across the call** (since R322; at first they
+   stayed the interpreter's). The call stores the record in the `Cpu` and loads
+   it after. FCMOVcc has the record settled into RFLAGS before it runs, and the
+   record after is "as RFLAGS has them". FCOMI, FUCOMI and their popping forms,
+   when finished, leave a record of two doubles compared that has their ZF, PF
+   and CF, which a jump in a block is answered from. (FNSTSW AX is called for:
+   AX is in the `Cpu` across the call.)
 
 6. **`--jit-check` compares the x87's registers, its control and status words and
    which parts of the state are in use**, as it compares the rest.

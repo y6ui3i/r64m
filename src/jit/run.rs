@@ -10989,23 +10989,22 @@ mod tests {
             });
         }
         // And from blocks joined, where the record is in the registers alone:
-        // mov ecx, 6; again: cmp rax, rbx; fninit; fld1; fldz; fcmovb st, st(1);
-        // fstp tbyte [rdi]; xchg rax, rbx; lea ecx, [rcx-1]; jrcxz end; jmp again;
-        // end: syscall. Below, and not, in turn.
+        // mov ecx, 41; again: cmp rax, rbx; fninit; fld1; fldz; fcmovb st, st(1);
+        // fstp tbyte [rdi]; xchg rax, rbx; sub ecx, 1; jne again; syscall. Below,
+        // and not, in turn.
         let turns = [
-            0xb9, 6, 0, 0, 0, 0x48, 0x39, 0xd8, 0xdb, 0xe3, 0xd9, 0xe8, 0xd9, 0xee, 0xda, 0xc1, 0xdb, 0x3f, 0x48, 0x93, 0x8d, 0x49, 0xff, 0xe3, 0x02, 0xeb, 0xea, 0x0f,
-            0x05,
+            0xb9, 41, 0, 0, 0, 0x48, 0x39, 0xd8, 0xdb, 0xe3, 0xd9, 0xe8, 0xd9, 0xee, 0xda, 0xc1, 0xdb, 0x3f, 0x48, 0x93, 0x83, 0xe9, 0x01, 0x75, 0xec, 0x0f, 0x05,
         ];
         for (a, b) in [(1u64, 2u64), (2, 1)] {
             let (_, m) = checked(&turns, &[], &|c| {
                 set(c);
                 (c.reg[RAX], c.reg[RBX]) = (a, b);
             });
-            // The last turn compared them the other way round from how they were
-            // given: what it stored is the one only if it moved.
+            // The last turn compared them as they were given, and the one before
+            // it the other way round: what it stored is the one only if it moved.
             let mut stored = [0u8; 10];
             m.read_bytes(DATA + 0x100, &mut stored).unwrap();
-            assert_eq!(stored == [0u8; 10], a < b, "{a} and {b}");
+            assert_eq!(stored != [0u8; 10], a < b, "{a} and {b}");
         }
     }
 
