@@ -356,3 +356,4 @@ number passes the file's last, a new file is begun.
 - R321: x87 instructions called for from blocks of their own: 22% of awk formatting floats (2027-01-02)
 - R322: the x87 instructions that write or read the flags, called for too: 7% to 10% of awk formatting floats (2027-01-02)
 - R323: MOVS and STOS without a count, the locked arithmetic of memory, MOV of a byte register and a constant: 14% to 26% of awk formatting floats (2027-01-02)
+- R324: where the awk work's seconds are, with no block left for the interpreter: 45% the way to an x87 instruction, 18% its arithmetic, 29% generated code (2027-01-02)
