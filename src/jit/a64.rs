@@ -390,6 +390,23 @@ pub fn swpal(wide: bool, rs: u8, rt: u8, rn: u8) -> u32 {
     (if wide { 0xf8e0_8000 } else { 0xb8e0_8000 }) | r(rs) << 16 | r(rn) << 5 | r(rt)
 }
 
+/// What the host does to memory as one act (`atomic`).
+#[derive(Clone, Copy)]
+pub enum Atomic {
+    Add = 0,
+    Clear = 1,
+    Eor = 2,
+    Set = 3,
+}
+
+/// LDADDAL, LDCLRAL, LDEORAL, LDSETAL: the memory at `rn` has `rs` added to it, or
+/// the bits of `rs` cleared in it, or is made its exclusive or with `rs`, or has the
+/// bits of `rs` set in it, and `rt` is given what was there, as one act, ordered
+/// as CASAL is.
+pub fn atomic(wide: bool, what: Atomic, rs: u8, rt: u8, rn: u8) -> u32 {
+    (if wide { 0xf8e0_0000 } else { 0xb8e0_0000 }) | r(rs) << 16 | (what as u32) << 12 | r(rn) << 5 | r(rt)
+}
+
 /// One if the condition holds, else zero.
 pub fn cset(wide: bool, rd: u8, cond: Cond) -> u32 {
     sf(wide) | 0x1a9f_07e0 | (cond.not() as u32) << 12 | r(rd)
@@ -1028,6 +1045,10 @@ mod tests {
             (casal(false, 25, 3, 17), 0x88f9fe23, "casal w25, w3, [x17]"),
             (swpal(true, 3, 25, 17), 0xf8e38239, "swpal x3, x25, [x17]"),
             (swpal(false, 3, 25, 17), 0xb8e38239, "swpal w3, w25, [x17]"),
+            (atomic(true, Atomic::Add, 3, 25, 17), 0xf8e30239, "ldaddal x3, x25, [x17]"),
+            (atomic(false, Atomic::Clear, 3, 25, 17), 0xb8e31239, "ldclral w3, w25, [x17]"),
+            (atomic(true, Atomic::Eor, 3, 25, 17), 0xf8e32239, "ldeoral x3, x25, [x17]"),
+            (atomic(false, Atomic::Set, 3, 25, 17), 0xb8e33239, "ldsetal w3, w25, [x17]"),
             (csel(true, 0, 0, 25, Cond::Eq), 0x9a990000, "csel x0, x0, x25, eq"),
             (movz(true, 5, 0x1234, 16), 0xd2a24685, "movz x5, #0x1234, lsl #16"),
             (movz(true, 17, 0xffff, 48), 0xd2fffff1, "movz x17, #0xffff, lsl #48"),
@@ -1443,7 +1464,7 @@ mod tests {
         for (ours, theirs, name) in cases {
             assert_eq!(ours, theirs, "{name}: {ours:08x}, the assembler {theirs:08x}");
         }
-        assert_eq!(cases.len(), 408);
+        assert_eq!(cases.len(), 412);
     }
 
     #[test]

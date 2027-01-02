@@ -19,7 +19,7 @@
 //!   adds the block's to it, so that a block may go on to the next without Rust
 //!   between (R009).
 
-use super::a64::{self, Aes, Cond, Fcm, Fp, FpSize, Lane, Logic, Mem as Op, Shift, Size, V3, VLogic, VShift, Whole};
+use super::a64::{self, Aes, Atomic, Cond, Fcm, Fp, FpSize, Lane, Logic, Mem as Op, Shift, Size, V3, VLogic, VShift, Whole};
 use super::{BASE, CPU, HOST, KEPT_D8, LEFT_AT_END, LEFT_FOR_THE_INTERPRETER, RAN, REASON, TABLE, TABLE_BITS, XMM_LOADED};
 use crate::cpu::{Cpu, REC_ADC, REC_ADD, REC_ADD_BY_RESULT, REC_BLSI, REC_BLSMSK, REC_BLSR, REC_BSF, REC_BSR, REC_BZHI, REC_CARRY_GIVEN, REC_FLOAT, REC_IMUL, REC_KEEP, REC_LOGIC, REC_MUL, REC_SBB, REC_SHIFT, REC_SIGN_ZERO, REC_SUB, REC_SUB_BY_RESULT, REC_LZCNT, REC_TZCNT, REC_ZERO};
 use crate::mem::{Mem, PAGE};
@@ -645,6 +645,10 @@ struct Ins {
     /// Behind VEX with its length set: of 256 bits. The whole-register moves (R241);
     /// those that are element by element, VPMOVMSKB, the broadcasts (R242).
     long: bool,
+    /// Whether it has LOCK (R323): the arithmetic of memory is then one act.
+    lock: bool,
+    /// Whether MOVS or STOS has its count, F3h (R323).
+    rep: bool,
 }
 
 /// Is this opcode one that is translated behind VEX (R123)? Those of whole numbers
@@ -1131,7 +1135,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
                 return None;
             }
             let len = at;
-            return Some(Ins { op, len, size: 32, rex: false, reg: 0, rm: Rm::Reg(0), imm: 0, seg: 0, pre: 0, vex: long, v: 0, long });
+            return Some(Ins { op, len, size: 32, rex: false, reg: 0, rm: Rm::Reg(0), imm: 0, seg: 0, pre: 0, vex: long, v: 0, long, lock: false, rep: false });
         }
         if !(general || is_vex(op) || op == 0x304 || (is_broadcast(op) || is_fma(op) || is_fma_packed(op) || op == 0x302) && crate::cpu::haswell() || long && (is_ymm_own(op) || is_ymm_half(op) || is_ymm_twice(op) || is_ymm_across(op) || op == 0x346) || is_masked_move(op) && (op < 0x280 || crate::cpu::haswell())) {
             return None;
@@ -1199,7 +1203,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
         _ => 4,
     };
     // SETcc writes a byte.
-    let size = match (byte || matches!(op, 0x190..=0x19f), rex & 8 != 0, p66 && !sse) {
+    let size = match (byte || matches!(op, 0x190..=0x19f | 0xb0..=0xb7), rex & 8 != 0, p66 && !sse) {
         (true, _, _) => 8,
         (_, true, _) => 64,
         (_, _, true) => 16,
@@ -1207,7 +1211,7 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
     };
     // TZCNT and LZCNT: F3h says which instruction it is, to a Haswell.
     let counts = f3 && matches!(op, 0x1bc | 0x1bd) && crate::cpu::haswell();
-    let mut ins = Ins { op, len: 0, size, rex: rex != 0, reg: 0, rm: Rm::Reg(0), imm: 0, seg, pre: if sse || counts || general { pre } else { 0 }, vex: vex.is_some() && !general, v: 0, long };
+    let mut ins = Ins { op, len: 0, size, rex: rex != 0, reg: 0, rm: Rm::Reg(0), imm: 0, seg, pre: if sse || counts || general { pre } else { 0 }, vex: vex.is_some() && !general, v: 0, long, lock, rep: f3 };
 
     // What follows the opcode: a ModRM byte, and a constant of how many bytes (for
     // the opcodes whose constant is as wide as the operand, 4 at most).
@@ -1262,6 +1266,8 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
         0x68 | 0xe8 | 0xe9 | 0x180..=0x18f => (false, 4),
         0x6a | 0x70..=0x7f | 0xeb => (false, 1),
         0xb8..=0xbf => (false, if size == 64 { 8 } else { 4 }),
+        // MOV of a byte register and a constant (R323).
+        0xb0..=0xb7 => (false, 1),
         _ => return None,
     };
     let mut relative = false;
@@ -1431,6 +1437,11 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
     if f2 {
         return None;
     }
+    // MOV of a byte register and a constant: read as C6h of that register (R323).
+    if matches!(op, 0xb0..=0xb7) {
+        (ins.op, ins.rm, ins.reg) = (0xc7, Rm::Reg(ins.reg), 0);
+    }
+    let op = ins.op;
     // The A register and a constant: read as the same instruction in its general form
     // (81h with the kind in the ModRM byte's field; F7h with field 0 for TEST).
     if matches!(op, 0x05 | 0x0d | 0x15 | 0x1d | 0x25 | 0x2d | 0x35 | 0x3d | 0xa9) {
@@ -1454,16 +1465,19 @@ fn read(bytes: &[u8], rip: u64) -> Option<Ins> {
     // (To a Haswell they are TZCNT and LZCNT: R233, and translated since R240.)
     // (And what makes 0F B8h POPCNT: R269.)
     let f3_ok = matches!(op, 0xc3 | 0x11e | 0xa5 | 0xab | 0x1bc | 0x1bd | 0x1b8);
+    let locked_arithmetic = !small && (matches!(op, 0x01 | 0x09 | 0x21 | 0x29 | 0x31) && ins.reg != RSP || matches!(op, 0x81 | 0x83) && matches!(field, 0 | 1 | 4 | 5 | 6));
     // What is in the list above by its opcode but is not translated in this form.
     let refused = (small && !small_ok)
         || (small && with_carry)
         || (f3 && !f3_ok)
-        || (lock && !matches!(op, 0x1b1 | 0x87))
+        // (And the arithmetic of 32 or 64 bits of memory that the host has as one
+        // act, by a register that is not RSP or a constant: R323.)
+        || (lock && !matches!(op, 0x1b1 | 0x87) && !locked_arithmetic)
         || (lock && register)
         || match op {
-            // MOVS and STOS with a count only (R054), addresses of 64 bits, the
-            // source in no segment.
-            0xa5 | 0xab => !f3 || p67 || seg != 0,
+            // MOVS and STOS with a count (R054) or without (R323), addresses of 64
+            // bits, the source in no segment.
+            0xa5 | 0xab => p67 || seg != 0,
             // XCHG and CMPXCHG of memory, at 32 and 64 bits (R054): each is one act
             // of the host's. XCHG of two registers too (R204), which is three moves.
             0x87 => small,
@@ -2848,6 +2862,34 @@ impl Emit<'_> {
         for from in [none, last] {
             self.w[from] = a64::cbz(true, false, RCX, (self.w.len() - from) as i32);
         }
+    }
+
+    /// MOVS or STOS of `bits` with no count (R323), going up: one turn of `repeat`'s
+    /// loop. With the direction flag set it is the interpreter's. The element is
+    /// done whole before the registers say so: a fault leaves all as x86 would.
+    /// The host's flags are not touched.
+    fn once(&mut self, moves: bool, bits: u32, at: u64, n: usize) {
+        const RSI: u8 = 6;
+        const RDI: u8 = 7;
+        self.put(a64::mem_imm(Size::X, Op::Load, T0, CPU, offset_of!(Cpu, rflags) as u32));
+        self.put(a64::ubfx(T4, T0, 10, 1));
+        let down = self.w.len();
+        self.put(a64::cbz(true, true, T4, 0));
+        self.bail(&[down], at, n);
+        let element = size(bits);
+        let from = if moves {
+            self.mem(element, Op::Load, T2, RSI);
+            T2
+        } else {
+            0
+        };
+        self.mem(element, Op::Store, from, RDI);
+        // The registers are others now: neither is checked after (R146).
+        self.forget_checked();
+        if moves {
+            self.put(a64::arith_imm(true, false, false, RSI, RSI, bits / 8, false));
+        }
+        self.put(a64::arith_imm(true, false, false, RDI, RDI, bits / 8, false));
     }
 
     /// INC or DEC of `dst`: an addition or a subtraction of one whose record says
@@ -5620,6 +5662,30 @@ impl Emit<'_> {
         // result goes to the register, or to T0 and from there to memory.
         let (a, to, at) = match dst {
             Rm::Reg(d) => (d, d, None),
+            // With LOCK (R323): the host's one act on memory, which gives what was
+            // there into T2. The flags and the record are made of that and the
+            // operand as of a register's old value, and nothing is stored after.
+            // (An address may have T1 and T5; the operand is the guest's register
+            // or T3.) A fault is at the one instruction, with nothing changed.
+            Rm::Mem { .. } if ins.lock => {
+                self.host_address(dst);
+                let (what, by) = match kind {
+                    0 => (Atomic::Add, src),
+                    1 => (Atomic::Set, src),
+                    6 => (Atomic::Eor, src),
+                    5 => {
+                        self.put(a64::arith(wide, true, false, T0, a64::ZR, src, 0));
+                        (Atomic::Add, T0)
+                    }
+                    4 => {
+                        self.put(a64::mvn(wide, T0, src));
+                        (Atomic::Clear, T0)
+                    }
+                    _ => unreachable!("the arithmetic that LOCK is read before"),
+                };
+                self.put(a64::atomic(wide, what, by, T2, T1));
+                (T2, T0, None)
+            }
             Rm::Mem { base, index, disp } => {
                 let at = self.place(base, index, disp, size(bits) as u32);
                 self.mem_at(size(bits), Op::Load, T2, at);
@@ -6885,7 +6951,8 @@ pub fn translate_with(m: &Mem, rip: u64, exact: bool, ordered: bool, refused: &R
             },
             // XCHG of the A register and the opcode's (R204). 90h itself is NOP.
             0x90..=0x97 => e.exchange(wide, 0, reg),
-            0xa5 | 0xab => e.repeat(ins.op == 0xa5, bits, at, starts.len() - 1),
+            0xa5 | 0xab if ins.rep => e.repeat(ins.op == 0xa5, bits, at, starts.len() - 1),
+            0xa5 | 0xab => e.once(ins.op == 0xa5, bits, at, starts.len() - 1),
             // SHRD by a constant (R123): the register above the one written, as 64 or
             // 128 bits, moved right; the lowest 32 or 64 are the result. Where its
             // flags are read by nothing, as the rotations.
@@ -7469,13 +7536,51 @@ mod tests {
         assert_eq!(ins(&[0x5d]).reg, 5);
     }
 
+    /// R323: LOCK before the arithmetic of memory; MOVS and STOS with no count;
+    /// MOV of a byte register and a constant, read as C6h of the register.
+    #[test]
+    fn the_locked_arithmetic_the_moves_without_a_count_and_the_byte_constants_are_read() {
+        let ins = |bytes: &[u8]| read(bytes, 0x40_1000).unwrap_or_else(|| panic!("{bytes:02x?} is read"));
+        for op in [0x01u8, 0x09, 0x21, 0x29, 0x31] {
+            let i = ins(&[0xf0, op, 0x1e]);
+            assert_eq!((i.op, i.size, i.len, i.lock, i.reg), (op as u16, 32, 3, true, 3));
+            assert!(ins(&[0xf0, 0x48, op, 0x1e]).lock && !ins(&[op, 0x1e]).lock);
+        }
+        for field in [0u8, 1, 4, 5, 6] {
+            let i = ins(&[0xf0, 0x83, field << 3 | 6, 0x85]);
+            assert_eq!((i.op, i.size, i.len, i.lock, i.reg, i.imm), (0x83, 32, 4, true, field, -0x7b));
+            assert_eq!(ins(&[0xf0, 0x48, 0x81, field << 3 | 6, 1, 2, 3, 4]).len, 8);
+        }
+        for (bytes, op, size, rep) in [(&[0xa4u8][..], 0xa5, 8, false), (&[0xa5], 0xa5, 32, false), (&[0x48, 0xa5], 0xa5, 64, false), (&[0xaa], 0xab, 8, false), (&[0x48, 0xab], 0xab, 64, false), (&[0xf3, 0xa4], 0xa5, 8, true)] {
+            let i = ins(bytes);
+            assert_eq!((i.op, i.size, i.len, i.rep), (op, size, bytes.len(), rep), "{bytes:02x?}");
+        }
+        for (bytes, reg, rex) in [(&[0xb0u8, 0x7f][..], 0, false), (&[0xb4, 0x7f], 4, false), (&[0x40, 0xb4, 0x7f], 4, true), (&[0x41, 0xb0, 0x7f], 8, true), (&[0x41, 0xb7, 0x7f], 15, true)] {
+            let i = ins(bytes);
+            assert_eq!((i.op, i.size, i.len, i.rm, i.reg, i.imm, i.rex), (0xc7, 8, bytes.len(), Rm::Reg(reg), 0, 0x7f, rex), "{bytes:02x?}");
+        }
+        assert_eq!(ins(&[0xb1, 0x80]).imm, -0x80);
+    }
+
     #[test]
     fn what_is_not_translated_is_not_read() {
         let no = |bytes: &[u8]| assert_eq!(read(bytes, 0x40_1000), None, "{bytes:02x?}");
         no(&[0xf3, 0x90]); // PAUSE: F3h where it is not read
         no(&[0xf2, 0x0f, 0xbc, 0xc3]); // F2h
         no(&[0x67, 0x8b, 0x00]); // a 32-bit address
-        no(&[0xf0, 0x01, 0x06]); // LOCK
+        no(&[0xf0, 0x11, 0x06]); // LOCK where it is not read: ADC
+        no(&[0xf0, 0x39, 0x06]); // CMP
+        no(&[0xf0, 0x83, 0x16, 0x05]); // ADC of a constant
+        no(&[0xf0, 0x83, 0x3e, 0x05]); // CMP of one
+        no(&[0xf0, 0x01, 0xc6]); // of a register
+        no(&[0xf0, 0x00, 0x06]); // of 8 bits
+        no(&[0x66, 0xf0, 0x01, 0x06]); // of 16
+        no(&[0xf0, 0x01, 0x26]); // by RSP
+        no(&[0xf0, 0x03, 0x06]); // into a register
+        no(&[0xf0, 0xff, 0x06]); // INC
+        no(&[0x67, 0xa4]); // MOVSB by addresses of 32 bits
+        no(&[0x64, 0xa4]); // from a segment
+        no(&[0xf2, 0xa4]); // with F2h
         no(&[0x66, 0x50]); // a 16-bit push
         no(&[0x66, 0xd3, 0xe0]); // a 16-bit shift by CL
         no(&[0xc0, 0xc0, 0x03]); // an 8-bit rotation

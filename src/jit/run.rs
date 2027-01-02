@@ -11577,6 +11577,120 @@ mod tests {
         assert_ne!(jit.table[Jit::place(jit.table.len(), CODE + 13)][0], CODE + 13);
     }
 
+    /// R323: LOCK before ADD, OR, AND, SUB and XOR of memory is the host's one act,
+    /// with the flags the instruction has without it.
+    #[test]
+    fn the_locked_arithmetic_of_memory_is_in_blocks() {
+        // By RBX, of 32 and of 64 bits; by a constant of a byte and of four; at an
+        // address with an index; relative to FS.
+        let mut forms: Vec<Vec<u8>> = Vec::new();
+        for op in [0x01u8, 0x09, 0x21, 0x29, 0x31] {
+            forms.push(vec![0xf0, op, 0x1e]);
+            forms.push(vec![0xf0, 0x48, op, 0x1e]);
+            forms.push(vec![0xf0, op, 0x5c, 0x8e, 0x08]); // [rsi+rcx*4+8]
+            forms.push(vec![0x64, 0xf0, 0x48, op, 0x1e]);
+        }
+        for field in [0u8, 1, 4, 5, 6] {
+            forms.push(vec![0xf0, 0x83, field << 3 | 6, 0x85]);
+            forms.push(vec![0xf0, 0x48, 0x83, field << 3 | 6, 0x7f]);
+            forms.push(vec![0xf0, 0x81, field << 3 | 6, 0x01, 0x00, 0x00, 0x80]);
+            forms.push(vec![0xf0, 0x48, 0x81, field << 3 | 0x46, 0x10, 0xff, 0xff, 0xff, 0x7f]); // [rsi+10h]
+        }
+        for form in &forms {
+            let m = guest(&[&form[..], &pick(4)[..]].concat(), &[]);
+            assert_eq!(translate(&m, CODE, false).map(|b| b.starts.len()), Some(4), "{form:02x?}");
+        }
+        let list: Vec<&[u8]> = forms.iter().map(|f| &f[..]).collect();
+        for (held, by) in [(0u64, 0u64), (1, 2), (5, 5), (0x7fff_ffff, 1), (0x8000_0000, 0x8000_0000), (0xffff_ffff, 1), (0x7fff_ffff_ffff_ffff, 1), (1 << 63, 1 << 63), (u64::MAX, 1), (0x1234_5678_9abc_def0, 0xf0f0_f0f0_0f0f_0f0f)] {
+            let data: Vec<u8> = (0..8).flat_map(|_| held.to_le_bytes()).collect();
+            under_every_condition(&list, &data, &|c| {
+                (c.reg[RBX], c.reg[RSI], c.reg[crate::cpu::RCX], c.fs_base) = (by, DATA, 2, 0x20);
+                c.rflags |= 0x8c4;
+            });
+        }
+        // What it leaves: lock sub [rsi], ebx; lock or qword [rsi+8], 40h; syscall.
+        let (_, m) = checked(&[0xf0, 0x29, 0x1e, 0xf0, 0x48, 0x83, 0x4e, 0x08, 0x40, 0x0f, 0x05], &[7, 0, 0, 0, 0xaa, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x80], &|c| (c.reg[RBX], c.reg[RSI]) = (9, DATA));
+        assert_eq!((m.read_u64(DATA).unwrap(), m.read_u64(DATA + 8).unwrap()), (0xaa_ffff_fffe, 0x8000_0000_0000_0041));
+        // Of 32 bits, the four bytes after are left, by a carry out and by the
+        // register's upper half: lock add [rsi], ebx; lock or [rsi+8], ebx;
+        // lock xor [rsi+16], ebx; syscall.
+        let data = [0xff, 0xff, 0xff, 0xff, 0x55, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let (_, m) = checked(&[0xf0, 0x01, 0x1e, 0xf0, 0x09, 0x5e, 0x08, 0xf0, 0x31, 0x5e, 0x10, 0x0f, 0x05], &data, &|c| (c.reg[RBX], c.reg[RSI]) = (0xffff_ffff_0000_0001, DATA));
+        assert_eq!((m.read_u64(DATA).unwrap(), m.read_u64(DATA + 8).unwrap(), m.read_u64(DATA + 16).unwrap()), (0x55_0000_0000, 3, 1));
+    }
+
+    /// R323: MOVS and STOS with no count are one turn of the repeated one's loop;
+    /// with the direction flag set they are the interpreter's.
+    #[test]
+    fn a_move_or_a_store_of_a_string_without_a_count_is_in_its_block() {
+        // cmp rax, rbx; the move or the store, twice: the flags are left.
+        let forms: [&[u8]; 6] = [&[0xa4], &[0xa5], &[0x48, 0xa5], &[0xaa], &[0xab], &[0x48, 0xab]];
+        let twice: Vec<Vec<u8>> = forms.iter().map(|f| [&[0x48, 0x39, 0xd8][..], f, f].concat()).collect();
+        for code in &twice {
+            let m = guest(&[&code[..], &pick(4)[..]].concat(), &[]);
+            assert_eq!(translate(&m, CODE, false).map(|b| b.starts.len()), Some(6), "{code:02x?}");
+        }
+        let list: Vec<&[u8]> = twice.iter().map(|f| &f[..]).collect();
+        let data: Vec<u8> = (0..255).collect();
+        for (a, b) in [(1u64, 2u64), (2, 1), (5, 5), (0x8877_6655_4433_2211, 1 << 63)] {
+            under_every_condition(&list, &data, &|c| {
+                (c.reg[RAX], c.reg[RBX], c.reg[RSI], c.reg[crate::cpu::RDI]) = (a, b, DATA + 3, DATA + 100);
+                c.rflags |= 0x8c4;
+            });
+        }
+        // What it leaves: movsb; movsq; stosd; syscall.
+        let (c, m) = checked(&[0xa4, 0x48, 0xa5, 0xab, 0x0f, 0x05], &data, &|c| (c.reg[RAX], c.reg[RSI], c.reg[crate::cpu::RDI]) = (0xdddd_cccc_bbbb_aaaa, DATA + 3, DATA + 100));
+        assert_eq!((c.reg[RSI], c.reg[crate::cpu::RDI]), (DATA + 12, DATA + 113));
+        let mut made = [0u8; 14];
+        m.read_bytes(DATA + 100, &mut made).unwrap();
+        assert_eq!(made, [3, 4, 5, 6, 7, 8, 9, 10, 11, 0xaa, 0xaa, 0xbb, 0xbb, 113]);
+        // Going down (std is the interpreter's, and so then are these): as the
+        // interpreter has it. std; movsb; stosq; syscall.
+        let (c, _) = checked(&[0xfd, 0xa4, 0x48, 0xab, 0x90, 0x0f, 0x05], &data, &|c| (c.reg[RSI], c.reg[crate::cpu::RDI]) = (DATA + 50, DATA + 100));
+        assert_eq!((c.reg[RSI], c.reg[crate::cpu::RDI]), (DATA + 49, DATA + 91));
+        // A source that faults, and a destination: nothing is changed, and the stop
+        // is the interpreter's.
+        for (rsi, rdi) in [(0x90_0000u64, DATA), (DATA, 0x90_0000)] {
+            for check in [true, false] {
+                let set = |c: &mut Cpu| (c.reg[RSI], c.reg[crate::cpu::RDI]) = (rsi, rdi);
+                // nop; movsb; syscall.
+                let mut m = guest(&[0x90, 0xa4, 0x0f, 0x05], &data);
+                let mut alone = Cpu::new(CODE, DATA + 4096);
+                set(&mut alone);
+                let stopped = loop {
+                    match cpu::step(&mut alone, &mut m) {
+                        Ok(Step::Next) => {}
+                        Ok(_) => panic!("the interpreter ran it all"),
+                        Err(stop) => break stop,
+                    }
+                };
+                let mut jit = Jit::new(check, 1).unwrap();
+                let mut c = Cpu::new(CODE, DATA + 4096);
+                set(&mut c);
+                let Event::Stop(stop) = jit.run(&mut c, &mut m) else { panic!("it went on") };
+                assert_eq!(stop, stopped);
+                assert_eq!(differs(&alone, &c, &[], &m), None);
+            }
+        }
+    }
+
+    /// R323: MOV of a byte register and a constant.
+    #[test]
+    fn a_constant_into_a_byte_register_is_in_its_block() {
+        // mov al, 7fh; mov ah, 80h; mov bh, 1; mov sil, 2 (with REX); mov r8b, 3;
+        // mov r15b, 0ffh; mov dl, 4; syscall.
+        let code = [0xb0, 0x7f, 0xb4, 0x80, 0xb7, 0x01, 0x40, 0xb6, 0x02, 0x41, 0xb0, 0x03, 0x41, 0xb7, 0xff, 0xb2, 0x04, 0x0f, 0x05];
+        assert_eq!(translate(&guest(&code, &[]), CODE, false).map(|b| b.starts.len()), Some(7));
+        assert_eq!(translate(&guest(&code, &[]), CODE, true).map(|b| b.starts.len()), Some(7));
+        let (c, _) = checked(&code, &[], &|c| {
+            for r in [RAX, RBX, RSI, 8, 15, RDX] {
+                c.reg[r] = 0x1111_2222_3333_4444;
+            }
+        });
+        let rest = 0x1111_2222_3333_0000u64;
+        assert_eq!((c.reg[RAX], c.reg[RBX], c.reg[RSI], c.reg[8], c.reg[15], c.reg[RDX]), (rest | 0x807f, rest | 0x0144, rest | 0x4402, rest | 0x4403, rest | 0x44ff, rest | 0x4404));
+    }
+
     #[test]
     fn a_compare_and_swap_and_a_swap_with_memory_are_in_blocks() {
         // [lock] cmpxchg [rsi], rbx / ebx; sete dl; jc +3; add edx, 4; syscall:
