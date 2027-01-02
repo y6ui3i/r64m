@@ -856,17 +856,17 @@ pub fn step(c: &mut Cpu, m: &mut Mem) -> R<Step> {
     }
 }
 
-/// Runs the x87 instruction at `at` for a block (ADR 0027), whose prefixes and
-/// opcode were read when the block was made: `read` is the opcode, REX in the
-/// second byte, the 66h prefix in bit 16, the segment in bits 17 and 18, how many
-/// bytes come before ModRM in bits 20 to 23 and how many bytes can be run there in
-/// bits 24 to 27, whether it reads the flags in bit 28 and whether it writes them
-/// in bit 29 (`translate::x87_read`). False if it was not finished: nothing
-/// has changed then but what the interpreter changes too before it stops, and the
-/// instruction is the interpreter's. The count of instructions is the block's.
-pub fn x87_once(c: &mut Cpu, m: &mut Mem, at: u64, read: u64) -> bool {
-    // (The block was made of these bytes, which can be run.)
-    let code = unsafe { m.base().add(at as usize) } as *const u8;
+/// Runs the x87 instruction at `at` for a block (ADR 0027), which was read when the
+/// block was made (`translate::x87_read`, R325): `read` is the opcode, the 66h
+/// prefix in bit 16, the segment in bits 17 and 18, the instruction's length in
+/// bits 20 to 23, whether it reads the flags in bit 28 and whether it writes them
+/// in bit 29; `place` is its operand: the displacement in the low half, the base
+/// register in bits 32 to 36 and the index in bits 37 to 41 (16 for none, and 17
+/// as the base for the instruction's end), the scale in bits 42 and 43, ModRM in
+/// bits 44 to 51. False if it was not finished: nothing has changed then but what
+/// the interpreter changes too before it stops, and the instruction is the
+/// interpreter's. The count of instructions is the block's.
+pub fn x87_once(c: &mut Cpu, m: &mut Mem, at: u64, read: u64, place: u64) -> bool {
     c.rip = at;
     c.in_use |= 1;
     // FCMOVcc reads the flags: RFLAGS is to have them (the call has stored the
@@ -874,29 +874,27 @@ pub fn x87_once(c: &mut Cpu, m: &mut Mem, at: u64, read: u64) -> bool {
     if read >> 28 & 1 != 0 {
         settle(c);
     }
-    let mut run = Run {
-        c: &mut *c,
-        m: &mut *m,
-        code,
-        have: (read >> 24 & 15) as usize,
-        ip: at + (read >> 20 & 15),
-        rex: (read >> 8) as u8,
-        osz: 32,
-        p66: read >> 16 & 1 != 0,
-        asz32: false,
-        rep: 0,
-        seg: (read >> 17 & 3) as u8,
-        md: 0,
-        reg: 0,
-        rm: 0,
-        off: 0,
-        ea: 0,
-        lock: false,
-        align: 0,
-        held: Cell::new((u64::MAX, 0)),
-        kept: None,
-    };
-    let done = run.x87(read as u8).is_ok();
+    let modrm = (place >> 44) as u8;
+    let md = modrm >> 6;
+    let mut ea = 0;
+    if md != 3 {
+        let (base, index) = ((place >> 32 & 31) as usize, (place >> 37 & 31) as usize);
+        ea = sx(place & 0xffff_ffff, 32);
+        ea = ea.wrapping_add(match base {
+            0..=15 => c.reg[base],
+            17 => at + (read >> 20 & 15),
+            _ => 0,
+        });
+        if index < 16 {
+            ea = ea.wrapping_add(c.reg[index] << (place >> 42 & 3));
+        }
+        ea = ea.wrapping_add(match read >> 17 & 3 {
+            1 => c.fs_base,
+            2 => c.gs_base,
+            _ => 0,
+        });
+    }
+    let done = matches!(x87_operand(c, m, read as u8, md, modrm >> 3 & 7, modrm & 7, ea, read >> 16 & 1 != 0), Ok(true));
     // FCOMI and its three wrote ZF, PF and CF and cleared the rest: the blocks'
     // record is a comparison of two doubles that has the same (R322), which a jump
     // in a block is answered from. The one that is not a number is a quiet one.
@@ -910,6 +908,82 @@ pub fn x87_once(c: &mut Cpu, m: &mut Mem, at: u64, read: u64) -> bool {
         c.flag_rec = [REC_FLOAT << 8 | 64, a.to_bits(), b.to_bits()];
     }
     done
+}
+
+/// An x87 instruction (D8h to DFh) whose ModRM has been read: `md`, `r` and `rm`
+/// are its fields and `ea` its operand's address, if it has one in memory. The
+/// unit touches no memory itself: the bytes of a memory operand are read for it
+/// before, or written for it after. A store that cannot be made faults before
+/// anything has changed. False for one that is not written. (The interpreter's
+/// and a block's call's, R325: one body.)
+#[inline]
+fn x87_operand(c: &mut Cpu, m: &mut Mem, op: u8, md: u8, r: u8, rm: u8, ea: u64, p66: bool) -> R<bool> {
+    // Sixteen bytes hold every operand but an environment and a whole unit saved,
+    // which are the only ones the larger piece is cleared for.
+    let env32 = !p66;
+    // FISTTP (DB, DD, DF /1 with memory) is SSE3's.
+    if md != 3 && r == 1 && matches!(op, 0xdb | 0xdd | 0xdf) && v1() {
+        return Err(Stop::Undefined);
+    }
+    // An exception raised and unmasked before is taken by the next instruction that
+    // waits: all but FNINIT, FNCLEX, FNSTCW, FNSTSW, FNSTENV and FNSAVE (R166).
+    let waits = !matches!((op, md, r, rm), (0xdb, 3, 4, 0..=4) | (0xdf, 3, 4, 0) | (0xd9, 0..=2, 6 | 7, _) | (0xdd, 0..=2, 6 | 7, _));
+    if waits && let Some(code) = c.x87.pending() {
+        return Err(Stop::X87(code));
+    }
+    let shape = if md == 3 { Some((0, false)) } else { x87::shape(op & 7, r, env32) };
+    let Some((n, store)) = shape else {
+        return Ok(false);
+    };
+    let (mut small, mut large);
+    let buf: &mut [u8] = if n <= 16 {
+        small = [0u8; 16];
+        &mut small
+    } else {
+        large = [0u8; 112];
+        &mut large
+    };
+    let mut io = x87::Io { buf, env32, rflags: c.rflags, ax: None };
+    let mut stores = 0;
+    if md != 3 {
+        if store {
+            m.check(ea, n as u64, Access::Write)?;
+            stores = n;
+        } else {
+            // The usual sizes as one or two reads; an environment as bytes.
+            match n {
+                2 => io.buf[..8].copy_from_slice(&(m.read_u16(ea)? as u64).to_le_bytes()),
+                4 => io.buf[..8].copy_from_slice(&(m.read_u32(ea)? as u64).to_le_bytes()),
+                8 => io.buf[..8].copy_from_slice(&m.read_u64(ea)?.to_le_bytes()),
+                10 => {
+                    m.check(ea, 10, Access::Read)?;
+                    io.buf[..8].copy_from_slice(&m.read_u64(ea)?.to_le_bytes());
+                    io.buf[8..16].copy_from_slice(&(m.read_u16(ea.wrapping_add(8))? as u64).to_le_bytes());
+                }
+                _ => m.read_bytes(ea, &mut io.buf[..n])?,
+            }
+        }
+    }
+    if c.x87.escape(op, md, r, rm, &mut io).is_err() {
+        return Ok(false);
+    }
+    c.rflags = io.rflags;
+    if let Some(ax) = io.ax {
+        c.reg[RAX] = c.reg[RAX] & !0xffff | ax as u64;
+    }
+    let word = u64::from_le_bytes(io.buf[..8].try_into().unwrap());
+    match stores {
+        0 => {}
+        2 => m.write_u16(ea, word as u16)?,
+        4 => m.write_u32(ea, word as u32)?,
+        8 => m.write_u64(ea, word)?,
+        10 => {
+            m.write_u64(ea, word)?;
+            m.write_u16(ea.wrapping_add(8), io.buf[8] as u16 | (io.buf[9] as u16) << 8)?;
+        }
+        _ => m.write_bytes(ea, &io.buf[..stores])?,
+    }
+    Ok(true)
 }
 
 impl Run<'_> {
@@ -1426,73 +1500,12 @@ impl Run<'_> {
         if v1() { Err(Stop::Undefined) } else { Ok(()) }
     }
 
-    /// An x87 instruction (D8h to DFh). The unit touches no memory itself: the bytes
-    /// of a memory operand are read for it before, or written for it after. A store
-    /// that cannot be made faults before anything has changed.
+    /// An x87 instruction (D8h to DFh): its ModRM read, the rest is `x87_operand`'s.
     fn x87(&mut self, op: u8) -> R<()> {
         self.modrm(0)?;
         // REX names no other register stack: the fields are 0 to 7.
-        let (md, r, rm) = (self.md, self.reg as u8 & 7, self.rm as u8 & 7);
-        // Sixteen bytes hold every operand but an environment and a whole unit saved,
-        // which are the only ones the larger piece is cleared for.
-        let env32 = !self.p66;
-        // FISTTP (DB, DD, DF /1 with memory) is SSE3's.
-        if md != 3 && r == 1 && matches!(op, 0xdb | 0xdd | 0xdf) {
-            self.later()?;
-        }
-        // An exception raised and unmasked before is taken by the next instruction that
-        // waits: all but FNINIT, FNCLEX, FNSTCW, FNSTSW, FNSTENV and FNSAVE (R166).
-        let waits = !matches!((op, md, r, rm), (0xdb, 3, 4, 0..=4) | (0xdf, 3, 4, 0) | (0xd9, 0..=2, 6 | 7, _) | (0xdd, 0..=2, 6 | 7, _));
-        if waits && let Some(code) = self.c.x87.pending() {
-            return Err(Stop::X87(code));
-        }
-        let shape = if md == 3 { Some((0, false)) } else { x87::shape(op & 7, r, env32) };
-        let Some((n, store)) = shape else {
+        if !x87_operand(self.c, self.m, op, self.md, self.reg as u8 & 7, self.rm as u8 & 7, self.ea, self.p66)? {
             return Err(self.not_written());
-        };
-        let (mut small, mut large);
-        let buf: &mut [u8] = if n <= 16 {
-            small = [0u8; 16];
-            &mut small
-        } else {
-            large = [0u8; 112];
-            &mut large
-        };
-        let mut io = x87::Io { buf, env32, rflags: self.c.rflags, ax: None };
-        let mut stores = 0;
-        if md != 3 {
-            if store {
-                self.m.check(self.ea, n as u64, Access::Write)?;
-                stores = n;
-            } else {
-                // The usual sizes as one or two reads; an environment as bytes.
-                match n {
-                    2 | 4 | 8 => io.buf[..8].copy_from_slice(&self.rd(self.ea, n as u32 * 8)?.to_le_bytes()),
-                    10 => {
-                        self.m.check(self.ea, 10, Access::Read)?;
-                        io.buf[..8].copy_from_slice(&self.rd(self.ea, 64)?.to_le_bytes());
-                        io.buf[8..16].copy_from_slice(&self.rd(self.ea.wrapping_add(8), 16)?.to_le_bytes());
-                    }
-                    _ => self.m.read_bytes(self.ea, &mut io.buf[..n])?,
-                }
-            }
-        }
-        if self.c.x87.escape(op, md, r, rm, &mut io).is_err() {
-            return Err(self.not_written());
-        }
-        self.c.rflags = io.rflags;
-        if let Some(ax) = io.ax {
-            self.sr(RAX, 16, ax as u64);
-        }
-        let word = u64::from_le_bytes(io.buf[..8].try_into().unwrap());
-        match stores {
-            0 => {}
-            2 | 4 | 8 => self.wr(self.ea, stores as u32 * 8, word)?,
-            10 => {
-                self.wr(self.ea, 64, word)?;
-                self.wr(self.ea.wrapping_add(8), 16, io.buf[8] as u64 | (io.buf[9] as u64) << 8)?;
-            }
-            _ => self.m.write_bytes(self.ea, &io.buf[..stores])?,
         }
         Ok(())
     }

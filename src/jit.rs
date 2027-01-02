@@ -71,18 +71,18 @@ pub const LEFT_BY_FAULT: u64 = 1;
 /// there, it is the interpreter's this time.
 pub const LEFT_FOR_THE_INTERPRETER: u64 = 2;
 
-/// Runs the one x87 instruction at `at` for generated code (ADR 0027): `read` is
-/// what was read of it when its block was made (`cpu::x87_once`). Zero if it was
+/// Runs the one x87 instruction at `at` for generated code (ADR 0027): `read` and
+/// `place` are what was read of it when its block was made (`cpu::x87_once`). Zero if it was
 /// run; otherwise the instruction is the interpreter's to run.
-extern "C" fn x87_for_a_block(cpu: *mut Cpu, at: u64, read: u64) -> u64 {
+extern "C" fn x87_for_a_block(cpu: *mut Cpu, at: u64, read: u64, place: u64) -> u64 {
     // The thread's own, which nothing else touches while its generated code runs.
     let c = unsafe { &mut *cpu };
     let m = unsafe { &mut *(c.mem_now as *mut crate::mem::Mem) };
-    !crate::cpu::x87_once(c, m, at, read) as u64
+    !crate::cpu::x87_once(c, m, at, read, place) as u64
 }
 
 /// What generated code calls for an x87 instruction (ADR 0027), the instruction's
-/// address in x17 and what was read of it in x16: the guest's registers are stored
+/// address in x17 and what was read of it in x16 and x25: the guest's registers are stored
 /// in the `Cpu` as the way out stores them, the instruction is run, the registers
 /// are loaded again. What `x87_for_a_block` said is in x16 when it comes back.
 /// The record of the flags is stored and loaded with them: an instruction that
@@ -115,6 +115,7 @@ pub unsafe extern "C" fn x87_call() {
         "str x23, [x19, #{rec} + 16]",
         "mov x1, x17",
         "mov x2, x16",
+        "mov x3, x25",
         "ldr x17, [sp, #{loaded} + 32]",
         "cbz x17, 1f",
         "mrs x17, fpsr",
@@ -728,11 +729,12 @@ mod tests {
         // and x27, x27, #0x7fffffffffffffff
         let mut block = vec![0x9240_fb7b];
         block.push(a64::movz(true, 17, 0x1000, 0));
-        // What was read of it: the opcode, one byte before ModRM, two that can be run.
+        // What was read of it: the opcode and two bytes' length; ModRM, D0h.
         block.push(a64::movz(true, 16, 0xd9, 0));
-        block.push(a64::movk(true, 16, 0x0210, 16));
-        block.push(a64::mem_imm(Size::X, Op::Load, 25, CPU, offset_of!(Cpu, x87_call) as u32));
-        block.push(a64::blr(25));
+        block.push(a64::movk(true, 16, 0x0020, 16));
+        block.push(a64::movz(true, 25, 0xd, 48));
+        block.push(a64::mem_imm(Size::X, Op::Load, 26, CPU, offset_of!(Cpu, x87_call) as u32));
+        block.push(a64::blr(26));
         block.push(a64::cbz(true, true, 16, 8));
         block.push(a64::tbnz_top(RAN, 4));
         block.extend(leave(7));

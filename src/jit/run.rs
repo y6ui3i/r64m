@@ -10945,6 +10945,112 @@ mod tests {
         }
     }
 
+    /// R325: the operand's place is read when the block is made. Every form of
+    /// address, with every register another number, a load and a store at each, by
+    /// blocks each checked and by blocks joined, held to the interpreter.
+    #[test]
+    fn the_address_of_an_x87_operand_is_the_interpreters_in_every_form() {
+        let mut forms: Vec<Vec<u8>> = Vec::new();
+        let with = |prefix: &[u8], rex: u8, rest: &[u8]| -> Vec<u8> {
+            let rex: &[u8] = if rex == 0x40 { &[] } else { &[rex] };
+            [prefix, rex, &[0xdd][..], rest].concat()
+        };
+        let at = (DATA as u32).to_le_bytes();
+        for base in 0..16u8 {
+            let (rex, low) = (0x40 | base >> 3, base & 7);
+            // A base that is RSP's or R12's number is named by SIB.
+            let sib: &[u8] = if low == 4 { &[0x24] } else { &[] };
+            // [base + DATA]; fs:[base + 8] and fs:[base - 8]; gs:[base].
+            forms.push(with(&[], rex, &[&[0x80 | low][..], sib, &at].concat()));
+            for near in [0x08, 0xf8] {
+                forms.push(with(&[0x64], rex, &[&[0x40 | low][..], sib, &[near]].concat()));
+            }
+            if low != 5 {
+                forms.push(with(&[0x65], rex, &[&[low][..], sib].concat()));
+            }
+        }
+        for index in (0..16u8).filter(|&i| i != 4) {
+            for scale in 0..4u8 {
+                // [base + index * scale + DATA], the base RAX and R9; [index * scale + DATA].
+                for base in [0u8, 9] {
+                    let rex = 0x40 | (index >> 3) << 1 | base >> 3;
+                    forms.push(with(&[], rex, &[&[0x84, scale << 6 | (index & 7) << 3 | base & 7][..], &at].concat()));
+                }
+                forms.push(with(&[], 0x40 | (index >> 3) << 1, &[&[0x04, scale << 6 | (index & 7) << 3 | 5][..], &at].concat()));
+            }
+        }
+        // [rip + ...] behind REX and behind 66h, which make it longer: filled in below.
+        forms.push(vec![0x41, 0xdd, 0x05]);
+        forms.push(vec![0x66, 0xdd, 0x05]);
+        let mut code: Vec<u8> = Vec::new();
+        let mut programs = Vec::new();
+        for form in &forms {
+            // fld qword [...]; syscall. And fld1; fstp qword [...]; syscall.
+            for store in [false, true] {
+                programs.push(CODE + code.len() as u64);
+                let mut form = form.clone();
+                if store {
+                    code.extend([0xd9, 0xe8]);
+                    let modrm = form.iter().position(|&b| b == 0xdd).unwrap() + 1;
+                    form[modrm] |= 3 << 3;
+                }
+                if form.len() == 3 && form[2] & 0xc7 == 0x05 {
+                    let next = CODE + (code.len() + 7) as u64;
+                    form.extend(((DATA + 0x300 - next) as u32).to_le_bytes());
+                }
+                code.extend(&form);
+                code.extend([0x0f, 0x05]);
+            }
+        }
+        let doubles: Vec<u8> = (0..512).flat_map(|i| (i as f64).to_le_bytes()).collect();
+        let set = |c: &mut Cpu| {
+            for (i, reg) in c.reg.iter_mut().enumerate() {
+                *reg = 0x10 * (i as u64 + 1);
+            }
+            (c.fs_base, c.gs_base) = (DATA + 0x20, DATA + 0x800);
+        };
+        for check in [true, false] {
+            let mut m = guest(&code, &doubles);
+            let mut jit = Jit::new(check, 1).unwrap();
+            for &rip in &programs {
+                both(&mut jit, &mut m, rip, &set);
+            }
+            assert!(jit.stats.in_blocks >= programs.len() as u64 * 3 / 2, "{} in blocks of {} programs", jit.stats.in_blocks, programs.len());
+        }
+        // What one leaves: fld qword [rbx*8 + DATA], RBX 5, is the fifth double;
+        // fstp qword [rdi]; syscall.
+        let (_, m) = checked(&[0xdd, 0x04, 0xdd, at[0], at[1], at[2], at[3], 0xdd, 0x1f, 0x0f, 0x05], &doubles, &|c| (c.reg[RBX], c.reg[crate::cpu::RDI]) = (5, DATA + 0x400));
+        assert_eq!(f64::from_bits(m.read_u64(DATA + 0x400).unwrap()), 5.0);
+    }
+
+    /// R325: what the operand's handling leaves, which the comparison with the
+    /// interpreter cannot say, both being the one routine: ten bytes stored where they
+    /// are pointed at, AX alone written by FNSTSW, and an instruction that is not
+    /// written stopping as one.
+    #[test]
+    fn what_an_x87_operand_leaves_is_what_the_instruction_says() {
+        let set = |c: &mut Cpu| (c.reg[RAX], c.reg[crate::cpu::RDI]) = (0x1234_5678_9abc_def0, DATA + 0x100);
+        // fld1; fstp tbyte [rdi]; fld1; fnstsw ax; syscall.
+        let (c, m) = checked(&[0xd9, 0xe8, 0xdb, 0x3f, 0xd9, 0xe8, 0xdf, 0xe0, 0x0f, 0x05], &[0xaa; 512], &set);
+        assert_eq!(m.read_u64(DATA + 0x100).unwrap(), 1 << 63);
+        assert_eq!(m.read_u16(DATA + 0x108).unwrap(), 0x3fff);
+        assert_eq!(m.read_u16(DATA + 0x10a).unwrap(), 0xaaaa, "the bytes after the ten");
+        // The top of the stack is 7 after one push.
+        assert_eq!(c.reg[RAX], 0x1234_5678_9abc_3800);
+        // fbld [rdi], which is not written.
+        let mut m = guest(&[0xdf, 0x27, 0x0f, 0x05], &[0; 512]);
+        let mut alone = Cpu::new(CODE, DATA + 4096);
+        set(&mut alone);
+        assert!(matches!(cpu::step(&mut alone, &mut m), Err(cpu::Stop::NotWritten(_))));
+        for check in [true, false] {
+            let mut c = Cpu::new(CODE, DATA + 4096);
+            set(&mut c);
+            let mut jit = Jit::new(check, 1).unwrap();
+            assert!(matches!(jit.run(&mut c, &mut m), Event::Stop(cpu::Stop::NotWritten(_))));
+            assert_eq!(c.rip, CODE);
+        }
+    }
+
     /// R322: the flags across the call. A comparison leaves a record that the jump
     /// after it is answered from, in a block; a conditional move reads the flags the
     /// blocks before it left as a record.
