@@ -11023,6 +11023,34 @@ mod tests {
         assert_eq!(f64::from_bits(m.read_u64(DATA + 0x400).unwrap()), 5.0);
     }
 
+    /// R325: what the operand's handling leaves, which the comparison with the
+    /// interpreter cannot say, both being the one routine: ten bytes stored where they
+    /// are pointed at, AX alone written by FNSTSW, and an instruction that is not
+    /// written stopping as one.
+    #[test]
+    fn what_an_x87_operand_leaves_is_what_the_instruction_says() {
+        let set = |c: &mut Cpu| (c.reg[RAX], c.reg[crate::cpu::RDI]) = (0x1234_5678_9abc_def0, DATA + 0x100);
+        // fld1; fstp tbyte [rdi]; fld1; fnstsw ax; syscall.
+        let (c, m) = checked(&[0xd9, 0xe8, 0xdb, 0x3f, 0xd9, 0xe8, 0xdf, 0xe0, 0x0f, 0x05], &[0xaa; 512], &set);
+        assert_eq!(m.read_u64(DATA + 0x100).unwrap(), 1 << 63);
+        assert_eq!(m.read_u16(DATA + 0x108).unwrap(), 0x3fff);
+        assert_eq!(m.read_u16(DATA + 0x10a).unwrap(), 0xaaaa, "the bytes after the ten");
+        // The top of the stack is 7 after one push.
+        assert_eq!(c.reg[RAX], 0x1234_5678_9abc_3800);
+        // fbld [rdi], which is not written.
+        let mut m = guest(&[0xdf, 0x27, 0x0f, 0x05], &[0; 512]);
+        let mut alone = Cpu::new(CODE, DATA + 4096);
+        set(&mut alone);
+        assert!(matches!(cpu::step(&mut alone, &mut m), Err(cpu::Stop::NotWritten(_))));
+        for check in [true, false] {
+            let mut c = Cpu::new(CODE, DATA + 4096);
+            set(&mut c);
+            let mut jit = Jit::new(check, 1).unwrap();
+            assert!(matches!(jit.run(&mut c, &mut m), Event::Stop(cpu::Stop::NotWritten(_))));
+            assert_eq!(c.rip, CODE);
+        }
+    }
+
     /// R322: the flags across the call. A comparison leaves a record that the jump
     /// after it is answered from, in a block; a conditional move reads the flags the
     /// blocks before it left as a record.
